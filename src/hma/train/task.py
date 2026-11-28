@@ -179,7 +179,7 @@ class TurnSettings(Settings):
     target: tuple[float, float] = (math.radians(5.0), math.radians(10.0))
     rest: float = 3.0
     ramp: tuple[float, float] = (3.0, 5.0)
-    ramp_down: tuple[float, float] = (4.0, 6.0)
+    ramp_down: tuple[float, float] = (6.0, 10.0)
     final: float = 1.0
     prop_x: tuple[float, float] = (4.0, 6.5)
     heading: tuple[float, float] = (math.radians(5.0), math.radians(22.0))
