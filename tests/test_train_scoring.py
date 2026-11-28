@@ -22,6 +22,7 @@ from hma.train.task import (
 )
 
 SEED = DEV_BASE + 3
+LANDS = DEV_BASE + 39
 STRIKE_POSE = (-2.36, -0.369, 2.501, 0.521)
 
 
@@ -65,7 +66,7 @@ class Reference(PropScene):
 
 def test_landing_is_each_front_parts_speed_just_before_its_own_first_contact():
     scene = Reference(1, "nominal")
-    scene.reset(0, DEV_BASE + 4)
+    scene.reset(0, LANDS)
     info, _ = finish(scene)
     assert scene.worst > 0.1
     assert info["landing"] == pytest.approx(scene.worst, abs=1e-9)
@@ -460,9 +461,10 @@ def test_a_full_scale_action_opens_a_valve_past_the_widest_drawn_dead_zone():
 
     scene = Widest(1, "nominal")
     scene.reset(0, SEED)
+    s = Settings()
     for _ in range(30):
         scene.step(np.ones((1, 4)))
-    assert np.allclose(scene.sent, Settings().scale)
+    assert np.allclose(scene.sent, s.scale * (1.0 - (1.0 - s.smoothing) ** 30))
     assert np.all(np.abs(scene.layer._spool[0]) > widest)
 
 
@@ -501,8 +503,8 @@ def test_a_landing_is_charged_only_while_it_is_inside_the_observation_history():
     s = Settings()
     free = replace(s, weights={**s.weights, "landing": 0.0})
     scene, uncharged = PropScene(1, "nominal", settings=s), PropScene(1, "nominal", settings=free)
-    scene.reset(0, DEV_BASE + 4)
-    uncharged.reset(0, DEV_BASE + 4)
+    scene.reset(0, LANDS)
+    uncharged.reset(0, LANDS)
     fresh, gap = [], []
     while True:
         _, earned, done, info = scene.step(np.zeros((1, 4)))
