@@ -223,7 +223,7 @@ def test_ending_early_never_returns_more_than_continuing_with_the_baseline(seed,
     rewards = [[] for _ in switches]
     causes = [None] * len(switches)
     live = np.ones(len(switches), bool)
-    floor = Settings().floor - sum(Settings().weights.values())
+    floor = Settings().floor - sum(w for name, w in Settings().weights.items() if name != "rate")
     for k in range(400):
         baseline = scene.baseline()
         actions = np.array([push if s is None or k < s else baseline[i]

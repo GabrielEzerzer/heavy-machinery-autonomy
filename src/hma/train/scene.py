@@ -105,9 +105,11 @@ def _wrap(angle: np.ndarray) -> np.ndarray:
     return np.arctan2(np.sin(angle), np.cos(angle))
 
 
-def reward(s: Settings, error, change, roll, slide, landing, shortfall) -> np.ndarray:
+def reward(s: Settings, error, change, roll, slide, landing, shortfall, rate=0.0) -> np.ndarray:
     w = s.weights
-    return (s.floor + (1.0 - s.floor) * np.exp(-np.asarray(error) / s.sigma)
+    jolt = np.minimum((np.asarray(rate) / s.rate_scale) ** 2, 1.0)
+    track = np.exp(-np.asarray(error) / s.sigma) * (1.0 - w["rate"] * jolt)
+    return (s.floor + (1.0 - s.floor) * track
             - w["change"] * np.minimum(change, 1.0)
             - w["roll"] * np.minimum(np.asarray(roll) / s.roll_scale, 1.0)
             - w["slide"] * np.minimum(np.asarray(slide) / s.slide_scale, 1.0)
@@ -468,6 +470,11 @@ class PropScene:
                               for task, row in zip(self.tasks, times, strict=True)])
         holds = np.array([task.hold_span for task in self.tasks])
         in_hold = (times >= holds[:, :1]) & (times < holds[:, 1:])
+        downs = np.array([task.down_span for task in self.tasks])
+        falling = (times >= downs[:, :1]) & (times < downs[:, 1:])
+        last_ref = np.array([task.tilt(k * self.steps * self.dt)
+                             for task, k in zip(self.tasks, self.k, strict=True)])
+        drift = np.zeros(n)
         resting = times > np.array([[task.length - task.final] for task in self.tasks])
         load_sum = np.zeros((n, 2))
         fresh = np.zeros(n)
@@ -489,6 +496,7 @@ class PropScene:
         touched = self.touched.copy()
         rot = _matrices(data.qpos[base_q[:, None] + np.arange(3, 7)])
         pitch = _tilts(np.einsum("nk,nkj->nj", self.stance, rot))[0]
+        last_pitch = pitch
         bucket, front = self.apart == 0, self.front_prev.copy()
         motion = self._part_velocity(rot)
         self._prepare(times, commands)
@@ -504,6 +512,9 @@ class PropScene:
             pitch, roll = _tilts(np.einsum("nk,nkj->nj", self.stance, rot))
             err = np.abs(pitch - reference[:, step])
             err_sum += err
+            moved = pitch - last_pitch - reference[:, step] + last_ref
+            drift += np.where(falling[:, step], moved, 0.0)
+            last_pitch, last_ref = pitch, reference[:, step]
             roll_sum += np.abs(roll)
             worst_tilt = np.maximum(worst_tilt, np.abs(pitch))
             worst_roll = np.maximum(worst_roll, np.abs(roll))
@@ -577,7 +588,8 @@ class PropScene:
         earned = reward(s, self._error(mean_err, done_steps), change,
                         roll_sum / max(done_steps, 1), slide,
                         self.recent.max(1),
-                        shortfall)
+                        shortfall,
+                        np.abs(drift) / (np.maximum(falling[:, :done_steps].sum(1), 1) * dt))
         for i in range(n):
             failed[i] |= not (np.all(np.isfinite(data.qpos[self._own_q[i]]))
                               and np.all(np.isfinite(self.layer._pressure[i])))

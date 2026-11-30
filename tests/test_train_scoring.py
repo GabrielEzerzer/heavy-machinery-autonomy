@@ -332,13 +332,14 @@ def test_the_reward_stays_in_its_bounds_and_each_end_term_only_lowers_it():
     n = 20_000
     terms = {"error": rng.exponential(0.1, n), "change": rng.uniform(0.0, 1.0, n),
              "roll": rng.exponential(0.1, n), "slide": rng.exponential(0.05, n),
-             "landing": rng.exponential(0.3, n), "shortfall": rng.uniform(0.0, 1.0, n)}
+             "landing": rng.exponential(0.3, n), "shortfall": rng.uniform(0.0, 1.0, n),
+             "rate": rng.exponential(0.1, n)}
     earned = reward(s, **terms)
-    lowest = s.floor - sum(s.weights.values())
+    lowest = s.floor - sum(w for name, w in s.weights.items() if name != "rate")
     assert lowest > 0.0
     assert np.all((earned >= lowest - 1e-12) & (earned <= 1.0))
-    assert reward(s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) == pytest.approx(1.0)
-    for name in ("landing", "shortfall"):
+    assert reward(s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) == pytest.approx(1.0)
+    for name in ("landing", "shortfall", "rate"):
         cleared = reward(s, **{**terms, name: np.zeros(n)})
         assert np.all(cleared >= earned)
         assert np.all(cleared[terms[name] > 0.0] > earned[terms[name] > 0.0])
@@ -353,6 +354,65 @@ class Pressing(PropScene):
     def _write(self, index, seed):
         super()._write(index, seed)
         self.controllers[index] = BaseController(Held(self.tasks[index], self.pivot), CONTROL_HZ)
+
+
+def test_with_no_rate_weight_the_reward_is_exactly_the_reward_without_the_rate_charge():
+    s = Settings()
+    s = replace(s, weights={**s.weights, "rate": 0.0})
+    w = s.weights
+    rng = np.random.default_rng(1)
+    n = 20_000
+    error, change, roll = rng.exponential(0.1, n), rng.uniform(0.0, 1.5, n), rng.exponential(0.1, n)
+    slide, landing = rng.exponential(0.05, n), rng.exponential(0.3, n)
+    shortfall, rate = rng.uniform(-0.5, 1.5, n), rng.exponential(0.3, n)
+    before = (s.floor + (1.0 - s.floor) * np.exp(-error / s.sigma)
+              - w["change"] * np.minimum(change, 1.0)
+              - w["roll"] * np.minimum(roll / s.roll_scale, 1.0)
+              - w["slide"] * np.minimum(slide / s.slide_scale, 1.0)
+              - w["landing"] * np.minimum(landing / s.landing, 1.0)
+              - w["set_down"] * np.clip(shortfall, 0.0, 1.0))
+    earned = reward(s, error, change, roll, slide, landing, shortfall, rate)
+    assert earned.tobytes() == before.tobytes()
+
+
+def test_the_rate_charge_is_zero_outside_the_ramp_down_and_charges_a_stall_and_a_drop(monkeypatch):
+    import hma.train.scene as scene_module
+
+    rates, real = [], scene_module.reward
+
+    def capture(s, error, change, roll, slide, landing, shortfall, rate):
+        rates.append(np.array(rate, float))
+        return real(s, error, change, roll, slide, landing, shortfall, rate)
+
+    monkeypatch.setattr(scene_module, "reward", capture)
+    scene = PropScene(3, "nominal", mode="direct")
+    for i in range(3):
+        scene.reset(i, SEED)
+    task, period = scene.tasks[0], scene.steps * scene.dt
+    start, end = task.down_span
+    while True:
+        commands = scene.baseline()
+        if start <= scene.k[0] * period < end:
+            commands[1] = 0.0
+            commands[2, 1] = -0.6
+        _, _, done, _ = scene.step(commands)
+        if done.any():
+            break
+    rates = np.array(rates)
+    begins = np.arange(len(rates)) * period
+    outside = (begins + period < start) | (begins + scene.dt >= end)
+    assert outside.sum() > 100 and np.all(rates[outside] == 0.0)
+    ramp = task.ramp_down
+    middle = (begins >= start + 0.3 * ramp) & (begins + period <= start + 0.7 * ramp)
+    reference = np.abs([task.tilt(t + period) - task.tilt(t) for t in begins[middle]]) / period
+    assert np.all(rates[middle, 1] > 0.5 * reference)
+    peak = 1.875 * task.target / task.ramp_down
+    inside = ~outside
+    assert rates[inside, 2].max() > 3.0 * peak
+    assert np.median(rates[inside, 1]) > 2.0 * np.median(rates[inside, 0])
+    s = Settings()
+    stalled = reward(s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, rates[middle, 1])
+    assert np.all(stalled < reward(s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
 
 
 def test_skipping_the_lift_at_the_end_earns_less_and_fails_the_set_down():
@@ -392,9 +452,9 @@ def test_the_set_down_is_charged_in_the_final_rest_and_not_during_the_wait(monke
 
     charged, real = [], scene_module.reward
 
-    def capture(s, error, change, roll, slide, landing, shortfall):
+    def capture(s, error, change, roll, slide, landing, shortfall, rate):
         charged.append(float(np.asarray(shortfall)[0]))
-        return real(s, error, change, roll, slide, landing, shortfall)
+        return real(s, error, change, roll, slide, landing, shortfall, rate)
 
     monkeypatch.setattr(scene_module, "reward", capture)
     scene = PropScene(1, "nominal")
