@@ -143,16 +143,23 @@ def watch(rung: str, seed: int, policy=None, mode: str = "residual",
     return outcomes
 
 
-def watch_checkpoint(rung: str, seed: int, checkpoint: str | None = None,
-                     task: Task | None = None, kind: str = "prop") -> list[dict]:
-    if not checkpoint:
-        return watch(rung, seed, task=task, kind=kind)
-    from hma.train.evaluate import load_policy, read_config
+def checkpoint_config(checkpoint: str, kind: str) -> dict:
+    from hma.train.evaluate import read_config
 
     config = read_config(Path(checkpoint))
     trained = config.get("task") or "prop"
     if trained != kind:
         raise ValueError(f"the checkpoint was trained on the {trained} task, not {kind}")
+    return config
+
+
+def watch_checkpoint(rung: str, seed: int, checkpoint: str | None = None,
+                     task: Task | None = None, kind: str = "prop") -> list[dict]:
+    if not checkpoint:
+        return watch(rung, seed, task=task, kind=kind)
+    from hma.train.evaluate import load_policy
+
+    config = checkpoint_config(checkpoint, kind)
     return watch(rung, seed, load_policy(Path(checkpoint)), config["mode"],
                  TASKS[kind].settings_type(scale=config["scale"], smoothing=config["smoothing"]),
                  task, kind)

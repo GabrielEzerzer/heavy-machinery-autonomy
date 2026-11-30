@@ -61,7 +61,7 @@ def test_a_prop_plan_becomes_a_task_with_its_distance_and_hold():
 @pytest.mark.parametrize(
     ("plan", "scene", "reason"),
     [
-        (replace(PROP, task_type=TaskType.carry), DEMO_SCENE, "Only propping can run"),
+        (replace(PROP, task_type=TaskType.turn), DEMO_SCENE, "This is a turn plan, not a prop"),
         (replace(PROP, stand=Pose(2.0, 0.0, 0.0), prop_xy=(7.0, 0.0)), DEMO_SCENE,
          "drives the machine 2.0 m first, and there is no controller for driving"),
         (replace(PROP, hold_s=2.0), DEMO_SCENE, "A hold of 2 s is outside the 3 to 10 s"),
@@ -112,15 +112,15 @@ def test_the_demo_instruction_goes_from_approval_to_a_task_in_the_viewer(capsys,
     code = main([INSTRUCTION, "--run", "--cache", str(tmp_path)], source=prop_source(),
                 confirm=lambda plan: True, show=lambda *args: shown.append(args) or (None, None))
     out = capsys.readouterr().out
-    ((rung, seed, checkpoint, task),) = shown
-    assert code == 0 and (rung, seed, checkpoint) == ("nominal", DEV_BASE, None)
+    ((rung, seed, checkpoint, task, kind),) = shown
+    assert code == 0 and (rung, seed, checkpoint, kind) == ("nominal", DEV_BASE, None, "prop")
     assert task.prop_x == pytest.approx(4.3) and task.hold == 5.0
     assert "Running: the bucket presses 4.30 m ahead" in out
 
 
 def test_a_runnable_plan_runs_both_machines_to_the_end_and_prints_both_outcomes(capsys):
-    def headless(rung, seed, checkpoint, task):
-        *_, (scenes, outcomes) = episodes(rung, seed, task=task)
+    def headless(rung, seed, checkpoint, task, kind):
+        *_, (scenes, outcomes) = episodes(rung, seed, task=task, kind=kind)
         for label, scene, info in zip(("baseline", "trained"), scenes, outcomes, strict=True):
             assert scene.tasks[0] is task
             print(summary(label, info, scene))
