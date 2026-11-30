@@ -144,6 +144,31 @@ def test_a_reset_clears_its_own_filter_state_and_leaves_its_neighbours():
     assert np.all(scene.smooth[1] == 0.0)
 
 
+
+@pytest.mark.parametrize("kind", [PropScene, TurnScene])
+def test_the_observation_carries_the_filtered_correction_of_every_action(kind):
+    from hma.train.scene import FIELDS
+    from hma.train.turn import TURN_FIELDS
+
+    def offset(fields, name):
+        names = [f[0] for f in fields]
+        return sum(f[1] for f in fields[:names.index(name)])
+
+    joints = offset(FIELDS, "correction")
+    tracks = sum(f[1] for f in FIELDS) + offset(TURN_FIELDS, "track_correction")
+    scene = kind(1, "machines")
+    frame = scene.frame
+    obs = scene.reset(0, SEED)
+    assert np.all(obs[-frame:][joints:joints + 4] == 0.0)
+    rng = np.random.default_rng(4)
+    for _ in range(12):
+        obs, _, _, _ = scene.step(rng.uniform(-1.0, 1.0, (1, scene.actions)))
+        last = obs[0, -frame:]
+        assert np.array_equal(last[joints:joints + 4], scene.smooth[0, :4])
+        if kind is TurnScene:
+            assert np.array_equal(last[tracks:tracks + 2], scene.smooth[0, 4:])
+    assert np.all(scene.smooth != 0.0)
+
 @pytest.mark.parametrize("kind, smoothing", [(PropScene, 0.0), (PropScene, -0.1),
                                              (PropScene, 1.5), (TurnScene, math.nan)])
 def test_a_filter_constant_outside_zero_to_one_is_refused_when_the_scene_is_built(kind,
@@ -342,7 +367,7 @@ def test_an_untrained_residual_policy_sends_the_baseline_plus_its_scaled_action(
             obs, _, done, _ = venv.step(action)
             if done[0]:
                 break
-    assert largest <= 0.02
+    assert largest <= 0.5 * SPREAD["residual"]
     assert len(sent) == len(baselines) == len(actions) > 300
     smooth = np.zeros(4)
     for k, (b, a, u) in enumerate(zip(baselines, actions, sent, strict=True)):

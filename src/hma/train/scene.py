@@ -53,6 +53,7 @@ FIELDS = (
     ("accel", 3, 9.81, -10.0, 10.0),
     ("tilt", 2, math.pi / 2, -2.0, 2.0),
     ("command", JOINTS, 1.0, -1.0, 1.0),
+    ("correction", JOINTS, 1.0, -1.0, 1.0),
     ("reference", len(PREVIEW), math.pi / 2, -1.0, 1.0),
 )
 FRAME = sum(f[1] for f in FIELDS)
@@ -404,7 +405,8 @@ class PropScene:
         reference = [task.tilt(t + ahead) for ahead in PREVIEW]
         raw = np.concatenate([_wrap(sensed.positions[index]), sensed.velocities[index],
                               sensed.pressures[index].ravel(), gyro, accel,
-                              tilt - self.est0[index], self.sent[index, :JOINTS], reference])
+                              tilt - self.est0[index], self.sent[index, :JOINTS],
+                              self.smooth[index, :JOINTS], reference])
         return raw / SCALE
 
     def _upper_velocity(self) -> np.ndarray:

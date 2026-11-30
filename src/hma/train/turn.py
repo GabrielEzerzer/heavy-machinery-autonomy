@@ -41,6 +41,7 @@ RECENTRE_PUSH = math.radians(1.0)
 RECENTRE_DONE = math.radians(0.3)
 TURN_FIELDS = (
     ("track", 2, 1.0, -1.0, 1.0),
+    ("track_correction", 2, 1.0, -1.0, 1.0),
     ("yaw_rate", 1, 2.0, -10.0, 10.0),
     ("heading_to_go", 1, math.pi / 2, -2.0, 2.0),
     ("heading_reference", len(PREVIEW), math.pi / 2, -1.0, 1.0),
@@ -161,7 +162,7 @@ class TurnScene(PropScene):
     def _frame(self, index: int, sensed, gyro, accel, tilt) -> np.ndarray:
         task = self.tasks[index]
         t = self.k[index] * self.period
-        extra = np.concatenate([self.sent[index, JOINTS:],
+        extra = np.concatenate([self.sent[index, JOINTS:], self.smooth[index, JOINTS:],
                                 [gyro[2] - sensed.velocities[index, SWING],
                                  _wrap(task.heading - self.heading_est[index])],
                                 [task.heading_at(t + ahead) for ahead in PREVIEW],
