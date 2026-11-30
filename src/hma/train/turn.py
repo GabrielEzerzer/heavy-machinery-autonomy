@@ -29,6 +29,7 @@ from hma.train.task import RUNGS, PropPath, TurnSettings, TurnTask, draw_turn_ta
 
 ACTIONS = JOINTS + 2
 TRACK_SPEED = 0.3
+TRACK_DEADBAND = 0.1
 HALF_GAUGE = GAUGE / 2
 SWING_OPEN = 0.3
 RECENTRE_GAIN = 2.0
@@ -55,6 +56,15 @@ def _heading(rot: np.ndarray) -> np.ndarray:
     return np.arctan2(rot[..., 1, 0], rot[..., 0, 0])
 
 
+def belt_share(commands: np.ndarray) -> np.ndarray:
+    opened = np.maximum(np.abs(commands) - TRACK_DEADBAND, 0.0) / (1.0 - TRACK_DEADBAND)
+    return np.sign(commands) * opened
+
+
+def track_command(share: np.ndarray) -> np.ndarray:
+    return np.sign(share) * (TRACK_DEADBAND + np.abs(share) * (1.0 - TRACK_DEADBAND))
+
+
 class TurnController:
     def __init__(self, task: TurnTask, pivot: tuple[float, float, float],
                  control_hz: float = CONTROL_HZ):
@@ -71,8 +81,8 @@ class TurnController:
         if start <= t < end:
             rate = task.heading_rate(t)
             forward = self.reach * abs(task.heading_at(t)) * abs(rate)
-            out[JOINTS:] = np.array([forward - rate * HALF_GAUGE,
-                                     forward + rate * HALF_GAUGE]) / TRACK_SPEED
+            out[JOINTS:] = track_command(np.array([forward - rate * HALF_GAUGE,
+                                                   forward + rate * HALF_GAUGE]) / TRACK_SPEED)
             out[SWING] = -math.copysign(SWING_OPEN, task.heading)
         elif end <= t < task.recentre_span[0]:
             out[SWING] = 0.0
@@ -152,7 +162,7 @@ class TurnScene(PropScene):
 
     def _send(self, commands: np.ndarray) -> None:
         self.layer.act(commands[:, :JOINTS])
-        self.data.ctrl[self._travel] = commands[:, JOINTS:] * TRACK_SPEED
+        self.data.ctrl[self._travel] = belt_share(commands[:, JOINTS:]) * TRACK_SPEED
 
     def _prepare(self, times: np.ndarray, commands: np.ndarray) -> None:
         tasks = self.tasks

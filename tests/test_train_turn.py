@@ -15,8 +15,17 @@ from hma.machine.model import STEEL_FRICTION
 from hma.train import footing
 from hma.train.play import summary
 from hma.train.scene import PropScene
-from hma.train.task import DEV_BASE, PropPath, TurnSettings
-from hma.train.turn import ACTIONS, TRACK_SPEED, TurnController, TurnScene
+from hma.train.task import DEV_BASE, PropPath, TurnSettings, draw_turn_task
+from hma.train.turn import (
+    ACTIONS,
+    HALF_GAUGE,
+    TRACK_DEADBAND,
+    TRACK_SPEED,
+    TurnController,
+    TurnScene,
+    belt_share,
+    track_command,
+)
 
 SEED = DEV_BASE + 3
 VALVES = 4
@@ -74,7 +83,7 @@ def test_zero_residual_is_the_scripted_turn_bit_for_bit():
         out = controller(k * 0.1, sensed.positions[0], sensed.pressures[0])
         turned |= bool(np.any(out[VALVES:] != 0.0))
         layer.act(out[None, :VALVES])
-        data.ctrl[layer._travel[0]] = out[VALVES:] * TRACK_SPEED
+        data.ctrl[layer._travel[0]] = belt_share(out[VALVES:]) * TRACK_SPEED
         for _ in range(layer.steps_per_decision):
             layer.step()
     assert turned
@@ -152,6 +161,65 @@ def spin(scene):
         return out
 
     return commands
+
+
+def test_a_track_command_inside_the_dead_band_leaves_the_belt_braked():
+    scene = TurnScene(1, "nominal", "direct")
+    scene.reset(0, SEED)
+    edge = 1e-9
+    for sign in (1.0, -1.0):
+        for command, speed in ((TRACK_DEADBAND - edge, 0.0), (TRACK_DEADBAND, 0.0),
+                               (TRACK_DEADBAND + edge, edge / (1.0 - TRACK_DEADBAND)),
+                               (1.0, 1.0)):
+            out = np.zeros((1, ACTIONS))
+            out[0, VALVES:] = sign * command
+            scene._send(out)
+            assert np.allclose(scene.data.ctrl[scene._travel[0]], sign * speed * TRACK_SPEED,
+                               rtol=0.0, atol=1e-15)
+    assert belt_share(np.array([1.0, -1.0])).tolist() == [1.0, -1.0]
+
+
+def test_the_baseline_asks_for_the_same_belt_speeds_as_without_a_dead_band():
+    turned = 0
+    for seed in range(DEV_BASE, DEV_BASE + 16):
+        task = draw_turn_task(seed, TurnSettings(), footing.rear_pivot(), 0.1)
+        controller = TurnController(task, footing.rear_pivot(), 10.0)
+        start, end = task.turn_span
+        for t in np.arange(start - 1.0, end + 1.0, 0.05):
+            out = controller(t, np.zeros(VALVES), np.zeros((VALVES, 2)))
+            belts = np.zeros(2)
+            if start <= t < end:
+                rate = task.heading_rate(t)
+                forward = controller.reach * abs(task.heading_at(t)) * abs(rate)
+                belts = np.clip(np.array([forward - rate * HALF_GAUGE,
+                                          forward + rate * HALF_GAUGE]) / TRACK_SPEED, -1.0, 1.0)
+                turned += bool(np.any(belts != 0.0))
+            assert np.allclose(belt_share(out[VALVES:]), belts, rtol=0.0, atol=1e-15)
+    assert turned
+
+
+def test_a_residual_track_correction_inside_the_dead_band_leaves_the_belts_braked():
+    decisions = 30
+
+    def drive(track):
+        scene = TurnScene(1, "nominal")
+        scene.reset(0, SEED)
+        assert decisions * scene.period < scene.tasks[0].turn_span[0]
+        actions = np.zeros((1, ACTIONS))
+        actions[0, VALVES:] = (track, -track)
+        braked = True
+        for _ in range(decisions):
+            scene.step(actions)
+            braked &= bool(np.all(scene.data.ctrl[scene._travel[0]] == 0.0))
+        return scene, braked
+
+    still, _ = drive(0.0)
+    inside, braked = drive(0.99 * TRACK_DEADBAND / TurnSettings().scale)
+    assert braked
+    assert np.array_equal(inside.data.qpos, still.data.qpos)
+    outside, braked = drive(1.2 * TRACK_DEADBAND / TurnSettings().scale)
+    assert not braked
+    assert outside.stray_distance[0] > 100 * still.stray_distance[0]
 
 
 def test_a_spin_turn_with_the_bucket_in_the_air_fails_and_ends_as_stray():
@@ -292,7 +360,8 @@ def test_shuffling_the_tracks_back_and_forth_after_set_down_fails():
     def commands(t):
         out = scene.baseline()
         if start <= t < start + 2.0:
-            out[0, VALVES:] = 0.3 if int((t - start) / 0.2 + 1e-9) % 2 == 0 else -0.3
+            share = 0.3 if int((t - start) / 0.2 + 1e-9) % 2 == 0 else -0.3
+            out[0, VALVES:] = track_command(share)
         return out
 
     info = finish(scene, commands)
