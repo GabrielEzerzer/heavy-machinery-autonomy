@@ -22,6 +22,7 @@ from hma.train.task import (
 )
 
 SEED = DEV_BASE + 3
+LANDS = DEV_BASE + 39
 STRIKE_POSE = (-2.36, -0.369, 2.501, 0.521)
 
 
@@ -65,7 +66,7 @@ class Reference(PropScene):
 
 def test_landing_is_each_front_parts_speed_just_before_its_own_first_contact():
     scene = Reference(1, "nominal")
-    scene.reset(0, DEV_BASE + 4)
+    scene.reset(0, LANDS)
     info, _ = finish(scene)
     assert scene.worst > 0.1
     assert info["landing"] == pytest.approx(scene.worst, abs=1e-9)
@@ -386,6 +387,45 @@ def test_the_baseline_lifts_the_tip_back_along_the_path_it_put_it_down_on():
     assert path(task.length)[0][2] == pytest.approx(task.start_z)
 
 
+def test_the_set_down_is_charged_in_the_final_rest_and_not_during_the_wait(monkeypatch):
+    import hma.train.scene as scene_module
+
+    charged, real = [], scene_module.reward
+
+    def capture(s, error, change, roll, slide, landing, shortfall):
+        charged.append(float(np.asarray(shortfall)[0]))
+        return real(s, error, change, roll, slide, landing, shortfall)
+
+    monkeypatch.setattr(scene_module, "reward", capture)
+    scene = PropScene(1, "nominal")
+    scene.reset(0, DEV_BASE + 4)
+    task = scene.tasks[0]
+    finish(scene)
+    ends = (np.arange(len(charged)) + 1) * scene.steps * scene.dt
+    final = task.length - task.final
+    waiting = (ends > final - task.wait) & (ends <= final)
+    assert waiting.sum() >= 14
+    assert all(c == 0.0 for c in np.array(charged)[ends <= final])
+    assert charged[int(np.argmax(ends > final))] == 1.0
+
+
+def test_the_wait_is_in_the_length_and_the_bucket_stays_down_through_it():
+    pivot = footing.rear_pivot()
+    task = draw_task(SEED, Settings(), pivot, lambda x, y: 0.0, 0.1)
+    assert task.wait == Settings().wait > 0.0
+    assert Settings().ramp_down[0] <= task.ramp_down <= Settings().ramp_down[1]
+    assert task.length == pytest.approx(task.rest + task.ramp_up + task.hold + task.ramp_down
+                                        + task.wait + task.final)
+    path = PropPath(task, pivot)
+    landed = task.rest + task.ramp_up + task.hold + task.ramp_down + 1e-9
+    pressed, pitch = path(landed)
+    for t in np.linspace(landed, task.length - task.final, 16):
+        tip, at = path(float(t))
+        assert task.tilt(float(t)) == 0.0
+        assert np.allclose(tip, pressed, atol=1e-12) and at == pitch
+    assert path(task.length - task.final + task.place / 2)[0][2] > pressed[2] + 0.1
+
+
 def test_a_full_scale_action_opens_a_valve_past_the_widest_drawn_dead_zone():
     widest = RANGES["deadband"][1]
     assert Settings().scale > widest
@@ -399,9 +439,10 @@ def test_a_full_scale_action_opens_a_valve_past_the_widest_drawn_dead_zone():
 
     scene = Widest(1, "nominal")
     scene.reset(0, SEED)
+    s = Settings()
     for _ in range(30):
         scene.step(np.ones((1, 4)))
-    assert np.allclose(scene.sent, Settings().scale)
+    assert np.allclose(scene.sent, s.scale * (1.0 - (1.0 - s.smoothing) ** 30))
     assert np.all(np.abs(scene.layer._spool[0]) > widest)
 
 
@@ -440,8 +481,8 @@ def test_a_landing_is_charged_only_while_it_is_inside_the_observation_history():
     s = Settings()
     free = replace(s, weights={**s.weights, "landing": 0.0})
     scene, uncharged = PropScene(1, "nominal", settings=s), PropScene(1, "nominal", settings=free)
-    scene.reset(0, DEV_BASE + 4)
-    uncharged.reset(0, DEV_BASE + 4)
+    scene.reset(0, LANDS)
+    uncharged.reset(0, LANDS)
     fresh, gap = [], []
     while True:
         _, earned, done, info = scene.step(np.zeros((1, 4)))

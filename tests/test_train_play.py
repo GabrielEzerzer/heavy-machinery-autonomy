@@ -17,7 +17,7 @@ SHORTEST = DEV_BASE + 4
 def test_the_baseline_twice_ends_alike_and_is_drawn_where_it_stands():
     *_, (scenes, outcomes) = episodes("nominal", SHORTEST)
     assert outcomes[0] == outcomes[1]
-    assert outcomes[0]["seed"] == SHORTEST and outcomes[0]["decisions"] == 171
+    assert outcomes[0]["seed"] == SHORTEST and outcomes[0]["decisions"] == 217
     display = PropScene(2, "nominal")
     for slot in range(2):
         display.reset(slot, SHORTEST)
