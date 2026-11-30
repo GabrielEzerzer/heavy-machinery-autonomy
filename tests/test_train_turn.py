@@ -14,9 +14,19 @@ from hma.machine.mass import GAUGE
 from hma.machine.model import STEEL_FRICTION
 from hma.train import footing
 from hma.train.play import summary
-from hma.train.scene import PropScene
-from hma.train.task import DEV_BASE, PropPath, TurnSettings
-from hma.train.turn import ACTIONS, TRACK_SPEED, TurnController, TurnScene
+from hma.train.scene import FRAME, PropScene
+from hma.train.task import DEV_BASE, UNFILTERED, PropPath, TurnSettings, draw_turn_task
+from hma.train.turn import (
+    ACTIONS,
+    HALF_GAUGE,
+    TRACK_BAND_RANGE,
+    TRACK_DEADBAND,
+    TRACK_SPEED,
+    TurnController,
+    TurnScene,
+    belt_share,
+    track_command,
+)
 
 SEED = DEV_BASE + 3
 VALVES = 4
@@ -74,7 +84,7 @@ def test_zero_residual_is_the_scripted_turn_bit_for_bit():
         out = controller(k * 0.1, sensed.positions[0], sensed.pressures[0])
         turned |= bool(np.any(out[VALVES:] != 0.0))
         layer.act(out[None, :VALVES])
-        data.ctrl[layer._travel[0]] = out[VALVES:] * TRACK_SPEED
+        data.ctrl[layer._travel[0]] = belt_share(out[VALVES:]) * TRACK_SPEED
         for _ in range(layer.steps_per_decision):
             layer.step()
     assert turned
@@ -91,6 +101,19 @@ def test_same_seed_gives_the_same_turning_episode_bit_for_bit():
         scene.reset(1, SEED + 1)
         episodes.append(run(scene, actions))
     assert same(*episodes)
+
+
+def test_a_restored_scene_carries_the_drawn_track_bands():
+    scene = TurnScene(2, "machines")
+    scene.reset(0, SEED)
+    scene.reset(1, SEED + 2)
+    saved = pickle.loads(pickle.dumps(scene.snapshot()))
+    other = TurnScene(2, "machines")
+    other.reset(0, 11)
+    other.reset(1, 12)
+    assert not np.array_equal(scene.track_band, other.track_band)
+    other.restore(saved)
+    assert np.array_equal(scene.track_band, other.track_band)
 
 
 def test_save_restore_and_replay_mid_turn_is_bit_for_bit():
@@ -152,6 +175,184 @@ def spin(scene):
         return out
 
     return commands
+
+
+def test_a_track_command_inside_the_dead_band_leaves_the_belt_braked():
+    scene = TurnScene(1, "nominal", "direct")
+    scene.reset(0, SEED)
+    edge = 1e-9
+    for sign in (1.0, -1.0):
+        for command, speed in ((TRACK_DEADBAND - edge, 0.0), (TRACK_DEADBAND, 0.0),
+                               (TRACK_DEADBAND + edge, edge / (1.0 - TRACK_DEADBAND)),
+                               (1.0, 1.0)):
+            out = np.zeros((1, ACTIONS))
+            out[0, VALVES:] = sign * command
+            scene._send(out)
+            assert np.allclose(scene.data.ctrl[scene._travel[0]], sign * speed * TRACK_SPEED,
+                               rtol=0.0, atol=1e-15)
+    assert belt_share(np.array([1.0, -1.0])).tolist() == [1.0, -1.0]
+    out = np.zeros((1, ACTIONS))
+    out[0, VALVES:] = (0.37, -0.37)
+    scene._send(out)
+    assert np.allclose(scene.data.ctrl[scene._travel[0]], (0.09, -0.09), rtol=0.0, atol=1e-15)
+
+
+def test_drawn_machines_draw_a_dead_band_for_each_track():
+    seeds = range(DEV_BASE, DEV_BASE + 32)
+    scene = TurnScene(1, "machines")
+    again = TurnScene(1, "machines")
+    nominal = TurnScene(1, "nominal")
+    bands = []
+    for seed in seeds:
+        scene.reset(0, seed)
+        again.reset(0, seed)
+        nominal.reset(0, seed)
+        assert np.array_equal(scene.track_band, again.track_band)
+        assert scene.track_band[0, 0] != scene.track_band[0, 1]
+        assert nominal.track_band.tolist() == [[TRACK_DEADBAND, TRACK_DEADBAND]]
+        bands.append(scene.track_band[0].copy())
+    bands = np.array(bands)
+    low, high = TRACK_BAND_RANGE
+    assert np.all((bands >= low) & (bands < high))
+    assert len(np.unique(bands[:, 0])) == len(seeds) == len(np.unique(bands[:, 1]))
+    assert bands.min() < low + 0.02 and bands.max() > high - 0.02
+
+
+def test_the_dead_band_draw_leaves_the_machine_task_and_imu_draws_alone():
+    turning = TurnScene(1, "machines")
+    propping = PropScene(1, "machines")
+    for seed in (SEED, DEV_BASE + 40):
+        turning.reset(0, seed)
+        propping.reset(0, seed)
+        task = draw_turn_task(seed, TurnSettings(), footing.rear_pivot(), turning.period)
+        assert pickle.dumps(turning.tasks[0]) == pickle.dumps(task)
+        assert pickle.dumps(turning.machines[0]) == pickle.dumps(propping.machines[0])
+        assert np.array_equal(turning.gyro_bias, propping.gyro_bias)
+        assert np.array_equal(turning.accel_bias, propping.accel_bias)
+        assert (turning._imu_rngs[0].bit_generator.state
+                == propping._imu_rngs[0].bit_generator.state)
+
+
+def test_each_track_answers_through_its_own_dead_band():
+    scene = TurnScene(2, "machines", "direct")
+    scene.reset(0, SEED)
+    scene.reset(1, SEED + 1)
+    bands = scene.track_band.copy()
+    narrow, wide = bands[0].min(), bands[0].max()
+    assert wide - narrow > 0.02
+    command = (narrow + wide) / 2
+    out = np.zeros((2, ACTIONS))
+    out[0, VALVES:] = command
+    scene._send(out)
+    belts = scene.data.ctrl[scene._travel[0]]
+    moved = belts[np.argmin(bands[0])]
+    assert np.isclose(moved, (command - narrow) / (1.0 - narrow) * TRACK_SPEED, rtol=0.0,
+                      atol=1e-15)
+    assert moved > 0.0 and belts[np.argmax(bands[0])] == 0.0
+    for command in np.linspace(-1.0, 1.0, 41):
+        out = np.full((2, ACTIONS), command)
+        scene._send(out)
+        expected = np.sign(command) * np.maximum(abs(command) - bands, 0.0) / (1.0 - bands)
+        assert np.allclose(scene.data.ctrl[scene._travel], expected * TRACK_SPEED, rtol=0.0,
+                           atol=1e-15)
+
+
+def test_the_baseline_asks_for_the_same_belt_speeds_as_without_a_dead_band():
+    turned = 0
+    for seed in range(DEV_BASE, DEV_BASE + 16):
+        task = draw_turn_task(seed, TurnSettings(), footing.rear_pivot(), 0.1)
+        controller = TurnController(task, footing.rear_pivot(), 10.0)
+        start, end = task.turn_span
+        for t in np.arange(start - 1.0, end + 1.0, 0.05):
+            out = controller(t, np.zeros(VALVES), np.zeros((VALVES, 2)))
+            belts = np.zeros(2)
+            if start <= t < end:
+                rate = task.heading_rate(t)
+                forward = controller.reach * abs(task.heading_at(t)) * abs(rate)
+                belts = np.clip(np.array([forward - rate * HALF_GAUGE,
+                                          forward + rate * HALF_GAUGE]) / TRACK_SPEED, -1.0, 1.0)
+                turned += bool(np.any(belts != 0.0))
+            assert np.allclose(belt_share(out[VALVES:]), belts, rtol=0.0, atol=1e-15)
+    assert turned
+    scene = TurnScene(1, "nominal")
+    scene.reset(0, DEV_BASE)
+    assert scene.track_band.tolist() == [[TRACK_DEADBAND, TRACK_DEADBAND]]
+
+
+def test_a_direct_track_command_inside_the_dead_band_is_observed_and_charged():
+    def first(track):
+        scene = TurnScene(1, "nominal", "direct")
+        scene.reset(0, SEED)
+        actions = scene.baseline()
+        assert np.all(actions[0, VALVES:] == 0.0)
+        actions[0, VALVES:] = (track, -track)
+        obs, reward, _, _ = scene.step(actions)
+        assert np.all(scene.data.ctrl[scene._travel[0]] == 0.0)
+        return scene, obs[0].reshape(-1, scene.frame)[-1, FRAME:FRAME + 2], reward[0]
+
+    still, seen, paid = first(0.0)
+    inside, sent, charged = first(0.05)
+    assert seen.tolist() == [0.0, 0.0] and sent.tolist() == [0.05, -0.05]
+    assert np.array_equal(inside.data.qpos, still.data.qpos)
+    change = TurnSettings().weights["change"]
+    assert np.isclose(paid - charged, change * 0.1 / ACTIONS / 2.0, rtol=1e-9, atol=0.0)
+
+
+def test_a_residual_correction_mid_turn_meets_the_dead_band_on_the_sum():
+    settings = replace(TurnSettings(), smoothing=UNFILTERED)
+    task = draw_turn_task(SEED, settings, footing.rear_pivot(), 0.1)
+    script = TurnController(task, footing.rear_pivot(), 10.0)
+    start, end = task.turn_span
+    k = int(math.ceil(start / 0.1))
+    while not np.all(np.abs(script(k * 0.1, np.zeros(4), np.zeros((4, 2)))[VALVES:]) > 0.15):
+        k += 1
+    assert k * 0.1 < end
+    planned = script(k * 0.1, np.zeros(4), np.zeros((4, 2)))[VALVES:]
+    assert np.all(np.abs(planned) < 0.3)
+
+    def belts(correction):
+        scene = TurnScene(1, "nominal", "residual", settings)
+        scene.reset(0, SEED)
+        for _ in range(k):
+            scene.step(np.zeros((1, ACTIONS)))
+        actions = np.zeros((1, ACTIONS))
+        actions[0, VALVES:] = correction / settings.scale
+        scene.step(actions)
+        assert np.allclose(scene.sent[0, VALVES:], planned + correction, rtol=0.0, atol=1e-12)
+        return scene.data.ctrl[scene._travel[0]].copy()
+
+    alone = belts(np.zeros(2))
+    assert np.allclose(alone, belt_share(planned) * TRACK_SPEED, rtol=0.0, atol=1e-12)
+    against = belts(np.array([-planned[0] + np.sign(planned[0]) * 0.05, 0.0]))
+    assert against[0] == 0.0 and against[1] == alone[1]
+    boost = np.sign(planned) * 0.05
+    faster = belts(boost)
+    assert np.allclose(faster - alone, boost * TRACK_SPEED / (1.0 - TRACK_DEADBAND), rtol=0.0,
+                       atol=1e-12)
+
+
+def test_a_residual_track_correction_inside_the_dead_band_leaves_the_belts_braked():
+    decisions = 30
+
+    def drive(track):
+        scene = TurnScene(1, "nominal")
+        scene.reset(0, SEED)
+        assert decisions * scene.period < scene.tasks[0].turn_span[0]
+        actions = np.zeros((1, ACTIONS))
+        actions[0, VALVES:] = (track, -track)
+        braked = True
+        for _ in range(decisions):
+            scene.step(actions)
+            braked &= bool(np.all(scene.data.ctrl[scene._travel[0]] == 0.0))
+        return scene, braked
+
+    still, _ = drive(0.0)
+    inside, braked = drive(0.99 * TRACK_DEADBAND / TurnSettings().scale)
+    assert braked
+    assert np.array_equal(inside.data.qpos, still.data.qpos)
+    outside, braked = drive(1.2 * TRACK_DEADBAND / TurnSettings().scale)
+    assert not braked
+    assert outside.stray_distance[0] > 100 * still.stray_distance[0]
 
 
 def test_a_spin_turn_with_the_bucket_in_the_air_fails_and_ends_as_stray():
@@ -241,7 +442,8 @@ def test_the_belt_rule_reads_the_drive_wheels_not_the_track_commands():
         if start <= t < end:
             out[0, 0] = 0.0
             out[0, VALVES:] = (-sign, sign)
-        commanded += scene.period * (out[0, VALVES + 1] - out[0, VALVES]) * TRACK_SPEED / GAUGE
+        belts = belt_share(out[0, VALVES:]) * TRACK_SPEED
+        commanded += scene.period * (belts[1] - belts[0]) / GAUGE
         return out
 
     info = finish(scene, commands)
@@ -292,7 +494,8 @@ def test_shuffling_the_tracks_back_and_forth_after_set_down_fails():
     def commands(t):
         out = scene.baseline()
         if start <= t < start + 2.0:
-            out[0, VALVES:] = 0.3 if int((t - start) / 0.2 + 1e-9) % 2 == 0 else -0.3
+            share = 0.3 if int((t - start) / 0.2 + 1e-9) % 2 == 0 else -0.3
+            out[0, VALVES:] = track_command(share)
         return out
 
     info = finish(scene, commands)

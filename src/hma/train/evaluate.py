@@ -30,7 +30,7 @@ from hma.train.turn import TurnScene
 DRAWN = ("target", "ramp_up", "hold", "ramp_down", "prop_x", "pitch", "friction", "slope",
          "grade_along", "grade_across", "features", "press_height", "delay", "lag", "deadband",
          "sensor_latency", "counterweight", "link_mass", "seal_friction", "step", "settle",
-         "turn", "recentre")
+         "turn", "recentre", "track_band")
 DEGREES = {"target", "pitch", "slope", "step"}
 CAUSES = TurnScene.causes
 FILLER = DEV_BASE - 1
@@ -52,7 +52,8 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
         "sensor_latency": machine.sensor_latency, "counterweight": machine.counterweight,
         "link_mass": float(np.mean(machine.link_mass)), "seal_friction": machine.seal_friction,
         **({"step": task.heading, "settle": task.settle, "turn": task.turn,
-            "recentre": task.recentre, "failed": "; ".join(scene.reasons(info))}
+            "recentre": task.recentre, "track_band": float(np.mean(scene.track_band[slot])),
+            "failed": "; ".join(scene.reasons(info))}
            if isinstance(task, TurnTask) else {}),
     }
 

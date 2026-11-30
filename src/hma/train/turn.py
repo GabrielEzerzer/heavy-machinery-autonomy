@@ -29,6 +29,9 @@ from hma.train.task import RUNGS, PropPath, TurnSettings, TurnTask, draw_turn_ta
 
 ACTIONS = JOINTS + 2
 TRACK_SPEED = 0.3
+TRACK_DEADBAND = 0.1
+TRACK_BAND_RANGE = (0.05, 0.15)
+TRACK_BAND_STREAM = 14
 HALF_GAUGE = GAUGE / 2
 SWING_OPEN = 0.3
 RECENTRE_GAIN = 2.0
@@ -55,6 +58,16 @@ def _heading(rot: np.ndarray) -> np.ndarray:
     return np.arctan2(rot[..., 1, 0], rot[..., 0, 0])
 
 
+def belt_share(commands: np.ndarray | float,
+               band: np.ndarray | float = TRACK_DEADBAND) -> np.ndarray:
+    opened = np.maximum(np.abs(commands) - band, 0.0) / (1.0 - band)
+    return np.sign(commands) * opened
+
+
+def track_command(share: np.ndarray | float) -> np.ndarray:
+    return np.sign(share) * (TRACK_DEADBAND + np.abs(share) * (1.0 - TRACK_DEADBAND))
+
+
 class TurnController:
     def __init__(self, task: TurnTask, pivot: tuple[float, float, float],
                  control_hz: float = CONTROL_HZ):
@@ -71,8 +84,8 @@ class TurnController:
         if start <= t < end:
             rate = task.heading_rate(t)
             forward = self.reach * abs(task.heading_at(t)) * abs(rate)
-            out[JOINTS:] = np.array([forward - rate * HALF_GAUGE,
-                                     forward + rate * HALF_GAUGE]) / TRACK_SPEED
+            out[JOINTS:] = track_command(np.array([forward - rate * HALF_GAUGE,
+                                                   forward + rate * HALF_GAUGE]) / TRACK_SPEED)
             out[SWING] = -math.copysign(SWING_OPEN, task.heading)
         elif end <= t < task.recentre_span[0]:
             out[SWING] = 0.0
@@ -92,7 +105,7 @@ class TurnScene(PropScene):
     causes = (*CAUSES, "slide", "overshoot", "stray")
     episode_arrays = (*EPISODE_ARRAYS, "heading0", "heading_est", "head_total", "turn_tip",
                       "turn_started", "turn_slide", "peak_roll", "belt_heading", "stray_travel",
-                      "stray_distance")
+                      "stray_distance", "track_band")
     settings_type = TurnSettings
 
     def __init__(self, n: int, rung: str = "nominal", mode: str = "residual",
@@ -113,6 +126,7 @@ class TurnScene(PropScene):
         self.belt_heading = np.zeros(n)
         self.stray_travel = np.zeros((n, 2))
         self.stray_distance = np.zeros(n)
+        self.track_band = np.full((n, 2), TRACK_DEADBAND)
 
     def _draw(self, seed: int, surface) -> TurnTask:
         return draw_turn_task(seed, self.settings, self.pivot, self.period)
@@ -124,6 +138,11 @@ class TurnScene(PropScene):
         return _matrices(self.data.qpos[self._base_q[:, None] + np.arange(3, 7)])
 
     def _begin(self, index: int) -> None:
+        if RUNGS[self.rung].machines:
+            rng = np.random.default_rng((self.seeds[index], TRACK_BAND_STREAM))
+            self.track_band[index] = rng.uniform(*TRACK_BAND_RANGE, 2)
+        else:
+            self.track_band[index] = TRACK_DEADBAND
         self.heading0[index] = _heading(self._base_rot()[index])
         self.heading_est[index] = 0.0
         self.head_total[index] = 0.0
@@ -152,7 +171,8 @@ class TurnScene(PropScene):
 
     def _send(self, commands: np.ndarray) -> None:
         self.layer.act(commands[:, :JOINTS])
-        self.data.ctrl[self._travel] = commands[:, JOINTS:] * TRACK_SPEED
+        shares = belt_share(commands[:, JOINTS:], self.track_band)
+        self.data.ctrl[self._travel] = shares * TRACK_SPEED
 
     def _prepare(self, times: np.ndarray, commands: np.ndarray) -> None:
         tasks = self.tasks
