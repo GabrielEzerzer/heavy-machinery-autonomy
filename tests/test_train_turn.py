@@ -382,3 +382,37 @@ def test_a_checkpoint_without_a_filter_constant_reads_as_unfiltered(tmp_path):
     assert read_config(tmp_path)["smoothing"] == 0.28 == Settings().smoothing
     assert TurnSettings().smoothing == Settings().smoothing
     assert TurnSettings().wait == 0.0 and TurnSettings().ramp_down == (4.0, 6.0)
+
+
+def test_score_and_play_run_a_checkpoint_without_a_filter_constant_unfiltered(tmp_path,
+                                                                              monkeypatch):
+    import json
+    from argparse import Namespace
+
+    from hma.train import evaluate, play
+    from hma.train.__main__ import score
+    from hma.train.task import UNFILTERED
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    config = checkpoint / "config.json"
+    config.write_text(json.dumps({"mode": "residual", "scale": 0.3}), encoding="utf-8")
+    seen = []
+
+    def fake_score(rung, mode, seeds, machines, procs, path, settings=None, task="prop"):
+        seen.append(settings)
+        return []
+
+    def fake_watch(rung, seed, policy=None, mode="residual", settings=None, task=None,
+                   kind="prop"):
+        seen.append(settings)
+        return []
+
+    monkeypatch.setattr(evaluate, "score", fake_score)
+    monkeypatch.setattr(evaluate, "write", lambda rows, out, name: config)
+    monkeypatch.setattr(evaluate, "load_policy", lambda path: None)
+    monkeypatch.setattr(play, "watch", fake_watch)
+    score(Namespace(checkpoint=str(checkpoint), task=None, rung="nominal",
+                    out=str(tmp_path / "out"), dev_size=1, machines=1, procs=1))
+    play.watch_checkpoint("nominal", SEED, str(checkpoint))
+    assert [s.smoothing for s in seen if s is not None] == [UNFILTERED, UNFILTERED]
