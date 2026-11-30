@@ -144,6 +144,14 @@ def test_a_reset_clears_its_own_filter_state_and_leaves_its_neighbours():
     assert np.all(scene.smooth[1] == 0.0)
 
 
+@pytest.mark.parametrize("kind, smoothing", [(PropScene, 0.0), (PropScene, -0.1),
+                                             (PropScene, 1.5), (TurnScene, math.nan)])
+def test_a_filter_constant_outside_zero_to_one_is_refused_when_the_scene_is_built(kind,
+                                                                                  smoothing):
+    with pytest.raises(ValueError, match="filter constant"):
+        kind(1, "nominal", settings=replace(kind.settings_type(), smoothing=smoothing))
+
+
 @pytest.mark.parametrize("rung, machines, decisions", [("ground", 3, 60), ("nominal", 2, 120)])
 def test_resetting_one_machine_leaves_its_neighbours_bit_for_bit(rung, machines, decisions):
     actions = np.random.default_rng(1).uniform(-0.3, 0.3, (decisions, machines, 4))
@@ -191,11 +199,10 @@ def test_observations_stay_finite_and_in_bounds_under_random_actions(machine):
     scene = Corner(machine, 2, "ground", mode="direct")
     seen = [scene.reset(0, SEED), scene.reset(1, SEED + 1)]
     rng = np.random.default_rng(5)
-    lowest = Settings().floor - sum(Settings().weights.values())
     for k in range(120):
         obs, reward, done, info = scene.step(rng.uniform(-1.0, 1.0, (2, 4)))
         seen += list(obs)
-        assert np.all((reward >= lowest) & (reward <= 1.0))
+        assert np.all((reward >= 0.0) & (reward <= 1.0))
         for i in np.flatnonzero(done):
             seen.append(scene.reset(i, SEED + 10 + k))
     seen = np.array(seen)
