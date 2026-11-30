@@ -1084,7 +1084,7 @@ On `nominal` every failure is the tilt band alone: the turn, the slide, the roll
 
 - The travel drive is a velocity actuator with fixed force and power caps, not travel motors in the hydraulic circuit (see *Actions*).
 - The track dead band and its drawn range are assumptions with no source behind them (see *Actions*). A belt starts at once when its command leaves the band, with no delay or lag. The baseline compensates for the nominal band of 0.1 only, so on `machines` its belt speeds are off by up to 0.017 m/s.
-- A turning checkpoint or snapshot saved before the dead band is scored and played with it, with no warning, because the band is not stored in a checkpoint's config.
+- A turning checkpoint or snapshot saved before the dead band is scored, played or resumed with it, with no warning, because the band is not stored in a checkpoint's config. Such a snapshot holds no bands, so the episodes running in it when training resumes keep the bands of the scene they are restored into until they reset.
 - At the first and last decision of the turn the baseline's track command steps to or from ±0.1, so a small learned correction that sat inside the band before the turn moves one belt and not the other at that decision; its effect on learning is untested.
 - A turn made by the swing and the hop together with the belts is caught only beyond 1.5°: the belt condition allows that much heading that the belts did not drive.
 - The bucket's teeth or cutting edge on the ground are modelled by the same steel contact as propping; the ground does not deform, so a real bucket would dig in or be dragged differently.

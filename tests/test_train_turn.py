@@ -103,6 +103,19 @@ def test_same_seed_gives_the_same_turning_episode_bit_for_bit():
     assert same(*episodes)
 
 
+def test_a_restored_scene_carries_the_drawn_track_bands():
+    scene = TurnScene(2, "machines")
+    scene.reset(0, SEED)
+    scene.reset(1, SEED + 2)
+    saved = pickle.loads(pickle.dumps(scene.snapshot()))
+    other = TurnScene(2, "machines")
+    other.reset(0, 11)
+    other.reset(1, 12)
+    assert not np.array_equal(scene.track_band, other.track_band)
+    other.restore(saved)
+    assert np.array_equal(scene.track_band, other.track_band)
+
+
 def test_save_restore_and_replay_mid_turn_is_bit_for_bit():
     scene = TurnScene(2, "nominal")
     scene.reset(0, SEED)
