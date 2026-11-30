@@ -65,6 +65,7 @@ class Settings:
     still: float = 0.02
     scale: float = 0.3
     smoothing: float = 0.28
+    accumulate: float = 0.28
 
 
 UNFILTERED = 1.0

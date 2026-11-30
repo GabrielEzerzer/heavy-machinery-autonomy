@@ -114,7 +114,8 @@ def test_save_restore_and_replay_is_bit_for_bit():
                                              (PropScene, UNFILTERED)])
 def test_a_step_in_the_action_reaches_the_valves_through_the_filter(kind, smoothing):
     assert -0.1 / math.log(1.0 - Settings().smoothing) == pytest.approx(0.3, abs=0.01)
-    scene = kind(1, "nominal", settings=replace(kind.settings_type(), smoothing=smoothing))
+    scene = kind(1, "nominal", settings=replace(kind.settings_type(), smoothing=smoothing,
+                                                accumulate=0.0))
     scene.reset(0, SEED)
     baselines, sent = [], []
     plain, send = scene.baseline, scene._send
@@ -143,6 +144,53 @@ def test_a_reset_clears_its_own_filter_state_and_leaves_its_neighbours():
     assert np.array_equal(scene.smooth[0], kept)
     assert np.all(scene.smooth[1] == 0.0)
 
+
+
+@pytest.mark.parametrize("kind", [PropScene, TurnScene])
+def test_the_valve_correction_holds_at_zero_action_and_moves_linearly_under_a_steady_one(kind):
+    settings = kind.settings_type()
+    gain, scale, smoothing = settings.accumulate, settings.scale, settings.smoothing
+    assert scale * gain == pytest.approx(scale * smoothing)
+    scene = kind(1, "nominal", settings=settings)
+    scene.reset(0, SEED)
+    baselines, sent = [], []
+    plain, send = scene.baseline, scene._send
+    scene.baseline = lambda: baselines.append(plain()) or baselines[-1]
+    scene._send = lambda commands: sent.append(np.copy(commands)) or send(commands)
+    steady, rest = np.full((1, scene.actions), 0.5), np.zeros((1, scene.actions))
+    run(scene, [steady] * 3 + [rest] * 4 + [-steady] * 2 + [np.ones((1, scene.actions))] * 5)
+    valves = [0.5 * gain * k for k in (1, 2, 3)] + [1.5 * gain] * 4
+    valves += [1.5 * gain - 0.5 * gain * k for k in (1, 2)]
+    valves += [min(0.5 * gain + gain * k, 1.0) for k in range(1, 6)]
+    tracks, level = [], 0.0
+    for a in [0.5] * 3 + [0.0] * 4 + [-0.5] * 2 + [1.0] * 5:
+        level += smoothing * (a - level)
+        tracks.append(level)
+    assert valves[-1] == 1.0
+    for b, u, v, w in zip(baselines, sent, valves, tracks, strict=True):
+        assert np.allclose(u[0, :4], np.clip(b[0, :4] + scale * v, -1.0, 1.0), rtol=0.0,
+                           atol=1e-12)
+        if kind is TurnScene:
+            assert np.allclose(u[0, 4:], np.clip(b[0, 4:] + scale * w, -1.0, 1.0), rtol=0.0,
+                               atol=1e-12)
+    scene.reset(0, SEED + 1)
+    assert np.all(scene.smooth == 0.0)
+
+
+def test_an_accumulator_gain_outside_zero_to_one_is_refused_and_a_snapshot_keeps_its_own():
+    with pytest.raises(ValueError, match="accumulator gain"):
+        PropScene(1, "nominal", settings=replace(Settings(), accumulate=1.5))
+    scene = PropScene(1, "nominal")
+    scene.reset(0, SEED)
+    run(scene, [np.full((1, 4), 0.5)] * 3)
+    saved = scene.snapshot()
+    other = PropScene(1, "nominal")
+    other.reset(0, SEED)
+    other.restore(saved)
+    assert np.array_equal(other.smooth, scene.smooth) and np.all(other.smooth != 0.0)
+    filtered = PropScene(1, "nominal", settings=replace(Settings(), accumulate=0.0))
+    with pytest.raises(ValueError, match="different settings"):
+        filtered.restore(saved)
 
 
 @pytest.mark.parametrize("kind", [PropScene, TurnScene])
@@ -346,7 +394,7 @@ def test_an_untrained_residual_policy_sends_the_baseline_plus_its_scaled_action(
     from hma.train.__main__ import COMMAND_NOISE, EGLI_HUTTER, SPREAD, build_model
     from hma.train.vec import SceneVecEnv
 
-    scale, smoothing = Settings().scale, Settings().smoothing
+    scale, gain = Settings().scale, Settings().accumulate
     assert SPREAD["residual"] * scale == pytest.approx(COMMAND_NOISE)
     env = SceneVecEnv(1, "nominal", "residual", 0, seeds=[DEV_BASE + 4])
     venv = VecNormalize(env, norm_obs=True, norm_reward=False, gamma=EGLI_HUTTER["gamma"])
@@ -372,7 +420,7 @@ def test_an_untrained_residual_policy_sends_the_baseline_plus_its_scaled_action(
     smooth = np.zeros(4)
     for k, (b, a, u) in enumerate(zip(baselines, actions, sent, strict=True)):
         smooth = np.zeros(4) if k in starts else smooth
-        smooth = smooth + smoothing * (a[0] - smooth)
+        smooth = np.clip(smooth + gain * a[0], -1.0, 1.0)
         assert np.array_equal(u, np.clip(b + scale * smooth, -1.0, 1.0))
 
 

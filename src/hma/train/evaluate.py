@@ -59,7 +59,7 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 
 
 def read_config(path: Path) -> dict:
-    return {"smoothing": UNFILTERED,
+    return {"smoothing": UNFILTERED, "accumulate": 0.0,
             **json.loads((path / "config.json").read_text(encoding="utf-8"))}
 
 

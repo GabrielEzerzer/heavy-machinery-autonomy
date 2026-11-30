@@ -502,7 +502,7 @@ def test_a_full_scale_action_opens_a_valve_past_the_widest_drawn_dead_zone():
     s = Settings()
     for _ in range(30):
         scene.step(np.ones((1, 4)))
-    assert np.allclose(scene.sent, s.scale * (1.0 - (1.0 - s.smoothing) ** 30))
+    assert np.allclose(scene.sent, s.scale * min(30 * s.accumulate, 1.0))
     assert np.all(np.abs(scene.layer._spool[0]) > widest)
 
 

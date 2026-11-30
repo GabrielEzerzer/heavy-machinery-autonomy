@@ -581,6 +581,7 @@ def test_a_checkpoint_without_a_filter_constant_reads_as_unfiltered(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"mode": "residual", "scale": 0.3}), encoding="utf-8")
     assert read_config(tmp_path)["smoothing"] == UNFILTERED == 1.0
+    assert read_config(tmp_path)["accumulate"] == 0.0
     path.write_text(json.dumps({"scale": 0.3, "smoothing": 0.28}), encoding="utf-8")
     assert read_config(tmp_path)["smoothing"] == 0.28 == Settings().smoothing
     assert TurnSettings().smoothing == Settings().smoothing
@@ -619,3 +620,4 @@ def test_score_and_play_run_a_checkpoint_without_a_filter_constant_unfiltered(tm
                     out=str(tmp_path / "out"), dev_size=1, machines=1, procs=1))
     play.watch_checkpoint("nominal", SEED, str(checkpoint))
     assert [s.smoothing for s in seen if s is not None] == [UNFILTERED, UNFILTERED]
+    assert [s.accumulate for s in seen if s is not None] == [0.0, 0.0]

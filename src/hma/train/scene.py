@@ -144,6 +144,9 @@ class PropScene:
         if not 0.0 < self.settings.smoothing <= UNFILTERED:
             raise ValueError(f"the filter constant must lie in (0, 1], not "
                              f"{self.settings.smoothing}")
+        if not 0.0 <= self.settings.accumulate <= 1.0:
+            raise ValueError(f"the accumulator gain must lie in [0, 1], not "
+                             f"{self.settings.accumulate}")
         model = load_scene(n)
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_WARMSTART)
         self.model, self.data = model, mujoco.MjData(model)
@@ -461,9 +464,13 @@ class PropScene:
             raise ValueError("every machine must be reset before the scene steps")
         commands = np.clip(actions, -1.0, 1.0)
         if self.mode == "residual":
-            smoothing = self.settings.smoothing
-            self.smooth = (commands if smoothing == UNFILTERED
-                           else self.smooth + smoothing * (commands - self.smooth))
+            smoothing, gain = self.settings.smoothing, self.settings.accumulate
+            smooth = (commands.copy() if smoothing == UNFILTERED
+                      else self.smooth + smoothing * (commands - self.smooth))
+            if gain > 0.0:
+                smooth[:, :JOINTS] = np.clip(self.smooth[:, :JOINTS] + gain * commands[:, :JOINTS],
+                                             -1.0, 1.0)
+            self.smooth = smooth
             commands = np.clip(self.baseline() + self.settings.scale * self.smooth, -1.0, 1.0)
         self._send(commands)
         n, dt, data, s = self.n, self.dt, self.data, self.settings
