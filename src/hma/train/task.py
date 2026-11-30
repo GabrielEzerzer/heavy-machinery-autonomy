@@ -52,7 +52,7 @@ class Settings:
     floor: float = 0.2
     weights: dict = field(default_factory=lambda: {"change": 0.03, "roll": 0.03, "slide": 0.03,
                                                    "landing": 0.05, "set_down": 0.05,
-                                                   "rate": 0.3})
+                                                   "rate": 0.75})
     roll_scale: float = math.radians(5.0)
     rate_scale: float = math.radians(6.0)
     slide_scale: float = 0.05
