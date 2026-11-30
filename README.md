@@ -875,18 +875,37 @@ On the nominal machine the default settings train: against the baseline seed by 
 
 On drawn machines the default exploration learned little in 5.4 million steps: against the baseline the tilt error fell by 0.148 ± 0.051° and the hold share in band rose by 0.067 ± 0.038. Its noise moves a valve command by about 0.02 and is redrawn every 0.1 s, and a drawn valve has a dead zone of up to 0.25 of the command and up to a second of delay and lag, so most of that noise never moves the machine. Wider noise learns slowly. Noise held for 0.8 s learns the hold in 1.4 million steps: against the baseline, the hold share in band rose by 0.683 ± 0.055 and the tilt error fell by 2.619 ± 0.217° at scale 0.3.
 
-Those controllers hold well and land badly. They take the bucket off the ground part-way through the set-down and let the front of the tracks fall, which the reward barely charged for ([issue 80](../../issues/80)); the median landing at `--hold 8`, scale 0.3, is 0.35 m/s against the baseline's 0.09 m/s. Of its 32 episodes that hold for 80% of the time and still fail, 29 fail on landing speed. A different charge on the landing itself, or the slower set-down alone, did not change that (issue 80). In traces of the slower set-down on `nominal` seeds the trained controller's commands changed by 0.04 to 0.10 of full range between decisions, against the baseline's 0.002 to 0.009, so the tilt came down in steps (issue 80); the filter on the correction and the rush term were added for that.
+Those controllers hold well and land badly. They take the bucket off the ground part-way through the set-down and let the front of the tracks fall, which the reward barely charged for ([issue 80](../../issues/80)); the median landing at `--hold 8`, scale 0.3, is 0.35 m/s against the baseline's 0.09 m/s. Of its 32 episodes that hold for 80% of the time and still fail, 29 fail on landing speed. A different charge on the landing itself, or the slower set-down alone, did not change that (issue 80). In traces of the slower set-down on `nominal` seeds the trained controller's commands changed by 0.04 to 0.10 of full range between decisions, against the baseline's 0.002 to 0.009, so the tilt came down in steps (issue 80). The filter on the correction was added for those steps, and the rush term to charge the fall of the front before it lands.
 
-**On the current task.** One training run with one seed on `machines`, `--hold 8 --spread 0.06`, scale 0.3, `--n-steps 300 --batch 9000`, 15 worker processes of eight machines for 100 minutes on 32 virtual processors, scored on the 64 development seeds of both level rungs, scene size 8. It was trained on the experiment commit 88116aa, not on this code: that commit has the same task, filter and reward, but its `config.json` has no filter constant, so this code scores it unfiltered unless `"smoothing": 0.28` is added to the file. Its rollout of 300 decisions was shorter than the longest episode (345 decisions).
+**On the current task.** Two variants, each trained with two seeds: the filter and the slower set-down without the rush term, and the same with the rush term. Each run trained on `machines` for 100 minutes, `--hold 8 --spread 0.06`, scale 0.3, `--n-steps 300 --batch 9000`, 15 worker processes of eight machines on 32 virtual processors, and was scored on the 64 development seeds of both level rungs, scene size 8. The runs without the rush term were trained on the experiment commit c60e92c and those with it on 88116aa, not on this code: both commits have this code's task and filter, and 88116aa also its reward. None of the four checkpoints' `config.json` files has a filter constant, so this code scores them unfiltered unless `"smoothing": 0.28` is added to the file. The scores below come from the runs' own scoring; with the constant added, this code gives the rush run of seed 0 the same outcome on each of the first 8 `machines` seeds. Each run's rollout of 300 decisions was shorter than the longest episode (345 decisions).
 
-| Rung | Controller | Control steps | Pass | Hold share in band | Tilt error | Landings at 0.3 m/s or more | Median landing |
-|---|---|---|---|---|---|---|---|
-| `nominal` | baseline | | 69% (44) | 0.70 | 1.21° | 0 | 0.031 m/s |
-| `nominal` | trained on `machines` | 3,361,680 | 77% (49) | 0.95 | 0.91° | 10 | 0.176 m/s |
-| `machines` | baseline | | 6% (4) | 0.24 | 3.61° | 14 | 0.101 m/s |
-| `machines` | trained on `machines` | 3,361,680 | 59% (38) | 0.93 | 0.74° | 18 | 0.212 m/s |
+| Rung | Controller | Training seed | Control steps | Pass | Hold share in band | Tilt error | Landings at 0.3 m/s or more | Median landing |
+|---|---|---|---|---|---|---|---|---|
+| `machines` | baseline | | | 6% (4) | 0.24 | 3.61° | 14 | 0.101 m/s |
+| `machines` | filter | 0 | 3,312,960 | 52% (33) | 0.91 | 0.83° | 28 | 0.270 m/s |
+| `machines` | filter | 1 | 3,306,120 | 44% (28) | 0.86 | 0.90° | 31 | 0.273 m/s |
+| `machines` | filter and rush | 0 | 3,361,680 | 59% (38) | 0.93 | 0.74° | 18 | 0.212 m/s |
+| `machines` | filter and rush | 1 | 3,295,920 | 42% (27) | 0.89 | 0.83° | 25 | 0.241 m/s |
+| `nominal` | baseline | | | 69% (44) | 0.70 | 1.21° | 0 | 0.031 m/s |
+| `nominal` | filter | 0 | 3,312,960 | 75% (48) | 0.90 | 0.96° | 10 | 0.195 m/s |
+| `nominal` | filter | 1 | 3,306,120 | 73% (47) | 0.94 | 0.86° | 11 | 0.218 m/s |
+| `nominal` | filter and rush | 0 | 3,361,680 | 77% (49) | 0.95 | 0.91° | 10 | 0.176 m/s |
+| `nominal` | filter and rush | 1 | 3,295,920 | 53% (34) | 0.87 | 0.88° | 21 | 0.235 m/s |
 
-Against the baseline seed by seed, on `machines` the hold share in band rose by 0.698 ± 0.057 and the tilt error fell by 2.870 ± 0.227° (mean ± standard error of the paired differences), with 36 passes gained and 2 lost; on `nominal`, which it never trained on, by 0.256 ± 0.054 and 0.306 ± 0.112°, with 14 gained and 9 lost. It still lands too hard: 18 landings at 0.3 m/s or more on `machines` and 10 on `nominal`, where the baseline has 14 and 0. Of its 26 failures on `machines`, 14 fail on the landing speed alone, 7 miss the hold band and 6 fail the set-down (each with the bucket left on the ground); on `nominal` all 10 hard landings are failures on the landing alone. The same run without the rush term (commit c60e92c, the filter and the slower set-down only) passed 33 on `machines` with 28 hard landings and a median landing of 0.270 m/s, and 48 on `nominal` with 10 and 0.195 m/s. Over the last ten points of the training curve the pass rate was 0.61 with the rush term against 0.48 without.
+Against the baseline seed by seed (mean ± standard error of the paired differences over the 64 seeds), every run raised the hold share in band and lowered the tilt error on both rungs:
+
+| Rung | Controller | Training seed | Hold share in band | Tilt error | Passes gained | Passes lost |
+|---|---|---|---|---|---|---|
+| `machines` | filter | 0 | +0.670 ± 0.057 | −2.783 ± 0.228° | 32 | 3 |
+| `machines` | filter | 1 | +0.621 ± 0.060 | −2.712 ± 0.242° | 26 | 2 |
+| `machines` | filter and rush | 0 | +0.698 ± 0.057 | −2.870 ± 0.227° | 36 | 2 |
+| `machines` | filter and rush | 1 | +0.650 ± 0.063 | −2.774 ± 0.224° | 25 | 2 |
+| `nominal` | filter | 0 | +0.203 ± 0.058 | −0.250 ± 0.102° | 11 | 7 |
+| `nominal` | filter | 1 | +0.245 ± 0.055 | −0.350 ± 0.115° | 12 | 9 |
+| `nominal` | filter and rush | 0 | +0.256 ± 0.054 | −0.306 ± 0.112° | 14 | 9 |
+| `nominal` | filter and rush | 1 | +0.169 ± 0.058 | −0.338 ± 0.110° | 10 | 20 |
+
+On `machines` the rush term lowered the number of hard landings in both seeds (18 and 25, against 28 and 31 without it) and the median landing (0.212 and 0.241 m/s, against 0.270 and 0.273 m/s). It did not reliably raise the pass count: 38 and 27 passes on `machines` against 33 and 28 without it, and on `nominal`, which none of the runs trained on, 49 and 34 against 48 and 47. The rush run of seed 1 passes fewer `nominal` seeds than the baseline (34 against 44), with 21 hard landings. Two seeds per variant cannot separate the variants on pass count: the two seeds of the rush variant differ by 11 passes on `machines` and 15 on `nominal`, more than any gap between the variants. Over the last ten points of the training curve the pass rate in training was 0.61 and 0.57 with the rush term and 0.48 and 0.46 without it. The rush term stays in the reward for the lower landing speeds on drawn machines; its effect on passes is not shown. Every trained run still lands harder than the baseline, which has 14 landings at 0.3 m/s or more on `machines` and none on `nominal`.
 
 **Limits.**
 
