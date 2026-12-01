@@ -253,6 +253,21 @@ def test_a_held_out_report_names_its_seeds_and_the_checkpoint_it_scored(tmp_path
     assert f"normalize.pkl SHA-256 {hashlib.sha256(b'statistics').hexdigest()}" in report
     assert "trained for 1234 steps on task prop, rung machines, seed 7." in report
     assert "### policy against baseline, seed by seed" in report
+    with pytest.raises(SystemExit, match="not written over an earlier one"):
+        main(["score", "--out", str(out), "--held-out", "1", "--machines", "1", "--procs", "1",
+              "--checkpoint", str(checkpoint)])
+    assert len(calls) == 2 and (out / "held_out_nominal.md").read_text(encoding="utf-8") == report
+
+    def rewritten(rung, mode, seeds, machines, procs, path, *rest, **more):
+        if path:
+            (checkpoint / "model.zip").write_bytes(b"other weights")
+        return scored(rung, mode, seeds, machines, procs, path, *rest, **more)
+
+    monkeypatch.setattr(evaluate, "score", rewritten)
+    with pytest.raises(SystemExit, match="changed while it was being scored"):
+        main(["score", "--out", str(tmp_path / "again"), "--held-out", "1", "--machines", "1",
+              "--procs", "1", "--checkpoint", str(checkpoint)])
+    assert not list((tmp_path / "again").glob("held_out_*"))
 
 
 def test_a_solver_failure_while_scoring_reruns_the_other_seeds_to_the_same_result(monkeypatch):

@@ -269,6 +269,11 @@ def score(args) -> None:
     out = output_dir(args.out)
     held = args.held_out is not None
     seeds = held_out_seeds(args.held_out) if held else dev_seeds(args.dev_size)
+    stem = "held_out" if held else "score"
+    name = f"{stem}_{args.rung}" if task == "prop" else f"{stem}_{task}_{args.rung}"
+    if held and any((out / f"{name}{end}").exists() for end in (".md", ".csv")):
+        raise SystemExit(f"{out} already holds a held-out table named {name}; a held-out score "
+                         "is not written over an earlier one")
     prints = fingerprint(checkpoint) if checkpoint and held else None
     rows = run(args.rung, "residual", seeds, args.machines, args.procs, None, task=task,
                held_out=held)
@@ -278,8 +283,6 @@ def score(args) -> None:
                                               smoothing=config["smoothing"]), task, held)
     if prints is not None and fingerprint(checkpoint) != prints:
         raise SystemExit("the checkpoint changed while it was being scored; score it again")
-    stem = "held_out" if held else "score"
-    name = f"{stem}_{args.rung}" if task == "prop" else f"{stem}_{task}_{args.rung}"
     path = write(rows, out, name, held_out_note(seeds, config, prints) if held else "")
     print(path.read_text(encoding="utf-8"))
 
