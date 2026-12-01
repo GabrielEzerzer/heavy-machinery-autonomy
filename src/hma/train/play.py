@@ -15,9 +15,10 @@ import numpy as np
 
 from hma.machine.model import MACHINE_SPACING, machine_prefix
 from hma.machine.render import apply_look, default_camera, draw_hydraulics, view_option
-from hma.train.scene import PropScene, _wrap
+from hma.train.scene import PropScene
+from hma.train.screen import Briefing, Screen
 from hma.train.task import HELD_OUT_BASE, Settings, Task
-from hma.train.turn import TASKS, TurnScene, _heading
+from hma.train.turn import TASKS
 
 LABELS = ("baseline", "trained")
 SIZES = {int(mujoco.mjtJoint.mjJNT_FREE): 7, int(mujoco.mjtJoint.mjJNT_BALL): 4}
@@ -78,38 +79,22 @@ def mirror(display: PropScene, scenes: list[PropScene]):
     return copy
 
 
-def texts(scenes: list[PropScene], outcomes: list) -> list[tuple]:
-    out = []
-    for label, scene, info, grid in zip(LABELS, scenes, outcomes,
-                                        (mujoco.mjtGridPos.mjGRID_TOPLEFT,
-                                         mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT), strict=True):
-        commanded, measured = np.degrees(scene.tilt(0))
-        state = "running" if info is None else ("pass" if info["passed"] else "fail")
-        names, values = (f"{label}\ncommanded tilt\nmeasured tilt",
-                         f"{state}\n{commanded:.1f} deg\n{measured:.1f} deg")
-        if isinstance(scene, TurnScene):
-            heading = float(_wrap(_heading(scene._base_rot()[0]) - scene.heading0[0]))
-            goal = scene.tasks[0].heading_at(scene.k[0] * scene.period)
-            names += "\ncommanded heading\nmeasured heading"
-            values += f"\n{math.degrees(goal):.1f} deg\n{math.degrees(heading):.1f} deg"
-        out.append((mujoco.mjtFontScale.mjFONTSCALE_150, grid, names, values))
-    return out
-
-
 def watch(rung: str, seed: int, policy=None, mode: str = "residual",
           settings: Settings | None = None, task: Task | None = None,
-          kind: str = "prop") -> list[dict]:
+          kind: str = "prop", briefing: Briefing | None = None) -> list[dict]:
     import mujoco.viewer
 
     steps = episodes(rung, seed, policy, mode, settings, task, kind)
     scenes, outcomes = next(steps)
+    screen = Screen(scenes, policy is not None, briefing)
     display = TASKS[kind](2, rung)
     for slot in range(2):
         display.reset(slot, seed, task)
     copy = mirror(display, scenes)
     copy()
     before = set(threading.enumerate())
-    with mujoco.viewer.launch_passive(display.model, display.data) as viewer:
+    with mujoco.viewer.launch_passive(display.model, display.data, show_left_ui=False,
+                                      show_right_ui=False) as viewer:
         with viewer.lock():
             camera = default_camera(display.model, display.data)
             viewer.cam.lookat[:] = camera.lookat
@@ -119,17 +104,21 @@ def watch(rung: str, seed: int, policy=None, mode: str = "residual",
             viewer.opt.sitegroup[:] = option.sitegroup
             viewer.opt.flags[:] = option.flags
             apply_look(viewer.user_scn)
-        start, frames = time.perf_counter(), 0
+        start, frames, speed = time.perf_counter(), 0, 1.0
         while viewer.is_running():
             running = None in outcomes
             if running:
                 scenes, outcomes = next(steps)
+                screen.record()
+                if frames:
+                    speed = min(1.0, frames * scenes[0].period / (time.perf_counter() - start))
             with viewer.lock():
                 if running:
                     copy()
                 viewer.user_scn.ngeom = 0
                 draw_hydraulics(display.model, display.data, viewer.user_scn)
-            viewer.set_texts(texts(scenes, outcomes))
+            viewer.set_texts(screen.texts(outcomes, speed))
+            viewer.set_figures(screen.plots(viewer.viewport))
             viewer.sync()
             if running and None not in outcomes:
                 for label, scene, info in zip(LABELS, scenes, outcomes, strict=True):
@@ -154,12 +143,13 @@ def checkpoint_config(checkpoint: str, kind: str) -> dict:
 
 
 def watch_checkpoint(rung: str, seed: int, checkpoint: str | None = None,
-                     task: Task | None = None, kind: str = "prop") -> list[dict]:
+                     task: Task | None = None, kind: str = "prop",
+                     briefing: Briefing | None = None) -> list[dict]:
     if not checkpoint:
-        return watch(rung, seed, task=task, kind=kind)
+        return watch(rung, seed, task=task, kind=kind, briefing=briefing)
     from hma.train.evaluate import load_policy
 
     config = checkpoint_config(checkpoint, kind)
     return watch(rung, seed, load_policy(Path(checkpoint)), config["mode"],
                  TASKS[kind].settings_type(scale=config["scale"], smoothing=config["smoothing"]),
-                 task, kind)
+                 task, kind, briefing)

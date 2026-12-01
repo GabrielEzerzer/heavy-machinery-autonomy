@@ -12,7 +12,7 @@ import pytest
 
 from conftest import task_json
 from hma.task import DEMO_SCENE
-from hma.task.__main__ import main, run_plan
+from hma.task.__main__ import DEMO_MACHINES, main, run_plan
 from hma.task.checks import LIMITS, Plan
 from hma.task.prop import LIFT_M, PITCH, RAMP_DOWN_S, RAMP_S, TARGET, CannotRun, prop_task
 from hma.task.scene import Pose, Scene, Zone
@@ -112,21 +112,52 @@ def test_the_demo_instruction_goes_from_approval_to_a_task_in_the_viewer(capsys,
     code = main([INSTRUCTION, "--run", "--cache", str(tmp_path)], source=prop_source(),
                 confirm=lambda plan: True, show=lambda *args: shown.append(args) or (None, None))
     out = capsys.readouterr().out
-    ((rung, seed, checkpoint, task, kind),) = shown
+    ((rung, seed, checkpoint, task, kind, briefing),) = shown
     assert code == 0 and (rung, seed, checkpoint, kind) == ("nominal", DEV_BASE, None, "prop")
     assert task.prop_x == pytest.approx(4.3) and task.hold == 5.0
     assert "Running: the bucket presses 4.30 m ahead" in out
+    assert (briefing.instruction, briefing.source, briefing.machine) == (INSTRUCTION, "model", None)
+    assert briefing.plan == "prop the machine on its bucket, hold 5 s, set down"
+    assert [name for name, passed in briefing.checks if passed] == [
+        "schema", "fields and ranges", "reach", "safety rules", "path", "operator confirmation"]
+
+
+def test_machine_n_runs_the_nth_seed_of_the_table_on_the_machines_rung(capsys, tmp_path):
+    shown = []
+    for _ in range(2):
+        assert main([INSTRUCTION, "--run", "--machine", "3", "--cache", str(tmp_path)],
+                    source=prop_source(), confirm=lambda plan: True,
+                    show=lambda *args: shown.append(args) or (None, None)) == 0
+    assert [(a[0], a[1]) for a in shown] == [("machines", DEMO_MACHINES[2])] * 2
+    assert [(a[5].machine, a[5].machines, a[5].source) for a in shown] == [
+        (3, 5, "model"), (3, 5, "cache")]
+
+
+@pytest.mark.parametrize(("extra", "reason"), [
+    (["--machine-seed", str(DEV_BASE)], "cannot be combined with --machine-seed"),
+    (["--rung", "nominal"], "cannot be combined with --rung nominal"),
+    (["--rung", "ground"], "cannot be combined with --rung ground"),
+    (["--machine", "6"], "argument --machine: invalid choice"),
+])
+def test_machine_is_refused_with_a_seed_or_another_rung_before_the_model_is_asked(capsys,
+                                                                                 extra, reason):
+    def never(*args):
+        raise AssertionError("the model was asked")
+
+    with pytest.raises(SystemExit) as stop:
+        main([INSTRUCTION, "--run", "--machine", "1", *extra], source=never)
+    assert stop.value.code == 2 and reason in capsys.readouterr().err
 
 
 def test_a_runnable_plan_runs_both_machines_to_the_end_and_prints_both_outcomes(capsys):
-    def headless(rung, seed, checkpoint, task, kind):
+    def headless(rung, seed, checkpoint, task, kind, briefing=None):
         *_, (scenes, outcomes) = episodes(rung, seed, task=task, kind=kind)
         for label, scene, info in zip(("baseline", "trained"), scenes, outcomes, strict=True):
             assert scene.tasks[0] is task
             print(summary(label, info, scene))
         return outcomes
 
-    args = argparse.Namespace(machine_seed=None, rung="nominal", checkpoint=None)
+    args = argparse.Namespace(machine_seed=None, machine=None, rung="nominal", checkpoint=None)
     assert run_plan(replace(PROP, prop_xy=(6.5, 0.0)), args, headless) == 0
     out = capsys.readouterr().out
     assert "the bucket presses 6.50 m ahead" in out and "hold 5 s" in out

@@ -7,6 +7,8 @@ import argparse
 import math
 import sys
 from collections.abc import Callable
+from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from hma.task.body import MachineBody
 from hma.task.cache import PlanCache
@@ -16,6 +18,11 @@ from hma.task.pipeline import plan_task
 from hma.task.reach import MachineArm
 from hma.task.scene import DEMO_SCENE
 from hma.task.spec import TaskType
+
+if TYPE_CHECKING:
+    from hma.train.screen import Briefing
+
+DEMO_MACHINES = (10000016, 10000022, 10000004, 10000019, 10000029)
 
 
 def ask_operator(plan: Plan) -> bool:
@@ -51,7 +58,8 @@ def running(task, kind: str) -> str:
             f"ramp down {task.ramp_down:g} s, re-centre {task.recentre:g} s")
 
 
-def run_plan(plan: Plan, args: argparse.Namespace, show: Callable | None) -> int:
+def run_plan(plan: Plan, args: argparse.Namespace, show: Callable | None,
+             briefing: Briefing | None = None) -> int:
     from hma.task.prop import CannotRun, prop_task
     from hma.task.turn import turn_task
     from hma.train.play import checkpoint_config, watch_checkpoint
@@ -59,6 +67,8 @@ def run_plan(plan: Plan, args: argparse.Namespace, show: Callable | None) -> int
 
     builders = {TaskType.prop: ("prop", prop_task), TaskType.turn: ("turn", turn_task)}
     seed = dev_seeds(1)[0] if args.machine_seed is None else args.machine_seed
+    if args.machine is not None:
+        seed = DEMO_MACHINES[args.machine - 1]
     try:
         if seed >= HELD_OUT_BASE:
             raise CannotRun("held-out seeds are never played; give a development seed.")
@@ -83,7 +93,9 @@ def run_plan(plan: Plan, args: argparse.Namespace, show: Callable | None) -> int
         f"Running: {running(task, kind)}; {args.rung} rung, machine seed {seed}; "
         f"baseline beside {args.checkpoint or 'the baseline'}."
     )
-    outcomes = (show or watch_checkpoint)(args.rung, seed, args.checkpoint, task, kind)
+    if briefing is not None and args.machine is not None:
+        briefing = replace(briefing, machine=args.machine, machines=len(DEMO_MACHINES))
+    outcomes = (show or watch_checkpoint)(args.rung, seed, args.checkpoint, task, kind, briefing)
     if None in outcomes:
         print("The viewer was closed before the episode ended.")
     return 0
@@ -104,12 +116,22 @@ def main(
     parser.add_argument("--checkpoint",
                         help="with --run: a checkpoint trained on the plan's task "
                              "(default: baseline twice)")
-    parser.add_argument("--rung", choices=("nominal", "machines", "ground"), default="nominal",
-                        help="with --run: one nominal machine, or one drawn from --machine-seed; "
-                             "a planned task cannot run on the ground rung")
+    parser.add_argument("--rung", choices=("nominal", "machines", "ground"),
+                        help="with --run: one nominal machine (the default), or one drawn from "
+                             "--machine-seed; a planned task cannot run on the ground rung")
     parser.add_argument("--machine-seed", type=int,
                         help="with --run: a development seed (default: the first one)")
+    parser.add_argument("--machine", type=int, choices=range(1, len(DEMO_MACHINES) + 1),
+                        help="with --run: the N-th of five drawn machines on which both trained "
+                             "controllers were checked beforehand to pass, on the machines rung")
     args = parser.parse_args(argv)
+    if args.machine is not None:
+        if args.machine_seed is not None:
+            parser.error("--machine picks the machine; it cannot be combined with --machine-seed")
+        if args.rung not in (None, "machines"):
+            parser.error("--machine runs on the machines rung; it cannot be combined with "
+                         f"--rung {args.rung}")
+    args.rung = args.rung or ("machines" if args.machine is not None else "nominal")
 
     print(f"Instruction: {args.instruction}")
     try:
@@ -132,7 +154,14 @@ def main(
         print(f"  6. {result.name}: {'pass' if result.passed else 'FAIL'} - {result.reason}")
     if report.approved:
         print(f"APPROVED: {report.plan.describe()}")
-        return run_plan(report.plan, args, show) if args.run else 0
+        if not args.run:
+            return 0
+        from hma.train.screen import Briefing
+
+        briefing = Briefing(args.instruction, report.plan.describe(),
+                            tuple((r.name, r.passed) for r in report.results),
+                            "cache" if outcome.from_cache else "model")
+        return run_plan(report.plan, args, show, briefing)
     refusal = report.refusal
     print(f"REFUSED at {refusal.name}: {refusal.reason}" if refusal else "REFUSED")
     return 1
