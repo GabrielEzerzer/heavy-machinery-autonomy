@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -35,7 +36,7 @@ from hma.hydraulics.params import CURVE_SEGMENTS
 from hma.machine import JOINT_NAMES
 from hma.train.evaluate import ROUNDS, _filler, episode_row
 from hma.train.scene import CONTROL_HZ, PropScene, warm_compiled_step
-from hma.train.task import PropPath, dev_seeds
+from hma.train.task import PropPath, Settings, dev_seeds
 
 DT = 0.005
 WINDOW = 0.2
@@ -297,8 +298,17 @@ def read_csv(path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def failures(row: dict) -> list[str]:
+    info = {"cause": row["cause"] or None, "hold_share": float(row["hold_share"]),
+            "landing": float(row["landing"]), "bucket_down": row["bucket_down"] == "True",
+            "front_down": row["front_down"] == "True",
+            "front_carried": float(row["front_carried"]),
+            "front_speed": float(row["front_speed"])}
+    return PropScene.reasons(SimpleNamespace(settings=Settings()), info)
+
+
 def outcome_rank(row: dict) -> tuple:
-    failed = [r for r in row["failed"].split("; ") if r]
+    failed = failures(row)
     return (row["passed"] == "True", -len(failed), float(row["hold_share"]),
             -float(row["landing"]))
 
@@ -319,7 +329,7 @@ def summary(rows: list[dict]) -> list[str]:
     counts: dict[str, int] = {}
     for r in rows:
         if r["passed"] != "True":
-            for reason in filter(None, r["failed"].split("; ")):
+            for reason in failures(r):
                 counts[reason] = counts.get(reason, 0) + 1
     lines = [f"passes {passed} of {len(rows)}; landing median {np.median(landing):.3f} m/s, "
              f"90th percentile {np.quantile(landing, 0.9):.3f} m/s; hold share in band "
@@ -343,42 +353,39 @@ def load_bands(windows: list[dict]) -> list[str]:
     return lines
 
 
-def report(out: Path, rung: str, trained: Path | None, knobs) -> None:
-    default = (CONTROLLER_GAIN, 1.0, CONTROLLER_RAMP, 0, 1)
-    informed_name = knob_key(tuple(knobs) if knobs else default)
-    sets = {"baseline": read_csv(out / f"baseline_{rung}.csv"),
-            "informed": read_csv(out / f"{informed_name}_{rung}.csv")}
-    search = read_csv(out / f"search_{rung}.csv")
-    best = best_per_seed(search + sets["informed"])
-    sets["tuned"] = [best[int(r["seed"])] for r in sets["informed"]]
+def report(out: Path, rung: str, trained: Path | None) -> None:
+    runs = sorted(path for path in out.glob(f"*_{rung}.csv")
+                  if path.stem == f"baseline_{rung}" or path.stem.startswith("g"))
+    sets = {path.stem[:-len(rung) - 1]: read_csv(path) for path in runs}
+    told = [r for name, rows in sets.items() if name.startswith("g")
+            and not name.endswith("_nominal") for r in rows]
+    search_path = out / f"search_{rung}.csv"
+    search = read_csv(search_path) if search_path.exists() else []
+    best = best_per_seed(search + told)
+    seeds = [int(r["seed"]) for r in sets["baseline"]]
+    sets["tuned"] = [best[s] for s in seeds]
+    if trained is not None:
+        sets["trained"] = [r for r in read_csv(trained)
+                           if r["controller"] == "policy" and int(r["seed"]) in set(seeds)]
     lines = [f"# Ceiling check, rung {rung}", ""]
     for name, rows in sets.items():
         lines += [f"## {name}", *summary(rows), ""]
-    seeds = [int(r["seed"]) for r in sets["baseline"]]
     passed = {s: False for s in seeds}
-    for rows in sets.values():
+    for rows in [*sets.values(), search]:
         for r in rows:
             passed[int(r["seed"])] |= r["passed"] == "True"
-    if trained is not None:
-        policy = [r for r in read_csv(trained) if r["controller"] == "policy"]
-        sets["trained"] = policy
-        lines += ["## trained", *summary([r for r in policy if int(r["seed"]) in passed]), ""]
-        for r in policy:
-            if int(r["seed"]) in passed:
-                passed[int(r["seed"])] |= r["passed"] == "True"
     never = [s for s in seeds if not passed[s]]
     lines += [f"## passed by nothing: {len(never)}", "", " ".join(map(str, never)), ""]
-    windows = []
-    for name in ("baseline", informed_name):
-        path = out / f"{name}_{rung}_landings.csv"
-        if path.exists():
-            windows += read_csv(path)
-    tuned_keys = {(int(r["seed"]), r["controller"]) for r in sets["tuned"]}
-    path = out / f"search_{rung}_landings.csv"
-    if path.exists():
-        windows += [w for w in read_csv(path)
-                    if (int(w["seed"]), w["controller"]) in tuned_keys]
-    lines += ["## front load after a landing, runs made here", "", *load_bands(windows), ""]
+    windows = [w for path in out.glob(f"*_{rung}_landings.csv") for w in read_csv(path)]
+    hardest: dict[tuple, dict] = {}
+    for w in windows:
+        key = (w["controller"], w["seed"], w["track"])
+        if key not in hardest or float(w["speed"]) > float(hardest[key]["speed"]):
+            hardest[key] = w
+    lines += ["## front load after a landing, every run made here", "",
+              "Every landing window:", "", *load_bands(windows), "",
+              "The hardest landing of each track in each episode:", "",
+              *load_bands(list(hardest.values())), ""]
     text = "\n".join(lines)
     (out / f"report_{rung}.md").write_text(text, encoding="utf-8")
     write_csv(sets["tuned"], out / f"tuned_{rung}.csv")
@@ -407,13 +414,14 @@ def main() -> None:
         write_csv(rows, args.out / f"{name}.csv")
         write_csv(windows, args.out / f"{name}_landings.csv")
     elif args.what == "search":
-        points = [tuple(p) for p in itertools.product(*args.grid)]
+        grids = args.grid if isinstance(args.grid[0][0], list) else [args.grid]
+        points = [tuple(p) for grid in grids for p in itertools.product(*grid)]
         jobs = [(args.rung, g, p) for p in points for g in groups(seeds)]
         rows, windows = run_many(jobs, args.procs)
         write_csv(rows, args.out / f"search_{args.rung}.csv")
         write_csv(windows, args.out / f"search_{args.rung}_landings.csv")
     elif args.what == "report":
-        report(args.out, args.rung, args.trained, args.knobs)
+        report(args.out, args.rung, args.trained)
     else:
         everything = dev_seeds(args.size)
         k = everything.index(args.seed)
