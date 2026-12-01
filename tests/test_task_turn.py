@@ -42,8 +42,8 @@ def turn_source(marker="M2"):
 
 
 def args(**changes):
-    return argparse.Namespace(**{"machine_seed": None, "rung": "nominal", "checkpoint": None,
-                                 **changes})
+    return argparse.Namespace(**{"machine_seed": None, "machine": None, "rung": "nominal",
+                                 "checkpoint": None, **changes})
 
 
 def checkpoint(tmp_path, task):
@@ -68,7 +68,7 @@ def test_a_turn_plan_becomes_a_task_with_its_distance_and_every_other_value_mid_
 
 @pytest.mark.parametrize(("marker", "side"), [(FAR, "left"), (NEAR, "right")])
 def test_the_plan_turns_the_machine_to_face_its_marker_either_way(capsys, marker, side):
-    def headless(rung, seed, checkpoint, task, kind):
+    def headless(rung, seed, checkpoint, task, kind, briefing=None):
         *_, (scenes, outcomes) = episodes(rung, seed, task=task, kind=kind)
         for label, scene, info in zip(("baseline", "trained"), scenes, outcomes, strict=True):
             print(summary(label, info, scene))
@@ -119,7 +119,7 @@ def test_an_approved_turn_goes_to_the_viewer_as_a_turning_task(capsys, tmp_path)
     code = main([INSTRUCTION, "--run", "--cache", str(tmp_path)], source=turn_source(),
                 confirm=lambda plan: True, show=lambda *a: shown.append(a) or (None, None))
     out = capsys.readouterr().out
-    ((rung, seed, ckpt, task, kind),) = shown
+    ((rung, seed, ckpt, task, kind, briefing),) = shown
     assert code == 0 and (rung, seed, ckpt, kind) == ("nominal", DEV_BASE, None, "turn")
     assert isinstance(task, TurnTask) and task.prop_x == pytest.approx(4.3)
     assert ("Running: turn the tracks 14.0 degrees to the left (counter-clockwise from above) "

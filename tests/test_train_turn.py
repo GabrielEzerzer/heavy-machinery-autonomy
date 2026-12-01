@@ -608,7 +608,7 @@ def test_score_and_play_run_a_checkpoint_without_a_filter_constant_unfiltered(tm
         return []
 
     def fake_watch(rung, seed, policy=None, mode="residual", settings=None, task=None,
-                   kind="prop"):
+                   kind="prop", briefing=None):
         seen.append(settings)
         return []
 

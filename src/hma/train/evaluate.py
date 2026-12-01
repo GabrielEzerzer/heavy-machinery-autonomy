@@ -37,20 +37,26 @@ FILLER = DEV_BASE - 1
 ROUNDS = 4
 
 
+def machine_columns(machine, friction: float) -> dict:
+    return {"friction": friction, "delay": float(np.mean(machine.delay)),
+            "lag": float(np.mean(machine.lag)), "deadband": float(np.mean(machine.deadband)),
+            "sensor_latency": machine.sensor_latency, "counterweight": machine.counterweight,
+            "link_mass": float(np.mean(machine.link_mass)),
+            "seal_friction": machine.seal_friction}
+
+
 def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
-    task, ground, machine = scene.tasks[slot], scene.grounds[slot], scene.machines[slot]
+    task, ground = scene.tasks[slot], scene.grounds[slot]
+    drawn = machine_columns(scene.machines[slot], scene.frictions[slot])
     return {
         "controller": controller, "rung": scene.rung, "scene_size": scene.n, "slot": slot,
         **{k: v for k, v in info.items() if k not in ("truncated", "cut_short")},
         "target": task.target, "ramp_up": task.ramp_up, "hold": task.hold,
         "ramp_down": task.ramp_down, "prop_x": task.prop_x, "pitch": task.pitch,
-        "friction": scene.frictions[slot], "slope": math.atan(math.hypot(*ground.grade)),
+        "friction": drawn.pop("friction"), "slope": math.atan(math.hypot(*ground.grade)),
         "grade_along": ground.grade[0], "grade_across": ground.grade[1],
         "features": len(ground.boxes) + len(ground.bumps), "press_height": scene.heights[slot],
-        "delay": float(np.mean(machine.delay)),
-        "lag": float(np.mean(machine.lag)), "deadband": float(np.mean(machine.deadband)),
-        "sensor_latency": machine.sensor_latency, "counterweight": machine.counterweight,
-        "link_mass": float(np.mean(machine.link_mass)), "seal_friction": machine.seal_friction,
+        **drawn,
         **({"step": task.heading, "settle": task.settle, "turn": task.turn,
             "recentre": task.recentre, "track_band": float(np.mean(scene.track_band[slot])),
             "failed": "; ".join(scene.reasons(info))}
