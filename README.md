@@ -1131,9 +1131,9 @@ One controller per condition was chosen on 256 development seeds and then scored
 
 Counts are of 500. The interval is the Wilson 95% interval over the draw of seeds; it does not cover the spread between training runs, and each controller is one training run.
 
-<img src="docs/held-out-results.svg" width="800" alt="Pass rate on 500 held-out machines, baseline and trained controller, for each row of the table above">
+<img src="docs/held-out-results.svg" width="800" alt="Pass rate over 500 held-out runs, baseline and trained controller, for each row of the table above">
 
-The chart shows the same five rows: the baseline's and the trained controller's pass rate as a pair of bars, with the Wilson 95% interval on each bar, the baseline's included. It is the closing screen of the demo, a file the presenter opens full screen (it is drawn at 1920 by 1080). `python -m hma.train chart` writes it from held-out tables, one row per table in the order given, with the standard library only:
+The chart shows the same five rows, 500 held-out seeds each: a seed draws the task and, except on the standard machine, the machine. It shows the baseline's and the trained controller's pass rate as a pair of bars, with the Wilson 95% interval on each bar, the baseline's included. It is the closing screen of the demo, a file the presenter opens full screen (it is drawn at 1920 by 1080). `python -m hma.train chart` writes it from held-out tables, one row per table in the order given, with the standard library only:
 
 ```
 python -m hma.train chart held_out_machines.csv held_out_ground.csv held_out_nominal.csv held_out_turn_machines.csv held_out_turn_nominal.csv --out docs/held-out-results.svg

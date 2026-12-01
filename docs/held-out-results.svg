@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080" role="img" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
-<title>Pass rate on 500 held-out machines</title>
-<desc>Each controller scored once on each machine. The baseline has no stability aid. Black lines: 95% interval.</desc>
+<title>Pass rate over 500 held-out runs</title>
+<desc>Each controller scored once on each run. The baseline has no stability aid. Black lines: 95% interval.</desc>
 <rect width="1920" height="1080" fill="#ffffff"/>
-<text x="80.0" y="96.0" font-size="60" font-weight="700" fill="#191919" text-anchor="start">Pass rate on 500 held-out machines</text>
-<text x="80.0" y="152.0" font-size="32" font-weight="400" fill="#555555" text-anchor="start">Each controller scored once on each machine. The baseline has no stability aid. Black lines: 95% interval.</text>
+<text x="80.0" y="96.0" font-size="60" font-weight="700" fill="#191919" text-anchor="start">Pass rate over 500 held-out runs</text>
+<text x="80.0" y="152.0" font-size="32" font-weight="400" fill="#555555" text-anchor="start">Each controller scored once on each run. The baseline has no stability aid. Black lines: 95% interval.</text>
 <line x1="330.0" y1="244" x2="330.0" y2="346" stroke="#9a9a9a" stroke-width="2"/>
 <line x1="330.0" y1="406" x2="330.0" y2="508" stroke="#9a9a9a" stroke-width="2"/>
 <line x1="330.0" y1="568" x2="330.0" y2="670" stroke="#9a9a9a" stroke-width="2"/>

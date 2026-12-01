@@ -125,8 +125,8 @@ def svg(rows: list[Row]) -> str:
     total = totals.pop()
     bottom = TOP + ROW_H * len(rows) - 20
     height = max(HEIGHT, bottom + 70)
-    title = f"Pass rate on {total} held-out machines"
-    caption = ("Each controller scored once on each machine. The baseline has no stability aid. "
+    title = f"Pass rate over {total} held-out runs"
+    caption = ("Each controller scored once on each run. The baseline has no stability aid. "
                "Black lines: 95% interval.")
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" '
              f'width="{WIDTH}" height="{height}" role="img" font-family="{FONT}">',

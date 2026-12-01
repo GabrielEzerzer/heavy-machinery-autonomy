@@ -68,7 +68,7 @@ def test_the_svg_is_well_formed_and_shows_every_label_and_percentage(tmp_path):
     main(["chart", str(first), str(second), "--out", str(out)])
     texts = [t.text for t in ET.parse(out).getroot().iter(f"{SVG}text")]
     for expected in ("Prop, drawn machines, level ground", "Turn, standard machine",
-                     "10.0%", "60.0%", "80.0%", "40.0%", "Pass rate on 10 held-out machines"):
+                     "10.0%", "60.0%", "80.0%", "40.0%", "Pass rate over 10 held-out runs"):
         assert expected in texts
 
 
