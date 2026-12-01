@@ -244,18 +244,21 @@ def train(args) -> None:
 
 def fingerprint(checkpoint: Path) -> dict:
     return {name: hashlib.sha256((checkpoint / name).read_bytes()).hexdigest()
-            for name in ("model.zip", "normalize.pkl")}
+            for name in ("model.zip", "normalize.pkl", "config.json")}
 
 
 def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) -> str:
-    lines = [f"Held-out set: seeds {seeds[0]:,} to {seeds[-1]:,}, {len(seeds)} seeds. A controller "
+    count = "1 seed" if len(seeds) == 1 else f"{len(seeds)} seeds"
+    lines = [f"Held-out set: seeds {seeds[0]:,} to {seeds[-1]:,}, {count}. A controller "
              "is chosen on development seeds and scored on the held-out set once; this table is "
              "not used to choose between controllers or to tune anything.", ""]
     if config is not None:
         lines += [f"Checkpoint scored: model.zip SHA-256 {prints['model.zip']}, normalize.pkl "
-                  f"SHA-256 {prints['normalize.pkl']}; trained for {config.get('timesteps')} "
+                  f"SHA-256 {prints['normalize.pkl']}, config.json SHA-256 "
+                  f"{prints['config.json']}; trained for {config.get('timesteps')} "
                   f"steps on task {checkpoint_task(config)}, rung {config.get('rung')}, seed "
-                  f"{config.get('seed')}.", ""]
+                  f"{config.get('seed')}; run in mode {config['mode']} with correction scale "
+                  f"{config['scale']} and filter constant {config['smoothing']}.", ""]
     return "\n".join(lines) + "\n"
 
 
@@ -264,17 +267,17 @@ def score(args) -> None:
     from hma.train.evaluate import write
 
     checkpoint = Path(args.checkpoint).resolve() if args.checkpoint else None
+    held = args.held_out is not None
+    prints = fingerprint(checkpoint) if checkpoint and held else None
     config = read_config(checkpoint) if checkpoint else None
     task = pick_task(args, config)
     out = output_dir(args.out)
-    held = args.held_out is not None
     seeds = held_out_seeds(args.held_out) if held else dev_seeds(args.dev_size)
     stem = "held_out" if held else "score"
     name = f"{stem}_{args.rung}" if task == "prop" else f"{stem}_{task}_{args.rung}"
     if held and any((out / f"{name}{end}").exists() for end in (".md", ".csv")):
         raise SystemExit(f"{out} already holds a held-out table named {name}; a held-out score "
                          "is not written over an earlier one")
-    prints = fingerprint(checkpoint) if checkpoint and held else None
     rows = run(args.rung, "residual", seeds, args.machines, args.procs, None, task=task,
                held_out=held)
     if checkpoint:

@@ -216,6 +216,31 @@ def test_the_command_line_refuses_held_out_with_development_or_smoke_seeds(extra
     assert stop.value.code == 2 and "not allowed with" in capsys.readouterr().err
 
 
+def test_a_held_out_score_of_the_turning_baseline_needs_a_size_and_names_its_files(
+        tmp_path, monkeypatch, capsys):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit) as stop:
+        main(["score", "--out", str(tmp_path), "--held-out", "0"])
+    assert stop.value.code == 2 and "at least 1" in capsys.readouterr().err
+    calls = []
+
+    def scored(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
+               held_out=False):
+        calls.append((seeds, path, task, held_out))
+        return evaluate.run_group("nominal", "residual", seeds, machines, None, None, "prop")
+
+    monkeypatch.setattr(evaluate, "score", scored)
+    main(["score", "--out", str(tmp_path), "--held-out", "1", "--machines", "1", "--procs", "1",
+          "--task", "turn"])
+    assert calls == [([HELD_OUT_BASE], None, "turn", True)]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["held_out_turn_nominal.csv",
+                                                          "held_out_turn_nominal.md"]
+    report = (tmp_path / "held_out_turn_nominal.md").read_text(encoding="utf-8")
+    assert report.startswith("Held-out set: seeds 20,000,000 to 20,000,000, 1 seed. ")
+    assert "Checkpoint scored" not in report
+
+
 def test_a_held_out_report_names_its_seeds_and_the_checkpoint_it_scored(tmp_path, monkeypatch):
     import hashlib
     import json
@@ -226,9 +251,9 @@ def test_a_held_out_report_names_its_seeds_and_the_checkpoint_it_scored(tmp_path
     checkpoint.mkdir()
     (checkpoint / "model.zip").write_bytes(b"weights")
     (checkpoint / "normalize.pkl").write_bytes(b"statistics")
-    (checkpoint / "config.json").write_text(json.dumps(
-        {"mode": "residual", "scale": 0.3, "smoothing": 0.28, "timesteps": 1234,
-         "rung": "machines", "seed": 7, "task": "prop"}), encoding="utf-8")
+    config = json.dumps({"mode": "residual", "scale": 0.3, "smoothing": 0.28, "timesteps": 1234,
+                         "rung": "machines", "seed": 7, "task": "prop"}).encode()
+    (checkpoint / "config.json").write_bytes(config)
     real, calls, baseline = evaluate.score, [], []
 
     def scored(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
@@ -248,10 +273,12 @@ def test_a_held_out_report_names_its_seeds_and_the_checkpoint_it_scored(tmp_path
     assert sorted(p.name for p in out.iterdir()) == ["held_out_nominal.csv",
                                                      "held_out_nominal.md"]
     report = (out / "held_out_nominal.md").read_text(encoding="utf-8")
-    assert report.startswith("Held-out set: seeds 20,000,000 to 20,000,000, 1 seeds.")
+    assert report.startswith("Held-out set: seeds 20,000,000 to 20,000,000, 1 seed. ")
     assert f"model.zip SHA-256 {hashlib.sha256(b'weights').hexdigest()}" in report
     assert f"normalize.pkl SHA-256 {hashlib.sha256(b'statistics').hexdigest()}" in report
-    assert "trained for 1234 steps on task prop, rung machines, seed 7." in report
+    assert f"config.json SHA-256 {hashlib.sha256(config).hexdigest()}" in report
+    assert ("trained for 1234 steps on task prop, rung machines, seed 7; run in mode residual "
+            "with correction scale 0.3 and filter constant 0.28.") in report
     assert "### policy against baseline, seed by seed" in report
     with pytest.raises(SystemExit, match="not written over an earlier one"):
         main(["score", "--out", str(out), "--held-out", "1", "--machines", "1", "--procs", "1",
