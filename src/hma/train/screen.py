@@ -21,9 +21,10 @@ BASELINE = "baseline: scripted tracker, no stability aid"
 TRAINED = "trained controller"
 FONT = mujoco.mjtFont.mjFONT_NORMAL
 GRID = mujoco.mjtGridPos
-CARD = (("valve delay", "delay", 1000.0, " ms"), ("valve lag", "lag", 1000.0, " ms"),
-        ("dead zone", "deadband", 100.0, "%"), ("sensor latency", "sensor_latency", 1000.0, " ms"),
-        ("counterweight", "counterweight", 1.0, ""), ("link mass", "link_mass", 1.0, ""),
+CARD = (("avg valve delay", "delay", 1000.0, " ms"), ("avg valve lag", "lag", 1000.0, " ms"),
+        ("avg dead zone", "deadband", 100.0, "%"),
+        ("sensor latency", "sensor_latency", 1000.0, " ms"),
+        ("counterweight", "counterweight", 1.0, ""), ("avg link mass", "link_mass", 1.0, ""),
         ("seal friction", "seal_friction", 1.0, ""), ("track friction", "friction", 1.0, ""))
 LINES = (("commanded", (1.0, 1.0, 1.0)), ("measured tilt", (1.0, 0.55, 0.1)),
          ("", (1.0, 1.0, 1.0)), ("measured heading", (0.2, 0.9, 0.5)))
@@ -84,7 +85,7 @@ def _rows(rows: list[tuple[str, str]], width: int) -> tuple[str, str]:
 
 
 def speed_text(speed: float) -> str:
-    return "real time" if speed >= 0.97 else f"{speed:.1f} times real time"
+    return "real time" if speed >= 0.95 else f"{speed:.1f} times real time"
 
 
 def plan_text(briefing: Briefing | None, speed: float) -> tuple[str, str]:

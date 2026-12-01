@@ -26,8 +26,11 @@ if TYPE_CHECKING:
 
 DEMO_MACHINES = (10000016, 10000022, 10000004, 10000019, 10000029)
 DEMO_CONTROLLERS = {
-    "prop": "3ba8cc6262b6580371b4cb7b6db1cd959d57854a1473704d2353eaca7a00f3a9",
-    "turn": "8a6969fc408af0171d7c64449038d05bec6297fbefd9fc680a2deac79223b3ba",
+    "prop": ("3ba8cc6262b6580371b4cb7b6db1cd959d57854a1473704d2353eaca7a00f3a9",
+             "prop the machine on its bucket, hold 5 s, set down"),
+    "turn": ("8a6969fc408af0171d7c64449038d05bec6297fbefd9fc680a2deac79223b3ba",
+             "prop on the bucket, turn the tracks 14 degrees to face the far marker (M2), "
+             "set down"),
 }
 
 
@@ -64,10 +67,11 @@ def running(task, kind: str) -> str:
             f"ramp down {task.ramp_down:g} s, re-centre {task.recentre:g} s")
 
 
-def checked(checkpoint: str | None, kind: str) -> bool:
+def checked(checkpoint: str | None, kind: str, plan: Plan) -> bool:
+    digest, rehearsed = DEMO_CONTROLLERS[kind]
     model = Path(checkpoint or "") / "model.zip"
-    return (bool(checkpoint) and model.is_file()
-            and hashlib.sha256(model.read_bytes()).hexdigest() == DEMO_CONTROLLERS[kind])
+    return (bool(checkpoint) and plan.describe() == rehearsed and model.is_file()
+            and hashlib.sha256(model.read_bytes()).hexdigest() == digest)
 
 
 def run_plan(plan: Plan, args: argparse.Namespace, show: Callable | None,
@@ -107,7 +111,7 @@ def run_plan(plan: Plan, args: argparse.Namespace, show: Callable | None,
     )
     if briefing is not None and args.machine is not None:
         briefing = replace(briefing, machine=args.machine, machines=len(DEMO_MACHINES),
-                           checked=checked(args.checkpoint, kind))
+                           checked=checked(args.checkpoint, kind, plan))
     outcomes = (show or watch_checkpoint)(args.rung, seed, args.checkpoint, task, kind, briefing)
     if None in outcomes:
         print("The viewer was closed before the episode ended.")
@@ -137,7 +141,7 @@ def main(
     parser.add_argument("--machine", type=int, choices=range(1, len(DEMO_MACHINES) + 1),
                         help="with --run: the N-th of five drawn machines, on the machines rung, "
                              "on which the two controllers in DEMO_CONTROLLERS were checked "
-                             "beforehand to pass")
+                             "beforehand to pass the plan listed beside each")
     args = parser.parse_args(argv)
     if args.machine is not None:
         if args.machine_seed is not None:

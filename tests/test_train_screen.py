@@ -11,14 +11,14 @@ import numpy as np
 import pytest
 
 from conftest import task_json
-from hma.task.__main__ import DEMO_MACHINES, main
+from hma.task.__main__ import DEMO_CONTROLLERS, DEMO_MACHINES, main
 from hma.train.evaluate import episode_row
 from hma.train.play import episodes
 from hma.train.scene import PropScene
 from hma.train.screen import BASELINE, CARD, TRAINED, Screen, card_values, result_text
 
-CARD_TEXT = ("machine 2 of 5\nvalve delay\nvalve lag\ndead zone\nsensor latency\ncounterweight\n"
-             "link mass\nseal friction\ntrack friction",
+CARD_TEXT = ("machine 2 of 5\navg valve delay\navg valve lag\navg dead zone\nsensor latency\n"
+             "counterweight\navg link mass\nseal friction\ntrack friction",
              "this (standard)\n189 ms (50 ms)\n294 ms (100 ms)\n10% (0%)\n85 ms (0 ms)\n"
              "1.07 (1.00)\n1.05 (1.00)\n1.18 (1.00)\n0.50 (0.50)")
 CHECKS = "schema, fields and\nranges, reach, safety\nrules, path, operator\nconfirmation"
@@ -54,6 +54,7 @@ def test_the_screen_shows_the_plan_the_machine_and_who_is_who(capsys, tmp_path, 
                                                                plan):
     shown = screen_texts(tmp_path, ["--machine", "2"], fields, kind)
     lines = plan.count("\n")
+    assert DEMO_CONTROLLERS[kind][1] == plan.replace("\n", " ")
     assert shown[0] == ("asked\nplan\n" + "\n" * lines + "from\npassed\n\n\n\nspeed",
                         f'"the typed instruction"\n{plan}\nthe model\n{CHECKS}\nreal time')
     assert shown[1] == CARD_TEXT
@@ -61,11 +62,16 @@ def test_the_screen_shows_the_plan_the_machine_and_who_is_who(capsys, tmp_path, 
     assert shown[3] == "trained controller\nrunning"
 
 
-def test_only_a_controller_that_was_checked_is_said_to_pass_on_the_five(tmp_path, monkeypatch):
-    monkeypatch.setattr("hma.task.__main__.DEMO_CONTROLLERS",
-                        {"prop": hashlib.sha256(b"weights").hexdigest()})
-    shown = screen_texts(tmp_path, ["--machine", "2"], {"task_type": "prop", "hold_s": 5}, "prop")
-    assert shown[3] == "trained controller\nchecked beforehand to pass on all 5 machines\nrunning"
+@pytest.mark.parametrize(("hold", "note"), [
+    (5, "\nchecked beforehand to pass on all 5 machines"), (6, "")])
+def test_only_the_checked_controller_on_the_checked_plan_is_said_to_pass_on_the_five(
+        tmp_path, monkeypatch, hold, note):
+    monkeypatch.setattr("hma.task.__main__.DEMO_CONTROLLERS", {"prop": (
+        hashlib.sha256(b"weights").hexdigest(),
+        "prop the machine on its bucket, hold 5 s, set down")})
+    shown = screen_texts(tmp_path, ["--machine", "2"], {"task_type": "prop", "hold_s": hold},
+                         "prop")
+    assert shown[3] == f"trained controller{note}\nrunning"
 
 
 def test_without_a_plan_or_checkpoint_the_screen_shows_the_standard_machine_and_two_baselines():
