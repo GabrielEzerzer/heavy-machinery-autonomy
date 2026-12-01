@@ -749,7 +749,7 @@ The wait on the ground before the bucket lifts is fixed at 1.5 s. All of these r
 **Seeds.**
 
 - Development set: seeds 10,000,000 + k, 64 by default.
-- Held-out set: seeds 20,000,000 + k. The scorer refuses them, and nothing scores on them.
+- Held-out set: seeds 20,000,000 + k. Only `score --held-out` scores them; `play` and `python -m hma.task --run` refuse them. A controller is chosen on development seeds and then scored on the held-out set once; a held-out table is not used to choose between controllers or to tune anything.
 - Training: seeds drawn below 10,000,000 from each scene's own stream.
 
 **Training and scoring.**
@@ -759,11 +759,14 @@ pip install -e ".[train,dev]"
 python -m hma.train train --out ../runs/prop --rung nominal --procs 4 --machines 8
 python -m hma.train train --out ../runs/prop --resume
 python -m hma.train score --out ../runs/prop/score --rung nominal --checkpoint ../runs/prop/checkpoint
+python -m hma.train score --out ../runs/prop/held-out --rung nominal --checkpoint ../runs/prop/checkpoint --held-out 500
 python -m hma.train throughput --out ../runs/speed --rung machines --procs 4 --machines 8
 python -m hma.train play --checkpoint ../runs/prop/checkpoint --rung nominal --seed 10000001
 ```
 
 `--smoke` makes any command run for seconds. `--out` must lie outside the repository. `throughput` starts `--procs` worker processes with a scene of `--machines` each, steps them with random commands for `--seconds` (30 by default) and reports the control steps per second over all of them, per process and per scene.
+
+`score --held-out SIZE` scores the baseline, and the checkpoint when `--checkpoint` is given, on the first `SIZE` held-out seeds instead of the development seeds; it cannot be combined with `--dev-size` or `--smoke`. `SIZE` need not be a multiple of `--machines`: the last scene runs the seeds that remain and fills its other places with training seeds whose episodes are not counted, so each held-out seed is scored once. The scorer refuses a held-out seed unless it is asked for a held-out score, and in a held-out score it refuses any seed that is not held out, so one table never mixes the sets. It writes `held_out_<rung>.csv` and `held_out_<rung>.md` (`held_out_turn_<rung>` for the turning task) where a development score writes `score_<rung>`. The report opens with the held-out seeds and how many there are and, when a checkpoint is scored, the SHA-256 of its `model.zip`, `normalize.pkl` and `config.json`, the steps, task, rung and seed from its `config.json`, and the mode, correction scale and filter constant the controller was run with; if any of the three files changes while it is being scored, the command stops without writing the table. It also refuses to start when the output folder already holds a held-out table of the same name, so an earlier held-out score is never written over; nothing stops a second score into another folder, and keeping to one score per controller is left to whoever runs it. `play` and `python -m hma.task --run` still refuse held-out seeds.
 
 `play` opens the viewer on one episode at real time, the baseline on the far left and the checkpoint on the near right, both on `--seed` (the first development seed by default; held-out seeds are refused). It takes the mode, the correction scale and the filter constant from the checkpoint's `config.json`, as `score` does, and reads a checkpoint with no filter constant (one written before the filter) as unfiltered; without `--checkpoint` both machines run the baseline. Each controller runs in its own one-machine scene, because a scene cannot step while one of its machines has ended; a finished machine is not stepped again, so it stands still where its episode ended. A two-machine scene built from the same seed shows both. When both episodes have ended it prints each one's pass or fail and why, its hold share in band, its tilt error and its landing speed, and the viewer stays open until it is closed. On `nominal` seeds 10,000,000, 10,000,001, 10,000,003 and 10,000,004 these match the `score` rows from scenes of eight machines: the same pass, early end, hold share and decisions; the tilt error, landing speed and set-down load differ by under 10⁻⁷.
 
@@ -943,7 +946,7 @@ Operator manuals describe lifting one track with the boom, arm and bucket: the b
 | re-centre | 6–10 s |
 | bucket pitch, start height | as for propping |
 
-The ranges are choices made here for a first turning task, inside what the scripted baseline below turns on the nominal machine, not taken from a source. The turn lasts 1.875 × step / peak rate, which makes the peak rate of its quintic curve the drawn rate: 1.3 to 9.2 s. A draw whose tip path leaves the arm's reach is drawn again with the next attempt, as for propping. Development and held-out seeds are those of propping, and held-out seeds are refused the same way.
+The ranges are choices made here for a first turning task, inside what the scripted baseline below turns on the nominal machine, not taken from a source. The turn lasts 1.875 × step / peak rate, which makes the peak rate of its quintic curve the drawn rate: 1.3 to 9.2 s. A draw whose tip path leaves the arm's reach is drawn again with the next attempt, as for propping. Development and held-out seeds are those of propping, and held-out seeds are scored and refused the same way.
 
 **Phases.** The controller decides 10 times a second, as for propping:
 
@@ -1242,7 +1245,7 @@ A feature is **done** when it runs from a clean checkout and its checks pass.
 | Learned controller | One network that moves a load and props the machine on its bucket without tipping, on any machine drawn | Planned |
 | Training | One command that trains the controller in stages of rising difficulty | In progress: one command trains PPO for propping on one of three rungs, or for turning while propped on two, with checkpoints and resume ([Propping environment](#propping-environment), [Turning environment](#turning-environment)); carrying and moving between rungs are not built |
 | Turning while propped | The machine props on its bucket, turns its tracks to a new heading, sets down and re-centres the upper structure | In progress: environment, scripted baseline, scoring and play on level ground ([Turning environment](#turning-environment)), and an approved turn plan runs in the viewer (`python -m hma.task --run`); no trained controller yet, and the manoeuvre itself is unverified against a manual |
-| Evaluation | Scores a controller on machines it never saw in training | In progress: scores the baseline and a checkpoint on fixed development seeds by drawn parameter; held-out seeds are reserved and never scored |
+| Evaluation | Scores a controller on machines it never saw in training | In progress: scores the baseline and a checkpoint on fixed development seeds by drawn parameter, and on the held-out seeds with `score --held-out`; no held-out result has been produced yet |
 | Language to task | A GPT model fills a carry, prop, turn or travel specification from a plain-English instruction | Done |
 | Plan checks | Refuses a specification that is malformed, out of reach, over the rated lift capacity or against slope, edge and keep-out rules anywhere along its route, and asks a person to confirm | Done; stability while propped is not yet taken from the machine's statics |
 | Demo screen | The plan, the drawn machine's card, both controllers side by side and the results chart | Planned |

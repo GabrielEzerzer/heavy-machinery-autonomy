@@ -602,7 +602,8 @@ def test_score_and_play_run_a_checkpoint_without_a_filter_constant_unfiltered(tm
     config.write_text(json.dumps({"mode": "residual", "scale": 0.3}), encoding="utf-8")
     seen = []
 
-    def fake_score(rung, mode, seeds, machines, procs, path, settings=None, task="prop"):
+    def fake_score(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
+                   held_out=False):
         seen.append(settings)
         return []
 
@@ -612,10 +613,10 @@ def test_score_and_play_run_a_checkpoint_without_a_filter_constant_unfiltered(tm
         return []
 
     monkeypatch.setattr(evaluate, "score", fake_score)
-    monkeypatch.setattr(evaluate, "write", lambda rows, out, name: config)
+    monkeypatch.setattr(evaluate, "write", lambda rows, out, name, note="": config)
     monkeypatch.setattr(evaluate, "load_policy", lambda path: None)
     monkeypatch.setattr(play, "watch", fake_watch)
     score(Namespace(checkpoint=str(checkpoint), task=None, rung="nominal",
-                    out=str(tmp_path / "out"), dev_size=1, machines=1, procs=1))
+                    out=str(tmp_path / "out"), dev_size=1, held_out=None, machines=1, procs=1))
     play.watch_checkpoint("nominal", SEED, str(checkpoint))
     assert [s.smoothing for s in seen if s is not None] == [UNFILTERED, UNFILTERED]
