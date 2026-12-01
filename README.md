@@ -1,8 +1,8 @@
 # Heavy Machinery Autonomy
 
-A simulation demo. You type a task in plain English, and a simulated 12-tonne excavator carries it out on rough ground without tipping over. One controller, trained in simulation, handles simulated machines of this type that each behave differently, with no retuning.
+A simulation demo. You type a task in plain English, and a simulated 12-tonne excavator carries it out on rough ground without tipping over. A controller trained in simulation for each kind of task handles simulated machines of this type that each behave differently, with no retuning.
 
-**Status: in development.** The machine model and its hydraulics are built. The machine stands and drives on two tracks over rough rigid ground drawn from a seed, every part of it except the hydraulic cylinders and bucket linkage collides with the ground and with itself ([issue 41](../../issues/41)), and it can lift and set down a slung concrete block. A conventional controller follows bucket paths through the hydraulics. The language step runs on its own: it turns an instruction into a carry, prop, turn or travel task and checks it against the machine's rated lift chart and published safety rules. A training environment for propping the machine on its bucket runs several machines per scene on that ground, with a baseline, a PPO trainer and a scorer; no controller has been trained in it yet. The planner and the learned controller do not exist yet. An earlier version simulated soil and digging; it was removed and is in the repository's history. The [feature map](#feature-map) lists what is built and what is planned.
+**Status: in development.** The machine model and its hydraulics are built. The machine stands and drives on two tracks over rough rigid ground drawn from a seed, every part of it except the hydraulic cylinders and bucket linkage collides with the ground and with itself ([issue 41](../../issues/41)), and it can lift and set down a slung concrete block. A conventional controller follows bucket paths through the hydraulics. The language step runs on its own: it turns an instruction into a carry, prop, turn or travel task and checks it against the machine's rated lift chart and published safety rules. A training environment for propping the machine on its bucket runs several machines per scene on that ground, with a baseline, a PPO trainer and a scorer, and a second environment adds turning the tracks while propped. A controller trained for each has been scored once on 500 held-out seeds: on drawn machines the propping controller passes 54.8% of them against the baseline's 7.2%, and the turning controller 23.2% against 3.6% ([Held-out results](#held-out-results)). The planner does not exist yet, and no controller carries a load. An earlier version simulated soil and digging; it was removed and is in the repository's history. The [feature map](#feature-map) lists what is built and what is planned.
 
 ## How it works
 
@@ -858,7 +858,7 @@ The baseline never reads the tilt, and it assumes level, rigid ground, on the `g
 
 On the nominal machine it fails most often on short ramps (43% pass with ramps up of 3.0 to 4.1 s, against 90% with 4.1 to 4.8 s and 73% with 4.8 to 6.0 s). By where the tip goes down, 90% pass with it 3.6 to 4.8 m ahead, 57% at 4.8 to 5.7 m and 59% at 5.7 to 6.5 m. The length of the ramp down makes little difference: 67%, 71% and 68% pass over its thirds from 6.2 to 10.0 s. All 20 nominal failures miss the hold band, 18 of them never within it at any step of the hold, none lands at 0.3 m/s or faster, and every nominal episode ends set down. On drawn machines 4 of 64 pass on each rung, too few to compare thirds of a parameter, so the per-seed comparison against the baseline is the measure there. On `machines`, 50 of the 64 episodes miss the hold band, 14 land at 0.3 m/s or faster, and 21 of the 63 that run to the end fail the set-down condition, all 21 with the bucket still on the ground and 7 of them also with a front still up. On `ground` the figures are 51, 15 and 23 (22 with the bucket on the ground). The tilt end on both is seed 10,000,020.
 
-**Trained controllers so far.** Each row is one training run with one seed, scored on the 64 development seeds of the rung it trained on, scene size 8, in `residual` mode with 30 worker processes of eight machines. None has been scored on held-out seeds, so these say what trains, not how well a controller generalises. The rows in this first table were trained and scored on the earlier task, with the ramp down drawn from 3 to 6 s, no wait, and no filter on the correction; their baseline rows are that task's.
+**Trained controllers so far.** Each row is one training run with one seed, scored on the 64 development seeds of the rung it trained on, scene size 8, in `residual` mode with 30 worker processes of eight machines. None of the rows here has been scored on held-out seeds, so these say what trains, not how well a controller generalises; the controllers that were scored on held-out seeds are under [Held-out results](#held-out-results). The rows in this first table were trained and scored on the earlier task, with the ramp down drawn from 3 to 6 s, no wait, and no filter on the correction; their baseline rows are that task's.
 
 | Rung | Exploration | Scale | Control steps | Pass | Hold share in band | Tilt error | Landings at 0.3 m/s or more |
 |---|---|---|---|---|---|---|---|
@@ -1116,6 +1116,47 @@ On `nominal` every failure is the tilt band alone: the turn, the slide, the roll
 [us4126082]: https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/4126082
 [us4019321]: https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/4019321
 
+### Held-out results
+
+One controller per condition was chosen on 256 development seeds and then scored once on the first 500 held-out seeds, which nothing was trained, chosen or tuned on. Every held-out seed draws its own task. On the `machines` and `ground` rungs it also draws its own machine, and on `ground` its own rough ground. The baseline is the scripted tracker with no stability aid, on the same seeds. A pass is the task's whole pass rule, which includes setting the front down slower than 0.3 m/s.
+
+| Task | Rung | Baseline pass | Trained pass | 95% interval, trained | Passes gained and lost against the baseline | Trained failures that landed at 0.3 m/s or more |
+|---|---|---|---|---|---|---|
+| Prop | `machines` | 7.2% (36) | 54.8% (274) | 50.4 to 59.1% | 254 gained, 16 lost | 158 of 226 |
+| Prop | `ground` | 7.2% (36) | 37.2% (186) | 33.1 to 41.5% | 166 gained, 16 lost | 218 of 314 |
+| Prop | `nominal` | 65.6% (328) | 80.2% (401) | 76.5 to 83.5% | 132 gained, 59 lost | 81 of 99 |
+| Turn | `machines` | 3.6% (18) | 23.2% (116) | 19.7 to 27.1% | 109 gained, 11 lost | 263 of 384 |
+| Turn | `nominal` | 72.4% (362) | 43.4% (217) | 39.1 to 47.8% | 54 gained, 199 lost | 76 of 283 |
+
+Counts are of 500. The interval is the Wilson 95% interval over the draw of seeds; it does not cover the spread between training runs, and each controller is one training run.
+
+- On drawn machines the trained controllers pass far more often than the baseline, for both tasks and on rough ground. The baseline was tuned on the nominal machine and passes 3.6 to 7.2% of drawn ones.
+- On the nominal machine the trained propping controller passes more often than the baseline, and the trained turning controller less often: there the scripted turn is the better controller, 362 passes against 217.
+- A hard landing is the main trained failure everywhere except turning on the nominal machine. The trained controllers hold the tilt far better than the baseline (hold share in band 0.89 to 0.99 against 0.14 to 0.74) and set the front down harder: the median landing is 0.177 to 0.313 m/s against the baseline's 0.033 to 0.110 m/s. What was tried against it is in [issue 80](../../issues/80).
+
+The controllers scored:
+
+| Controller | Trained on | Rung and training seed | Control steps | `model.zip` SHA-256, first 16 digits |
+|---|---|---|---|---|
+| Prop, level ground (`machines` and `nominal` rows) | tag `experiment-landing-rate-low`: 652ec01 with the reward's tracking term scaled down by the gap between the front's pitch rate and the reference's during the ramp down, weight 0.3 | `machines`, 0 | 3,340,080 | `3ba8cc6262b65803` |
+| Prop, rough ground (`ground` row) | b42e39f | `ground`, 0 | 2,036,520 | `9cb86a943f66afea` |
+| Turn | 652ec01 | `machines`, 1 | 2,969,640 | `8a6969fc408af017` |
+
+All three ran in `residual` mode with correction scale 0.3 and filter constant 0.28, trained with `--hold 8 --spread 0.06` in 15 worker processes of eight machines, and were scored on c3f9db5 with `python -m hma.train score --held-out 500 --procs 30`, scene size 8. The checkpoints are not in the repository.
+
+How they were chosen, by passes of 256 development seeds:
+
+- Prop on level ground: the weight 0.3 checkpoint passed 144 on `machines`, one trained with weight 0.75 (tag `experiment-landing-rate-high`) 135, the rough-ground checkpoint 99, and the baseline 18 ([issue 88](../../issues/88)).
+- Prop on rough ground: the rough-ground checkpoint passed 108 on `ground`, the two level-ground checkpoints 50 and 59, and the baseline 14.
+- Turn: of four checkpoints trained on `machines`, two on 652ec01 with training seeds 0 and 1 and two with the rate charge and the same seeds, the one with the most passes on `machines` was taken: 48 (652ec01, seed 1) against 39, 39 and 46, and the baseline's 9 ([issue 86](../../issues/86)).
+
+Limits of these figures:
+
+- One training run per controller. Two training seeds of the same propping setup differed by 5 passes of 64 on development seeds, and two of the turning setup by 8 of 64, so another training run would move these rates by more than the interval shows.
+- The level-ground propping controller was trained with a reward that is not on the default branch, so training from the default branch does not reproduce it.
+- Held-out seeds draw from the same ranges as training seeds. The figures say nothing about a machine, a task or ground outside those ranges, and nothing about a real excavator.
+- The level-ground and rough-ground propping controllers are separate networks, and each does worse on the other's rung on development seeds. One controller for both has not been trained.
+
 ### Language step
 
 `hma.task` turns one plain-English instruction into a checked task specification. A GPT model, called through the Codex CLI, fills the specification. Trusted code then checks it, and a person confirms it. An approved prop or turn can be run in the viewer (see *Running a prop* and *Running a turn* below); the planner that would turn the other tasks into bucket and load paths is not built.
@@ -1242,10 +1283,10 @@ A feature is **done** when it runs from a clean checkout and its checks pass.
 | Carried load | A load with real mass on the bucket | Done: a rigid concrete block on a four-leg sling, lifted, swung and set down through the oil; its mass, size and leg angle are drawn together so every draw can be lifted 0.3 m clear within the over-side chart rating |
 | Planner | Turns a checked specification into paths for the bucket and the load | Planned; an approved prop or turn already runs in the viewer with fixed tilt, ramps and bucket angle (`python -m hma.task --run`) |
 | Cylinder forces | Joint force limits from the hydraulic cylinders' sizes and positions | Done |
-| Learned controller | One network that moves a load and props the machine on its bucket without tipping, on any machine drawn | Planned |
+| Learned controller | One network that moves a load and props the machine on its bucket without tipping, on any machine drawn | In progress: one trained controller per task, for propping on level ground, propping on rough ground and turning while propped, each scored on held-out seeds ([Held-out results](#held-out-results)); none carries a load, and one network for all of it has not been tried |
 | Training | One command that trains the controller in stages of rising difficulty | In progress: one command trains PPO for propping on one of three rungs, or for turning while propped on two, with checkpoints and resume ([Propping environment](#propping-environment), [Turning environment](#turning-environment)); carrying and moving between rungs are not built |
-| Turning while propped | The machine props on its bucket, turns its tracks to a new heading, sets down and re-centres the upper structure | In progress: environment, scripted baseline, scoring and play on level ground ([Turning environment](#turning-environment)), and an approved turn plan runs in the viewer (`python -m hma.task --run`); no trained controller yet, and the manoeuvre itself is unverified against a manual |
-| Evaluation | Scores a controller on machines it never saw in training | In progress: scores the baseline and a checkpoint on fixed development seeds by drawn parameter, and on the held-out seeds with `score --held-out`; no held-out result has been produced yet |
+| Turning while propped | The machine props on its bucket, turns its tracks to a new heading, sets down and re-centres the upper structure | In progress: environment, scripted baseline, scoring and play on level ground ([Turning environment](#turning-environment)), and an approved turn plan runs in the viewer (`python -m hma.task --run`); a trained controller passes 23.2% of held-out drawn machines against the baseline's 3.6% and is worse than the baseline on the nominal machine ([Held-out results](#held-out-results)), and the manoeuvre itself is unverified against a manual |
+| Evaluation | Scores a controller on machines it never saw in training | In progress: scores the baseline and a checkpoint on fixed development seeds by drawn parameter, and on the held-out seeds with `score --held-out` ([Held-out results](#held-out-results)) |
 | Language to task | A GPT model fills a carry, prop, turn or travel specification from a plain-English instruction | Done |
 | Plan checks | Refuses a specification that is malformed, out of reach, over the rated lift capacity or against slope, edge and keep-out rules anywhere along its route, and asks a person to confirm | Done; stability while propped is not yet taken from the machine's statics |
 | Demo screen | The plan, the drawn machine's card, both controllers side by side and the results chart | Planned |
