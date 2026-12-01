@@ -762,9 +762,10 @@ python -m hma.train score --out ../runs/prop/score --rung nominal --checkpoint .
 python -m hma.train score --out ../runs/prop/held-out --rung nominal --checkpoint ../runs/prop/checkpoint --held-out 500
 python -m hma.train throughput --out ../runs/speed --rung machines --procs 4 --machines 8
 python -m hma.train play --checkpoint ../runs/prop/checkpoint --rung nominal --seed 10000001
+python -m hma.train chart ../runs/prop/held-out/held_out_nominal.csv ../runs/turn/held-out/held_out_turn_nominal.csv --out ../runs/held-out.svg
 ```
 
-`--smoke` makes any command run for seconds. `--out` must lie outside the repository. `throughput` starts `--procs` worker processes with a scene of `--machines` each, steps them with random commands for `--seconds` (30 by default) and reports the control steps per second over all of them, per process and per scene.
+`--smoke` makes any command run for seconds. `--out` must lie outside the repository, except for `chart`, whose `--out` is the SVG file to write. `throughput` starts `--procs` worker processes with a scene of `--machines` each, steps them with random commands for `--seconds` (30 by default) and reports the control steps per second over all of them, per process and per scene.
 
 `score --held-out SIZE` scores the baseline, and the checkpoint when `--checkpoint` is given, on the first `SIZE` held-out seeds instead of the development seeds; it cannot be combined with `--dev-size` or `--smoke`. `SIZE` need not be a multiple of `--machines`: the last scene runs the seeds that remain and fills its other places with training seeds whose episodes are not counted, so each held-out seed is scored once. The scorer refuses a held-out seed unless it is asked for a held-out score, and in a held-out score it refuses any seed that is not held out, so one table never mixes the sets. It writes `held_out_<rung>.csv` and `held_out_<rung>.md` (`held_out_turn_<rung>` for the turning task) where a development score writes `score_<rung>`. The report opens with the held-out seeds and how many there are and, when a checkpoint is scored, the SHA-256 of its `model.zip`, `normalize.pkl` and `config.json`, the steps, task, rung and seed from its `config.json`, and the mode, correction scale and filter constant the controller was run with; if any of the three files changes while it is being scored, the command stops without writing the table. It also refuses to start when the output folder already holds a held-out table of the same name, so an earlier held-out score is never written over; nothing stops a second score into another folder, and keeping to one score per controller is left to whoever runs it. `play` and `python -m hma.task --run` still refuse held-out seeds.
 
@@ -1130,6 +1131,16 @@ One controller per condition was chosen on 256 development seeds and then scored
 
 Counts are of 500. The interval is the Wilson 95% interval over the draw of seeds; it does not cover the spread between training runs, and each controller is one training run.
 
+<img src="docs/held-out-results.svg" width="800" alt="Pass rate on 500 held-out machines, baseline and trained controller, for each row of the table above">
+
+The chart shows the same five rows: the baseline's and the trained controller's pass rate as a pair of bars, with the Wilson 95% interval on each bar, the baseline's included. It is the closing screen of the demo, a file the presenter opens full screen (it is drawn at 1920 by 1080). `python -m hma.train chart` writes it from held-out tables, one row per table in the order given, with the standard library only:
+
+```
+python -m hma.train chart held_out_machines.csv held_out_ground.csv held_out_nominal.csv held_out_turn_machines.csv held_out_turn_nominal.csv --out docs/held-out-results.svg
+```
+
+It reads the task and the rung from each table: a table with heading columns is a turning table, and the rung is the table's `rung` column. It refuses a table that holds a development seed, so a development score is never drawn as a held-out result, a table without both the baseline and a trained controller, a table whose baseline and trained rows are not over the same seeds, and tables over different numbers of seeds. It prints each row's counts, rates and intervals.
+
 - On drawn machines the trained controllers pass far more often than the baseline, for both tasks and on rough ground. The baseline was tuned on the nominal machine and passes 3.6 to 7.2% of drawn ones.
 - On the nominal machine the trained propping controller passes more often than the baseline, and the trained turning controller less often: there the scripted turn is the better controller, 362 passes against 217.
 - A hard landing is the main trained failure everywhere except turning on the nominal machine. The trained controllers hold the tilt far better than the baseline (hold share in band 0.89 to 0.99 against 0.14 to 0.74) and set the front down harder: the median landing is 0.177 to 0.313 m/s against the baseline's 0.033 to 0.110 m/s. What was tried against it is in [issue 80](../../issues/80).
@@ -1289,7 +1300,7 @@ A feature is **done** when it runs from a clean checkout and its checks pass.
 | Evaluation | Scores a controller on machines it never saw in training | In progress: scores the baseline and a checkpoint on fixed development seeds by drawn parameter, and on the held-out seeds with `score --held-out` ([Held-out results](#held-out-results)) |
 | Language to task | A GPT model fills a carry, prop, turn or travel specification from a plain-English instruction | Done |
 | Plan checks | Refuses a specification that is malformed, out of reach, over the rated lift capacity or against slope, edge and keep-out rules anywhere along its route, and asks a person to confirm | Done; stability while propped is not yet taken from the machine's statics |
-| Demo screen | The plan, the drawn machine's card, both controllers side by side and the results chart | In progress: the viewer of `play` and `python -m hma.task --run` shows the plan, the machine's card, both controllers labelled with their results, a live plot per controller of commanded and measured tilt (and heading for a turn) and the playback speed, and `--machine N` picks one of five checked machines; the results chart is not built |
+| Demo screen | The plan, the drawn machine's card, both controllers side by side and the results chart | Done: the viewer of `play` and `python -m hma.task --run` shows the plan, the machine's card, both controllers labelled with their results, a live plot per controller of commanded and measured tilt (and heading for a turn) and the playback speed, and `--machine N` picks one of five checked machines; the results chart is an SVG file that `python -m hma.train chart` writes from the held-out tables and the presenter opens, not drawn inside the viewer ([Held-out results](#held-out-results)) |
 
 Not planned: digging and soil; other makes, sizes or arm geometries.
 

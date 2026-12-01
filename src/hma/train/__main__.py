@@ -1,6 +1,6 @@
-"""Command line: python -m hma.train train|score|throughput --out DIR, or play, on the prop or turn
-task. Train runs PPO in worker processes with checkpoints and resume; score runs a checkpoint and
-the baseline over the dev or held-out seeds; throughput times control steps; play shows. --help."""
+"""Command line: python -m hma.train train|score|throughput --out DIR, play, or chart. Train runs
+PPO with checkpoints and resume; score runs a checkpoint and the baseline over the dev or held-out
+seeds; throughput times control steps; play shows; chart draws held-out tables as one SVG."""
 
 from __future__ import annotations
 
@@ -312,6 +312,21 @@ def throughput(args) -> None:
     print("\n".join(lines))
 
 
+def chart(args) -> None:
+    from hma.train.chart import percent, write_chart
+
+    try:
+        rows = write_chart([Path(table) for table in args.tables], Path(args.out))
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    for row in rows:
+        print(row.label + ": " + "; ".join(
+            f"{name} {rate.passed} of {rate.total}, {percent(rate.value)} "
+            f"({percent(rate.interval[0])} to {percent(rate.interval[1])})"
+            for name, rate in zip(("baseline", "trained"), row.rates.values(), strict=True)))
+    print(f"wrote {Path(args.out).resolve()}")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m hma.train")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -365,6 +380,12 @@ def main(argv: list[str] | None = None) -> None:
                            help="prop (the default) or turn; a checkpoint keeps its own")
     play_args.add_argument("--seed", type=int, default=dev_seeds(1)[0],
                            help="a development seed; held-out seeds are refused")
+    chart_args = commands.add_parser("chart", help="draw held-out score tables as one SVG of "
+                                                   "pass rates with 95% intervals")
+    chart_args.add_argument("tables", nargs="+", metavar="TABLE",
+                            help="a held-out table (held_out_*.csv) written by score --held-out; "
+                                 "one row of bars each, in the order given")
+    chart_args.add_argument("--out", required=True, help="the SVG file to write")
     args = parser.parse_args(argv)
     if getattr(args, "held_out", None) is not None:
         if args.smoke:
@@ -375,7 +396,8 @@ def main(argv: list[str] | None = None) -> None:
         for key, value in SMOKE.items():
             if hasattr(args, key):
                 setattr(args, key, value)
-    {"train": train, "score": score, "throughput": throughput, "play": play}[args.command](args)
+    {"train": train, "score": score, "throughput": throughput, "play": play,
+     "chart": chart}[args.command](args)
 
 
 if __name__ == "__main__":
