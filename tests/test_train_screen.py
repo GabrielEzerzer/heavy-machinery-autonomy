@@ -2,6 +2,7 @@
 block, the machine's card with the scorer's own columns, who is who with each result, and plots
 that hold the commanded and measured tilt (and heading for a turn) decision by decision."""
 
+import hashlib
 import json
 import math
 
@@ -28,6 +29,7 @@ def screen_texts(tmp_path, argv, fields, kind):
     folder.mkdir()
     (folder / "config.json").write_text(json.dumps({"mode": "residual", "scale": 0.3,
                                                     "task": kind}), encoding="utf-8")
+    (folder / "model.zip").write_bytes(b"weights")
     shown = []
 
     def show(rung, seed, checkpoint, task, kind, briefing):
@@ -56,6 +58,13 @@ def test_the_screen_shows_the_plan_the_machine_and_who_is_who(capsys, tmp_path, 
                         f'"the typed instruction"\n{plan}\nthe model\n{CHECKS}\nreal time')
     assert shown[1] == CARD_TEXT
     assert shown[2] == "baseline: scripted tracker, no\nstability aid\nrunning"
+    assert shown[3] == "trained controller\nrunning"
+
+
+def test_only_a_controller_that_was_checked_is_said_to_pass_on_the_five(tmp_path, monkeypatch):
+    monkeypatch.setattr("hma.task.__main__.DEMO_CONTROLLERS",
+                        {"prop": hashlib.sha256(b"weights").hexdigest()})
+    shown = screen_texts(tmp_path, ["--machine", "2"], {"task_type": "prop", "hold_s": 5}, "prop")
     assert shown[3] == "trained controller\nchecked beforehand to pass on all 5 machines\nrunning"
 
 

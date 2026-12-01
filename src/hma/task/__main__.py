@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 import sys
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from hma.task.body import MachineBody
@@ -23,6 +25,10 @@ if TYPE_CHECKING:
     from hma.train.screen import Briefing
 
 DEMO_MACHINES = (10000016, 10000022, 10000004, 10000019, 10000029)
+DEMO_CONTROLLERS = {
+    "prop": "3ba8cc6262b6580371b4cb7b6db1cd959d57854a1473704d2353eaca7a00f3a9",
+    "turn": "8a6969fc408af0171d7c64449038d05bec6297fbefd9fc680a2deac79223b3ba",
+}
 
 
 def ask_operator(plan: Plan) -> bool:
@@ -56,6 +62,12 @@ def running(task, kind: str) -> str:
     return (f"turn the tracks {math.degrees(abs(task.heading)):.1f} degrees to the {side} from "
             f"above) while propped; {propping}, settle {task.settle:g} s, turn {task.turn:.1f} s, "
             f"ramp down {task.ramp_down:g} s, re-centre {task.recentre:g} s")
+
+
+def checked(checkpoint: str | None, kind: str) -> bool:
+    model = Path(checkpoint or "") / "model.zip"
+    return (bool(checkpoint) and model.is_file()
+            and hashlib.sha256(model.read_bytes()).hexdigest() == DEMO_CONTROLLERS[kind])
 
 
 def run_plan(plan: Plan, args: argparse.Namespace, show: Callable | None,
@@ -94,7 +106,8 @@ def run_plan(plan: Plan, args: argparse.Namespace, show: Callable | None,
         f"baseline beside {args.checkpoint or 'the baseline'}."
     )
     if briefing is not None and args.machine is not None:
-        briefing = replace(briefing, machine=args.machine, machines=len(DEMO_MACHINES))
+        briefing = replace(briefing, machine=args.machine, machines=len(DEMO_MACHINES),
+                           checked=checked(args.checkpoint, kind))
     outcomes = (show or watch_checkpoint)(args.rung, seed, args.checkpoint, task, kind, briefing)
     if None in outcomes:
         print("The viewer was closed before the episode ended.")
@@ -122,8 +135,9 @@ def main(
     parser.add_argument("--machine-seed", type=int,
                         help="with --run: a development seed (default: the first one)")
     parser.add_argument("--machine", type=int, choices=range(1, len(DEMO_MACHINES) + 1),
-                        help="with --run: the N-th of five drawn machines on which both trained "
-                             "controllers were checked beforehand to pass, on the machines rung")
+                        help="with --run: the N-th of five drawn machines, on the machines rung, "
+                             "on which the two controllers in DEMO_CONTROLLERS were checked "
+                             "beforehand to pass")
     args = parser.parse_args(argv)
     if args.machine is not None:
         if args.machine_seed is not None:

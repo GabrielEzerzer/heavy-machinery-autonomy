@@ -39,6 +39,7 @@ class Briefing:
     source: str
     machine: int | None = None
     machines: int = 0
+    checked: bool = False
 
 
 def readings(scene: PropScene) -> tuple[float, ...]:
@@ -183,8 +184,7 @@ class Screen:
 
     def texts(self, outcomes: list, speed: float) -> list[tuple]:
         note = (f"checked beforehand to pass on all {self.briefing.machines} machines"
-                if self.briefing is not None and self.briefing.machine
-                and self.labels[1] == TRAINED else "")
+                if self.briefing is not None and self.briefing.checked else "")
         return [(FONT, GRID.mjGRID_TOPLEFT, *plan_text(self.briefing, speed)),
                 (FONT, GRID.mjGRID_TOPRIGHT, *card_text(self.scenes[0], self.briefing)),
                 (FONT, GRID.mjGRID_BOTTOMLEFT,
