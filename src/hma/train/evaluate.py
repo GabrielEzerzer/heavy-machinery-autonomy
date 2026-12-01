@@ -1,6 +1,6 @@
-"""Scoring over the fixed development seeds, and throughput timing. Seeds run in fixed scenes and
-are rerun when a neighbour's solver failure cuts them short; outcomes are grouped by thirds of every
-drawn parameter and compared seed by seed against the baseline. Held-out seeds are refused."""
+"""Scoring over the development seeds, or over the held-out seeds only when asked, and throughput
+timing. Seeds run in fixed scenes and are rerun when a neighbour's solver failure cuts them short;
+outcomes are grouped by thirds of each drawn parameter and compared seed by seed to the baseline."""
 
 from __future__ import annotations
 
@@ -119,9 +119,11 @@ def run_group(rung: str, mode: str, seeds: list[int], machines: int, checkpoint:
 
 def score(rung: str, mode: str, seeds: list[int], machines: int, procs: int,
           checkpoint: str | None, settings: Settings | None = None,
-          task: str = "prop") -> list[dict]:
-    if any(seed >= HELD_OUT_BASE for seed in seeds):
-        raise ValueError("held-out seeds are never scored")
+          task: str = "prop", held_out: bool = False) -> list[dict]:
+    if held_out and any(seed < HELD_OUT_BASE for seed in seeds):
+        raise ValueError("a held-out score takes held-out seeds only")
+    if not held_out and any(seed >= HELD_OUT_BASE for seed in seeds):
+        raise ValueError("held-out seeds are scored only in a held-out score")
     if len(set(seeds)) != len(seeds):
         raise ValueError("each seed is scored once")
     groups = [seeds[k:k + machines] for k in range(0, len(seeds), machines)]
@@ -256,14 +258,14 @@ def rules(rows: list[dict]) -> list[str]:
     return lines + [""]
 
 
-def write(rows: list[dict], out: Path, name: str) -> Path:
+def write(rows: list[dict], out: Path, name: str, note: str = "") -> Path:
     out.mkdir(parents=True, exist_ok=True)
     with open(out / f"{name}.csv", "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
     path = out / f"{name}.md"
-    path.write_text(table(rows), encoding="utf-8")
+    path.write_text(note + table(rows), encoding="utf-8")
     return path
 
 

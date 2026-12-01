@@ -18,6 +18,7 @@ from hma.train.task import (
     Settings,
     dev_seeds,
     draw_task,
+    held_out_seeds,
     reachable,
 )
 
@@ -192,6 +193,66 @@ def test_scoring_refuses_held_out_and_repeated_seeds():
     for seeds in ([DEV_BASE, HELD_OUT_BASE], [DEV_BASE, DEV_BASE]):
         with pytest.raises(ValueError):
             evaluate.score("nominal", "residual", seeds, 2, 1, None)
+
+
+def test_a_held_out_score_takes_held_out_seeds_only_each_once():
+    seeds = held_out_seeds(3)
+    rows = evaluate.score("nominal", "residual", seeds, 2, 1, None, held_out=True)
+    assert [(r["controller"], r["seed"]) for r in rows] == [("baseline", s) for s in seeds]
+    with pytest.raises(ValueError, match="only in a held-out score"):
+        evaluate.score("nominal", "residual", seeds, 2, 1, None)
+    for mixed in ([HELD_OUT_BASE, DEV_BASE], [HELD_OUT_BASE, DEV_BASE - 1]):
+        with pytest.raises(ValueError, match="held-out seeds only"):
+            evaluate.score("nominal", "residual", mixed, 2, 1, None, held_out=True)
+
+
+@pytest.mark.parametrize("extra", [["--dev-size", "4"], ["--smoke"]])
+def test_the_command_line_refuses_held_out_with_development_or_smoke_seeds(extra, tmp_path,
+                                                                           capsys):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit) as stop:
+        main(["score", "--out", str(tmp_path), "--held-out", "4", *extra])
+    assert stop.value.code == 2 and "not allowed with" in capsys.readouterr().err
+
+
+def test_a_held_out_report_names_its_seeds_and_the_checkpoint_it_scored(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    from hma.train.__main__ import main
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "model.zip").write_bytes(b"weights")
+    (checkpoint / "normalize.pkl").write_bytes(b"statistics")
+    (checkpoint / "config.json").write_text(json.dumps(
+        {"mode": "residual", "scale": 0.3, "smoothing": 0.28, "timesteps": 1234,
+         "rung": "machines", "seed": 7, "task": "prop"}), encoding="utf-8")
+    real, calls, baseline = evaluate.score, [], []
+
+    def scored(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
+               held_out=False):
+        calls.append((seeds, path, held_out))
+        if not baseline:
+            baseline.extend(real(rung, "residual", seeds, machines, procs, None, task=task,
+                                 held_out=held_out))
+        return [{**r, "controller": "policy" if path else "baseline"} for r in baseline]
+
+    monkeypatch.setattr(evaluate, "score", scored)
+    out = tmp_path / "out"
+    main(["score", "--out", str(out), "--held-out", "1", "--machines", "1", "--procs", "1",
+          "--checkpoint", str(checkpoint)])
+    assert calls == [([HELD_OUT_BASE], None, True),
+                     ([HELD_OUT_BASE], str(checkpoint.resolve()), True)]
+    assert sorted(p.name for p in out.iterdir()) == ["held_out_nominal.csv",
+                                                     "held_out_nominal.md"]
+    report = (out / "held_out_nominal.md").read_text(encoding="utf-8")
+    assert report.startswith("Held-out set: seeds 20,000,000 to 20,000,000, 1 seeds.")
+    assert f"model.zip SHA-256 {hashlib.sha256(b'weights').hexdigest()}" in report
+    assert f"normalize.pkl SHA-256 {hashlib.sha256(b'statistics').hexdigest()}" in report
+    assert "trained for 1234 steps on task prop, rung machines, seed 7." in report
+    assert "### policy against baseline, seed by seed" in report
 
 
 def test_a_solver_failure_while_scoring_reruns_the_other_seeds_to_the_same_result(monkeypatch):

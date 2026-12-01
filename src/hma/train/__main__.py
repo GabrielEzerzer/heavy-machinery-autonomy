@@ -1,11 +1,12 @@
 """Command line: python -m hma.train train|score|throughput --out DIR, or play, on the prop or turn
 task. Train runs PPO in worker processes with checkpoints and resume; score runs a checkpoint and
-the baseline over the dev seeds; throughput times control steps; play opens the viewer. --help."""
+the baseline over the dev or held-out seeds; throughput times control steps; play shows. --help."""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import pickle
@@ -16,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from hma.train.evaluate import read_config
-from hma.train.task import RUNGS, Settings, dev_seeds
+from hma.train.task import RUNGS, Settings, dev_seeds, held_out_seeds
 from hma.train.turn import TASKS
 
 REPO = Path(__file__).resolve().parents[3]
@@ -241,21 +242,45 @@ def train(args) -> None:
         envs.close()
 
 
+def fingerprint(checkpoint: Path) -> dict:
+    return {name: hashlib.sha256((checkpoint / name).read_bytes()).hexdigest()
+            for name in ("model.zip", "normalize.pkl")}
+
+
+def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) -> str:
+    lines = [f"Held-out set: seeds {seeds[0]:,} to {seeds[-1]:,}, {len(seeds)} seeds. A controller "
+             "is chosen on development seeds and scored on the held-out set once; this table is "
+             "not used to choose between controllers or to tune anything.", ""]
+    if config is not None:
+        lines += [f"Checkpoint scored: model.zip SHA-256 {prints['model.zip']}, normalize.pkl "
+                  f"SHA-256 {prints['normalize.pkl']}; trained for {config.get('timesteps')} "
+                  f"steps on task {checkpoint_task(config)}, rung {config.get('rung')}, seed "
+                  f"{config.get('seed')}.", ""]
+    return "\n".join(lines) + "\n"
+
+
 def score(args) -> None:
     from hma.train.evaluate import score as run
     from hma.train.evaluate import write
 
-    config = read_config(Path(args.checkpoint)) if args.checkpoint else None
+    checkpoint = Path(args.checkpoint).resolve() if args.checkpoint else None
+    config = read_config(checkpoint) if checkpoint else None
     task = pick_task(args, config)
     out = output_dir(args.out)
-    seeds = dev_seeds(args.dev_size)
-    rows = run(args.rung, "residual", seeds, args.machines, args.procs, None, task=task)
-    if args.checkpoint:
-        rows += run(args.rung, config["mode"], seeds, args.machines, args.procs,
-                    str(Path(args.checkpoint).resolve()),
+    held = args.held_out is not None
+    seeds = held_out_seeds(args.held_out) if held else dev_seeds(args.dev_size)
+    prints = fingerprint(checkpoint) if checkpoint and held else None
+    rows = run(args.rung, "residual", seeds, args.machines, args.procs, None, task=task,
+               held_out=held)
+    if checkpoint:
+        rows += run(args.rung, config["mode"], seeds, args.machines, args.procs, str(checkpoint),
                     TASKS[task].settings_type(scale=config["scale"],
-                                              smoothing=config["smoothing"]), task)
-    path = write(rows, out, f"score_{args.rung}" if task == "prop" else f"score_{task}_{args.rung}")
+                                              smoothing=config["smoothing"]), task, held)
+    if prints is not None and fingerprint(checkpoint) != prints:
+        raise SystemExit("the checkpoint changed while it was being scored; score it again")
+    stem = "held_out" if held else "score"
+    name = f"{stem}_{args.rung}" if task == "prop" else f"{stem}_{task}_{args.rung}"
+    path = write(rows, out, name, held_out_note(seeds, config, prints) if held else "")
     print(path.read_text(encoding="utf-8"))
 
 
@@ -284,7 +309,8 @@ def throughput(args) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m hma.train")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, helptext in (("train", "train PPO"), ("score", "score over the dev seeds"),
+    for name, helptext in (("train", "train PPO"),
+                           ("score", "score over the dev seeds, or the held-out seeds"),
                            ("throughput", "time control steps over worker processes")):
         sub = commands.add_parser(name, help=helptext)
         sub.add_argument("--out", required=True, help="output directory outside the repository")
@@ -319,7 +345,11 @@ def main(argv: list[str] | None = None) -> None:
                             help="continue from --out; --steps stays the total")
     score_args = commands.choices["score"]
     score_args.add_argument("--checkpoint", help="a checkpoint directory written by train")
-    score_args.add_argument("--dev-size", type=int, default=64)
+    seed_set = score_args.add_mutually_exclusive_group()
+    seed_set.add_argument("--dev-size", type=int, default=64)
+    seed_set.add_argument("--held-out", type=int, metavar="SIZE",
+                          help="score on the first SIZE held-out seeds instead, once for a "
+                               "controller already chosen on development seeds")
     speed_args = commands.choices["throughput"]
     speed_args.add_argument("--seconds", type=float, default=30.0, help="time to step for")
     play_args = commands.add_parser("play", help="watch the baseline and a checkpoint on one seed")
@@ -330,6 +360,11 @@ def main(argv: list[str] | None = None) -> None:
     play_args.add_argument("--seed", type=int, default=dev_seeds(1)[0],
                            help="a development seed; held-out seeds are refused")
     args = parser.parse_args(argv)
+    if getattr(args, "held_out", None) is not None:
+        if args.smoke:
+            score_args.error("argument --held-out: not allowed with argument --smoke")
+        if args.held_out < 1:
+            score_args.error("argument --held-out: SIZE must be at least 1")
     if getattr(args, "smoke", False):
         for key, value in SMOKE.items():
             if hasattr(args, key):
