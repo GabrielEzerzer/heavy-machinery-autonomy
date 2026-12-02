@@ -209,7 +209,6 @@ def train(args) -> None:
         for key in CONFIG:
             setattr(args, key, config.get(key))
         args.task = task
-        trim_curve(out / "curve.csv", config["timesteps"])
     else:
         args.task = pick_task(args)
         args.smoothing = TASKS[args.task].settings_type().smoothing
@@ -227,6 +226,7 @@ def train(args) -> None:
     try:
         if resume:
             model, venv, _ = load_checkpoint(found, envs)
+            trim_curve(out / "curve.csv", config["timesteps"])
         else:
             venv = VecNormalize(envs, norm_obs=True, norm_reward=False,
                                 gamma=EGLI_HUTTER["gamma"])
