@@ -371,7 +371,6 @@ def test_the_boom_raise_return_follows_its_curve_and_keeps_its_full_open_size():
     np.testing.assert_array_equal(NOMINAL.return_curve, [0.0, *RETURN_SHARES.values()])
 
 
-
 def boom_edges():
     return [next(e for e, (src, dst, *_) in enumerate(c.ORIFICES)
                  if (src, dst) == (c.chamber(BOOM, side), c.TANK)) for side in (0, 1)]
@@ -414,6 +413,7 @@ def test_lowering_the_boom_shuts_the_raise_return_and_meters_the_head_on_the_spo
     assert layer._orifice_gain[0, head_edge] == pytest.approx(
         opening * machine.spool_flow[BOOM] * c.ORIFICES[head_edge][4], rel=1e-9)
     assert abs(opening - returned) > 0.05
+
 
 RELIEF_SPREAD = (-0.5e6, 2.0e6)
 
