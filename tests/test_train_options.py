@@ -1,9 +1,12 @@
+import csv
 import itertools
+import json
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
+from hma.train.evaluate import read_config
 from hma.train.scene import EVENTS, HISTORY, TO_GO_SCALE, PropScene, conditions, end_reward
 from hma.train.task import DEV_BASE, Settings, TurnSettings
 from hma.train.turn import TurnScene
@@ -11,7 +14,7 @@ from hma.train.turn import TurnScene
 SEED = DEV_BASE + 3
 STACKED = HISTORY * PropScene.frame
 TO_GO = replace(Settings(), time_to_go=True)
-END = replace(Settings(), end_term=True)
+END = replace(Settings(), time_to_go=True, end_term=True)
 
 
 def expected_to_go(task, k):
@@ -80,9 +83,44 @@ def test_a_restored_environment_hands_back_the_time_to_go_it_was_saved_with():
 
 
 def test_the_turning_task_refuses_both_options():
-    for option in ("time_to_go", "end_term"):
+    both = {"time_to_go": True, "end_term": True}
+    for options in ({"time_to_go": True}, {"end_term": True}, both):
         with pytest.raises(ValueError, match="propping task only"):
-            TurnScene(1, "nominal", settings=replace(TurnSettings(), **{option: True}))
+            TurnScene(1, "nominal", settings=replace(TurnSettings(), **options))
+
+
+def test_the_end_term_without_time_to_go_is_refused_by_the_scene_and_in_a_checkpoint(tmp_path):
+    with pytest.raises(ValueError, match="needs time to go"):
+        PropScene(1, "nominal", settings=replace(Settings(), end_term=True))
+    config = {"scale": 0.3, "mode": "residual", "time_to_go": False, "end_term": True}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="end term without time to go"):
+        read_config(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({**config, "time_to_go": True}),
+                                          encoding="utf-8")
+    assert read_config(tmp_path)["end_term"]
+
+
+@pytest.mark.train_extra
+def test_train_refuses_the_end_term_without_time_to_go(tmp_path):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="--end-term needs --time-to-go"):
+        main(["train", "--out", str(tmp_path / "run"), "--end-term"])
+
+
+@pytest.mark.parametrize("field", ["hold_share", "landing", "carry", "still"])
+def test_a_bound_with_no_room_on_one_side_still_gives_a_verdict_and_a_margin(field):
+    s = replace(Settings(), **{field: 1.0 if field == "hold_share" else 0.0})
+    for share, landing, carried, speed in itertools.product((0.0, 0.5, 1.0), (0.0, 0.2, 0.5),
+                                                            (0.0, 0.5, 1.0), (0.0, 0.01, 0.05)):
+        info = {"cause": None, "hold_share": share, "landing": landing, "bucket_down": False,
+                "front_down": True, "front_carried": carried, "front_speed": speed}
+        checks = conditions(s, info)
+        assert [ok for _, ok, _ in checks[1:3]] + [ok for _, ok, _ in checks[5:]] == [
+            share >= s.hold_share, landing < s.landing, carried >= s.carry, speed < s.still]
+        assert all(-1.0 <= margin <= 1.0 for _, _, margin in checks)
+        assert all(margin >= 0.0 if ok else margin <= 0.0 for _, ok, margin in checks)
 
 
 def _outcomes():
@@ -137,16 +175,20 @@ def test_no_condition_moves_the_end_term_by_more_than_its_margin_weight():
         assert spread == pytest.approx(END.end_margin)
 
 
-def test_the_end_term_is_paid_once_at_the_scheduled_end_and_agrees_with_the_score():
+@pytest.mark.train_extra
+def test_the_end_term_is_paid_once_at_the_scheduled_end_and_kept_out_of_the_logged_return():
+    from hma.train.vec import SceneVecEnv
+
     seeds = [DEV_BASE + 4, DEV_BASE + 6]
-    plain, paid = PropScene(2, "nominal"), PropScene(2, "nominal", settings=END)
-    for i, seed in enumerate(seeds):
-        plain.reset(i, seed)
-        paid.reset(i, seed)
+    plain = SceneVecEnv(2, "nominal", "residual", 0, TO_GO, seeds=seeds)
+    paid = SceneVecEnv(2, "nominal", "residual", 0, END, seeds=seeds)
+    assert np.array_equal(plain.reset(), paid.reset())
     finished: dict[int, tuple] = {}
     while len(finished) < len(seeds):
-        a, ra, da, ia = plain.step(np.zeros((2, 4)))
-        b, rb, db, ib = paid.step(np.zeros((2, 4)))
+        for env in (plain, paid):
+            env.step_async(np.zeros((2, 4)))
+        a, ra, da, ia = plain.step_wait()
+        b, rb, db, ib = paid.step_wait()
         assert np.array_equal(a, b) and np.array_equal(da, db)
         for i in range(2):
             if i in finished:
@@ -155,19 +197,38 @@ def test_the_end_term_is_paid_once_at_the_scheduled_end_and_agrees_with_the_scor
                 finished[i] = (ia[i], ib[i], ra[i], rb[i])
             else:
                 assert ra[i] == rb[i]
-        for i in np.flatnonzero(da):
-            plain.reset(int(i), seeds[int(i)])
-            paid.reset(int(i), seeds[int(i)])
+    skip = ("truncated", "TimeLimit.truncated", "end_term", "episode", "terminal_observation")
     verdicts = set()
     for scored, info, before, after in finished.values():
-        assert {k: v for k, v in scored.items() if k != "truncated"} == {
-            k: v for k, v in info.items() if k != "truncated"}
-        if info["cause"] is not None:
-            assert before == after == 0.0 and not info["truncated"]
-            continue
+        assert "end_term" not in scored and info["cause"] is None
+        assert {k: v for k, v in scored.items() if k not in skip} == {
+            k: v for k, v in info.items() if k not in skip}
+        assert np.array_equal(scored["terminal_observation"], info["terminal_observation"])
         term = end_reward(END, info)
-        assert after - before == pytest.approx(term)
+        assert info["end_term"] == term
+        assert after - before == pytest.approx(term, abs=1e-4)
+        assert info["episode"]["l"] == scored["episode"]["l"]
+        assert info["episode"]["r"] == pytest.approx(scored["episode"]["r"], abs=1e-9)
         assert (term >= END.end_bonus) == scored["passed"]
-        assert scored["truncated"] and not info["truncated"]
+        assert scored["TimeLimit.truncated"] and not info["TimeLimit.truncated"]
         verdicts.add(scored["passed"])
     assert verdicts == {True, False}
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("end_term", [False, True])
+def test_the_curve_logs_the_end_term_in_its_own_column_only_when_it_is_on(tmp_path, end_term):
+    from hma.train.__main__ import _curve_callback
+
+    curve = _curve_callback(tmp_path, None, 0, lambda: None, end_term)
+    done = {"passed": True, "tilt_error": 0.0, "cause": None}
+    curve.finished = [{**done, "episode": {"r": 200.0, "l": 345}, "end_term": 30.0},
+                      {**done, "episode": {"r": 180.0, "l": 345}, "end_term": 26.0}]
+    curve._on_rollout_end()
+    curve.file.close()
+    header, row = list(csv.reader(open(tmp_path / "curve.csv", encoding="utf-8")))
+    assert header[:8] == ["timesteps", "seconds", "episodes", "mean_return", "pass_rate",
+                          "tilt_error_deg", "early_end_share", "collect_share"]
+    assert header[8:] == (["mean_end_term"] if end_term else [])
+    assert float(row[3]) == 190.0
+    assert row[8:] == (["28.0"] if end_term else [])

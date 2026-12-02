@@ -42,7 +42,7 @@ def output_dir(path: str) -> Path:
     return out
 
 
-def _curve_callback(out: Path, seconds: float | None, every: int, save):
+def _curve_callback(out: Path, seconds: float | None, every: int, save, end_term: bool = False):
     from stable_baselines3.common.callbacks import BaseCallback
 
     class Curve(BaseCallback):
@@ -60,7 +60,7 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save):
             if fresh:
                 self.writer.writerow(["timesteps", "seconds", "episodes", "mean_return",
                                       "pass_rate", "tilt_error_deg", "early_end_share",
-                                      "collect_share"])
+                                      "collect_share"] + ["mean_end_term"] * end_term)
 
         def _on_step(self) -> bool:
             for info in self.locals["infos"]:
@@ -89,7 +89,8 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save):
                     float(np.mean([d["passed"] for d in done])),
                     float(np.degrees(np.mean([d["tilt_error"] for d in done]))),
                     float(np.mean([d["cause"] is not None for d in done])),
-                    round(self.collect / (now - self.start), 3)])
+                    round(self.collect / (now - self.start), 3)]
+                    + [float(np.mean([d["end_term"] for d in done]))] * end_term)
                 self.file.flush()
             self.finished = []
 
@@ -216,6 +217,9 @@ def train(args) -> None:
     args.time_to_go, args.end_term = bool(args.time_to_go), bool(args.end_term)
     if args.task != "prop" and (args.time_to_go or args.end_term):
         raise SystemExit("--time-to-go and --end-term are built for the prop task only")
+    if args.end_term and not args.time_to_go:
+        raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
+                         "the controller cannot see how far off the end it pays at is")
     if args.n_steps is None:
         args.n_steps = ROLLOUT[args.task]
     args.hold = args.hold or 0
@@ -244,7 +248,8 @@ def train(args) -> None:
                             {key: getattr(args, key) for key in CONFIG})
 
         seconds = args.minutes * 60.0 if args.minutes else None
-        learn(model, args.steps, _curve_callback(out, seconds, args.every, save), resume)
+        learn(model, args.steps, _curve_callback(out, seconds, args.every, save, args.end_term),
+              resume)
         save()
         print(f"trained to {model.num_timesteps} steps; checkpoint in {checkpoint}")
     finally:

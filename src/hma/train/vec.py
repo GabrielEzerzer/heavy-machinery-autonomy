@@ -59,7 +59,8 @@ class SceneVecEnv(VecEnv):
         for i in np.flatnonzero(done):
             infos[i]["terminal_observation"] = obs[i].astype(np.float32)
             infos[i]["TimeLimit.truncated"] = infos[i]["truncated"]
-            infos[i]["episode"] = {"r": float(self.returns[i]), "l": int(self.lengths[i])}
+            infos[i]["episode"] = {"r": float(self.returns[i] - infos[i].get("end_term", 0.0)),
+                                   "l": int(self.lengths[i])}
             obs[i] = self._start(i)
         return obs.astype(np.float32), reward.astype(np.float32), done, infos
 

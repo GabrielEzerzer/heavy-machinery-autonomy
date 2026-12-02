@@ -118,8 +118,15 @@ def reward(s: Settings, error, change, roll, slide, landing, shortfall) -> np.nd
             - w["set_down"] * np.clip(shortfall, 0.0, 1.0))
 
 
+END_ALONE = ("the end term needs time to go in the observation: without it the controller cannot "
+             "see how far off the end it pays at is")
+
+
 def _margin(inside: float, scale_in: float, scale_out: float) -> float:
-    return float(np.clip(inside / (scale_in if inside >= 0.0 else scale_out), -1.0, 1.0))
+    scale = scale_in if inside >= 0.0 else scale_out
+    if scale == 0.0:
+        return float(np.sign(inside))
+    return float(np.clip(inside / scale, -1.0, 1.0))
 
 
 def conditions(s: Settings, info: dict) -> list[tuple[str, bool, float]]:
@@ -184,6 +191,8 @@ class PropScene:
         if not 0.0 < self.settings.smoothing <= UNFILTERED:
             raise ValueError(f"the filter constant must lie in (0, 1], not "
                              f"{self.settings.smoothing}")
+        if self.settings.end_term and not self.settings.time_to_go:
+            raise ValueError(END_ALONE)
         self.obs_size = len(self.bounds(self.settings)[0])
         model = load_scene(n)
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_WARMSTART)
@@ -670,8 +679,10 @@ class PropScene:
                 infos[i]["passed"] &= not cut[i]
                 infos[i]["truncated"] = causes[i] is None and (bool(cut[i]) or not s.end_term)
                 infos[i]["cut_short"] = bool(cut[i])
-                if s.end_term and causes[i] is None and not cut[i]:
-                    earned[i] += end_reward(s, infos[i])
+                if s.end_term:
+                    term = end_reward(s, infos[i]) if causes[i] is None and not cut[i] else 0.0
+                    infos[i]["end_term"] = term
+                    earned[i] += term
         return obs, earned, terminated, infos
 
     def _begin(self, index: int) -> None:

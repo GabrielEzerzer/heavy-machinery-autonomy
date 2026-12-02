@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from hma.train.scene import PropScene, warm_compiled_step
+from hma.train.scene import END_ALONE, PropScene, warm_compiled_step
 from hma.train.task import (
     DEV_BASE,
     HELD_OUT_BASE,
@@ -50,7 +50,7 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
     drawn = machine_columns(scene.machines[slot], scene.frictions[slot])
     return {
         "controller": controller, "rung": scene.rung, "scene_size": scene.n, "slot": slot,
-        **{k: v for k, v in info.items() if k not in ("truncated", "cut_short")},
+        **{k: v for k, v in info.items() if k not in ("truncated", "cut_short", "end_term")},
         "target": task.target, "ramp_up": task.ramp_up, "hold": task.hold,
         "ramp_down": task.ramp_down, "prop_x": task.prop_x, "pitch": task.pitch,
         "friction": drawn.pop("friction"), "slope": math.atan(math.hypot(*ground.grade)),
@@ -65,8 +65,11 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 
 
 def read_config(path: Path) -> dict:
-    return {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
-            **json.loads((path / "config.json").read_text(encoding="utf-8"))}
+    config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
+              **json.loads((path / "config.json").read_text(encoding="utf-8"))}
+    if config["end_term"] and not config["time_to_go"]:
+        raise ValueError(f"{path} holds the end term without time to go; {END_ALONE}")
+    return config
 
 
 def config_settings(config: dict, task: str = "prop") -> Settings:
