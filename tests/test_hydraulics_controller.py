@@ -140,7 +140,6 @@ def test_command_is_feedforward_plus_proportional_error_in_valve_units():
     np.testing.assert_allclose(pushed - at_rest, speed / full_speed(q - 0.01, speed))
 
 
-
 @pytest.mark.parametrize(("area", "lever"), [(0.10, 0.25), (0.25, 0.5), (0.30, 0.75)])
 def test_an_overrunning_boom_raise_is_metered_through_the_return_curve(area, lever):
     q = np.array([0.0, -0.5, 1.5, 1.0])

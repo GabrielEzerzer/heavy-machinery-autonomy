@@ -503,6 +503,25 @@ def test_reset_refuses_a_machine_with_impossible_values_and_leaves_the_layer_alo
         np.testing.assert_array_equal(x, y)
 
 
+
+@pytest.mark.parametrize("change", ["missing", "shape"])
+def test_restore_refuses_a_snapshot_of_another_layer_and_leaves_the_layer_alone(change):
+    layer = layer_for(NOMINAL)
+    layer.act(np.array([[0.5, -0.5, 0.5, -0.5]]))
+    for _ in range(40):
+        layer.step()
+    saved = layer.snapshot()
+    if change == "missing":
+        del saved["_back_slope"]
+    else:
+        saved["_valve"] = np.zeros((1, saved["_valve"].shape[1] - 2))
+    before = layer.snapshot()
+    with pytest.raises(ValueError, match="different version"):
+        layer.restore(saved)
+    for name, value in layer.snapshot().items():
+        if isinstance(value, np.ndarray):
+            np.testing.assert_array_equal(value, before[name])
+
 def test_stepping_leaves_the_model_as_found_and_a_later_layer_matches_a_fresh_one():
     machine = draw_machine(5)
     commands = np.random.default_rng(3).uniform(-1.0, 1.0, size=(12, 1, 4))

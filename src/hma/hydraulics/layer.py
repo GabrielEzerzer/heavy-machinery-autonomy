@@ -620,13 +620,20 @@ class Hydraulics:
         return kept
 
     def restore(self, snapshot: dict) -> None:
+        own = self.snapshot()
+        if set(snapshot) != set(own) or any(
+                isinstance(value, np.ndarray) != isinstance(snapshot[name], np.ndarray)
+                or (isinstance(value, np.ndarray) and value.shape != snapshot[name].shape)
+                for name, value in own.items()):
+            raise ValueError("the hydraulics snapshot was taken by a different version of the "
+                             "layer or for a different number of machines")
         for name, value in snapshot.items():
             current = getattr(self, name, None)
             if name in ("_rngs", "_mean_rngs"):
                 for rng, state in zip(current, value, strict=True):
                     if state is not None:
                         rng.bit_generator.state = state
-            elif isinstance(current, np.ndarray) and current.shape == value.shape:
+            elif isinstance(current, np.ndarray):
                 current[...] = value
             else:
-                setattr(self, name, value.copy() if isinstance(value, np.ndarray) else value)
+                setattr(self, name, value)

@@ -177,8 +177,8 @@ def load_checkpoint(path: Path, envs):
         saved = pickle.load(f)
     scenes = saved if isinstance(saved, list) else [saved]
     if any(scene["scene"].get("version") != SNAPSHOT_VERSION for scene in scenes):
-        raise SystemExit(f"{path} was saved by an older version of the simulation and cannot be "
-                         "resumed; it can still be scored and played, or train a new run")
+        raise SystemExit(f"{path} was saved by a different version of the simulation and cannot "
+                         "be resumed; it can still be scored and played, or train a new run")
     raw = envs.restore(saved)
     with open(path / "starts.pkl", "rb") as f:
         model._last_episode_starts = pickle.load(f)

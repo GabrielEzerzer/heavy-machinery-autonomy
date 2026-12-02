@@ -720,7 +720,7 @@ class PropScene:
 
     def restore(self, snapshot: dict) -> None:
         if snapshot.get("version") != SNAPSHOT_VERSION:
-            raise ValueError("the snapshot was taken by an older version of the simulation "
+            raise ValueError("the snapshot was taken by a different version of the simulation "
                              "and cannot be restored")
         if (snapshot["n"], snapshot["rung"], snapshot["mode"]) != (self.n, self.rung, self.mode):
             raise ValueError("the snapshot is of a different scene")

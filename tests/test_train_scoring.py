@@ -503,13 +503,36 @@ def test_the_set_down_is_charged_in_the_final_rest_and_not_during_the_wait(monke
     scene = PropScene(1, "nominal")
     scene.reset(0, DEV_BASE + 4)
     task = scene.tasks[0]
+    due, physics, decide = [], scene.layer.step, scene.step
+
+    def physics_step():
+        physics()
+        bucket, front, _, _ = scene._contacts()
+        down = front[0].reshape(2, scene._per_track).any(1).all()
+        due[-1] = (bool(bucket[0]), bool(down))
+
+    def decision(actions):
+        due.append(None)
+        out = decide(actions)
+        rest = scene.rest_load[0] / max(scene.rest_count[0], 1)
+        held = scene.end_load[0].sum(0) / max(scene.end_steps[0].sum(), 1)
+        carried = np.min(np.divide(held, rest, out=np.zeros(2), where=rest > 0.0))
+        bucket, down = due[-1]
+        due[-1] = 1.0 - min(carried / scene.settings.carry, 1.0) if down and not bucket else 1.0
+        return out
+
+    monkeypatch.setattr(scene.layer, "step", physics_step)
+    monkeypatch.setattr(scene, "step", decision)
     finish(scene)
+    charged = np.array(charged)
     ends = (np.arange(len(charged)) + 1) * scene.steps * scene.dt
     final = task.length - task.final
     waiting = (ends > final - task.wait) & (ends <= final)
     assert waiting.sum() >= 14
-    assert all(c == 0.0 for c in np.array(charged)[ends <= final])
-    assert np.array(charged)[ends > final].max() == 1.0
+    assert np.all(charged[ends <= final] == 0.0)
+    resting = ends > final
+    np.testing.assert_allclose(charged[resting], np.array(due)[resting], rtol=0, atol=1e-12)
+    assert charged[resting].max() == 1.0 and charged[resting].min() == 0.0
 
 
 def test_the_wait_is_in_the_length_and_the_bucket_stays_down_through_it():

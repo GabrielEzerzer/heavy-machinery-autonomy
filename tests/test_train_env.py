@@ -107,7 +107,7 @@ def test_save_restore_and_replay_is_bit_for_bit():
     written = model_arrays(other.model)
     for name, value in model_arrays(scene.model).items():
         assert np.array_equal(value, written[name], equal_nan=True), name
-    with pytest.raises(ValueError, match="older version"):
+    with pytest.raises(ValueError, match="different version"):
         other.restore({key: value for key, value in saved.items() if key != "version"})
 
 
