@@ -226,7 +226,7 @@ def test_a_held_out_score_of_the_turning_baseline_needs_a_size_and_names_its_fil
     calls = []
 
     def scored(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
-               held_out=False):
+               held_out=False, privileged=False):
         calls.append((seeds, path, task, held_out))
         return evaluate.run_group("nominal", "residual", seeds, machines, None, None, "prop")
 
@@ -257,7 +257,7 @@ def test_a_held_out_report_names_its_seeds_and_the_checkpoint_it_scored(tmp_path
     real, calls, baseline = evaluate.score, [], []
 
     def scored(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
-               held_out=False):
+               held_out=False, privileged=False):
         calls.append((seeds, path, held_out))
         if not baseline:
             baseline.extend(real(rung, "residual", seeds, machines, procs, None, task=task,

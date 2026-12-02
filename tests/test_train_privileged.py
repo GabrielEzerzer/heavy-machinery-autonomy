@@ -68,3 +68,37 @@ def test_a_restored_checkpoint_observes_the_machines_it_saved(tmp_path):
         assert np.array_equal(restored[slot, -BLOCK:],
                               machine_block(other.scene.layer.machines[slot]).astype(np.float32))
     assert np.array_equal(rvenv.old_obs, saved)
+
+
+def test_score_and_play_run_a_privileged_checkpoint_with_the_block(tmp_path, monkeypatch):
+    import json
+    from argparse import Namespace
+
+    from hma.train import evaluate, play
+    from hma.train.__main__ import score
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    config = checkpoint / "config.json"
+    config.write_text(json.dumps({"mode": "residual", "scale": 0.3, "privileged": True}),
+                      encoding="utf-8")
+    seen = []
+
+    def fake_score(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
+                   held_out=False, privileged=False):
+        seen.append((path is not None, privileged))
+        return []
+
+    def fake_watch(rung, seed, policy=None, mode="residual", settings=None, task=None,
+                   kind="prop", briefing=None, privileged=False):
+        seen.append(("play", privileged))
+        return []
+
+    monkeypatch.setattr(evaluate, "score", fake_score)
+    monkeypatch.setattr(evaluate, "write", lambda rows, out, name, note="": config)
+    monkeypatch.setattr(evaluate, "load_policy", lambda path: None)
+    monkeypatch.setattr(play, "watch", fake_watch)
+    score(Namespace(checkpoint=str(checkpoint), task=None, rung="machines",
+                    out=str(tmp_path / "out"), dev_size=1, held_out=None, machines=1, procs=1))
+    play.watch_checkpoint("machines", DEV_BASE, str(checkpoint))
+    assert seen == [(False, False), (True, True), ("play", True)]

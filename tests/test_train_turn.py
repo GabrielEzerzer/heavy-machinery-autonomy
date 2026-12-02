@@ -603,13 +603,15 @@ def test_score_and_play_run_a_checkpoint_without_a_filter_constant_unfiltered(tm
     seen = []
 
     def fake_score(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
-                   held_out=False):
+                   held_out=False, privileged=False):
         seen.append(settings)
+        assert not privileged
         return []
 
     def fake_watch(rung, seed, policy=None, mode="residual", settings=None, task=None,
-                   kind="prop", briefing=None):
+                   kind="prop", briefing=None, privileged=False):
         seen.append(settings)
+        assert not privileged
         return []
 
     monkeypatch.setattr(evaluate, "score", fake_score)
