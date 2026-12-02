@@ -106,7 +106,8 @@ def _run_round(scene: PropScene, pending: dict[int, int], round_: int, policy,
 
 
 def run_group(rung: str, mode: str, seeds: list[int], machines: int, checkpoint: str | None,
-              settings: Settings | None = None, task: str = "prop") -> list[dict]:
+              settings: Settings | None = None, task: str = "prop",
+              privileged: bool = False) -> list[dict]:
     policy = None
     if checkpoint:
         import torch
@@ -114,7 +115,8 @@ def run_group(rung: str, mode: str, seeds: list[int], machines: int, checkpoint:
         torch.set_num_threads(1)
         policy = load_policy(Path(checkpoint))
     controller = "policy" if checkpoint else "baseline"
-    scene = {"prop": PropScene, "turn": TurnScene}[task](machines, rung, mode, settings)
+    scene = {"prop": PropScene, "turn": TurnScene}[task](machines, rung, mode, settings,
+                                                         privileged)
     pending, rows = dict(enumerate(seeds)), []
     for round_ in range(ROUNDS):
         rows += _run_round(scene, pending, round_, policy, controller)
@@ -125,7 +127,8 @@ def run_group(rung: str, mode: str, seeds: list[int], machines: int, checkpoint:
 
 def score(rung: str, mode: str, seeds: list[int], machines: int, procs: int,
           checkpoint: str | None, settings: Settings | None = None,
-          task: str = "prop", held_out: bool = False) -> list[dict]:
+          task: str = "prop", held_out: bool = False,
+          privileged: bool = False) -> list[dict]:
     if held_out and any(seed < HELD_OUT_BASE for seed in seeds):
         raise ValueError("a held-out score takes held-out seeds only")
     if not held_out and any(seed >= HELD_OUT_BASE for seed in seeds):
@@ -134,7 +137,8 @@ def score(rung: str, mode: str, seeds: list[int], machines: int, procs: int,
         raise ValueError("each seed is scored once")
     groups = [seeds[k:k + machines] for k in range(0, len(seeds), machines)]
     args = [[rung] * len(groups), [mode] * len(groups), groups, [machines] * len(groups),
-            [checkpoint] * len(groups), [settings] * len(groups), [task] * len(groups)]
+            [checkpoint] * len(groups), [settings] * len(groups), [task] * len(groups),
+            [privileged] * len(groups)]
     if procs <= 1 or len(groups) == 1:
         parts = list(map(run_group, *args))
     else:

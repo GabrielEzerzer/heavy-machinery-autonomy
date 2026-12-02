@@ -109,7 +109,9 @@ class TurnScene(PropScene):
     settings_type = TurnSettings
 
     def __init__(self, n: int, rung: str = "nominal", mode: str = "residual",
-                 settings: TurnSettings | None = None):
+                 settings: TurnSettings | None = None, privileged: bool = False):
+        if privileged:
+            raise ValueError("the machine block is built for the propping task only")
         if rung in RUNGS and RUNGS[rung].ground:
             raise ValueError("the turning task runs on level ground only, the nominal and "
                              "machines rungs; rough ground is not built for it yet")

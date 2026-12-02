@@ -10,30 +10,33 @@ import numpy as np
 from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecEnv
 
+from hma.train.privileged import BLOCK_HIGH, BLOCK_LOW
 from hma.train.scene import warm_compiled_step
 from hma.train.task import Settings, training_seed
 from hma.train.turn import TASKS
 
 
-def spaces_for(task: str = "prop") -> tuple[spaces.Box, spaces.Box]:
+def spaces_for(task: str = "prop", privileged: bool = False) -> tuple[spaces.Box, spaces.Box]:
     kind = TASKS[task]
-    obs = spaces.Box(kind.obs_low.astype(np.float32), kind.obs_high.astype(np.float32),
-                     dtype=np.float32)
+    low, high = kind.obs_low, kind.obs_high
+    if privileged:
+        low, high = np.concatenate([low, BLOCK_LOW]), np.concatenate([high, BLOCK_HIGH])
+    obs = spaces.Box(low.astype(np.float32), high.astype(np.float32), dtype=np.float32)
     return obs, spaces.Box(-1.0, 1.0, (kind.actions,), dtype=np.float32)
 
 
 class SceneVecEnv(VecEnv):
     def __init__(self, n: int, rung: str, mode: str, seed: int,
                  settings: Settings | None = None, seeds: list[int] | None = None,
-                 task: str = "prop"):
-        self.scene = TASKS[task](n, rung, mode, settings)
+                 task: str = "prop", privileged: bool = False):
+        self.scene = TASKS[task](n, rung, mode, settings, privileged)
         self.stream = np.random.default_rng((seed, 99))
         self.queue = list(seeds) if seeds is not None else None
         self.returns = np.zeros(n)
         self.lengths = np.zeros(n, np.intp)
         self._actions = np.zeros((n, self.scene.actions))
         self.render_mode = None
-        super().__init__(n, *spaces_for(task))
+        super().__init__(n, *spaces_for(task, privileged))
 
     def next_seed(self) -> int:
         if self.queue is not None:
@@ -75,7 +78,8 @@ class SceneVecEnv(VecEnv):
         return self.observations()
 
     def observations(self) -> np.ndarray:
-        return self.scene.history.reshape(self.num_envs, -1).astype(np.float32)
+        return np.stack([self.scene.observation(i)
+                         for i in range(self.num_envs)]).astype(np.float32)
 
     def close(self) -> None:
         pass
@@ -126,7 +130,8 @@ def _worker(pipe, args) -> None:
 
 class ProcVecEnv(VecEnv):
     def __init__(self, scenes: int, n: int, rung: str, mode: str, seed: int,
-                 settings: Settings | None = None, task: str = "prop"):
+                 settings: Settings | None = None, task: str = "prop",
+                 privileged: bool = False):
         warm_compiled_step()
         context = mp.get_context("spawn")
         self.n = n
@@ -138,7 +143,7 @@ class ProcVecEnv(VecEnv):
                 here, there = context.Pipe()
                 process = context.Process(target=_worker,
                                           args=(there, (n, rung, mode, seed * 1000 + k,
-                                                        settings, None, task)),
+                                                        settings, None, task, privileged)),
                                           daemon=True)
                 process.start()
                 there.close()
@@ -152,7 +157,7 @@ class ProcVecEnv(VecEnv):
                     os.environ[name] = value
         self.closed = False
         self.actions = TASKS[task].actions
-        super().__init__(scenes * n, *spaces_for(task))
+        super().__init__(scenes * n, *spaces_for(task, privileged))
 
     @property
     def pids(self) -> list[int]:

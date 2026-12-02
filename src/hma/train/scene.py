@@ -25,6 +25,7 @@ from hma.machine.model import (
 )
 from hma.task.checks import LIMITS
 from hma.train import footing
+from hma.train.privileged import BLOCK, machine_block
 from hma.train.task import RUNGS, UNFILTERED, PropPath, Settings, Task, draw_task, reachable
 
 CONTROL_HZ = 10.0
@@ -132,12 +133,13 @@ class PropScene:
     settings_type = Settings
 
     def __init__(self, n: int, rung: str = "nominal", mode: str = "residual",
-                 settings: Settings | None = None):
+                 settings: Settings | None = None, privileged: bool = False):
         if rung not in RUNGS:
             raise ValueError(f"rung must be one of {sorted(RUNGS)}")
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
         self.n, self.rung, self.mode = n, rung, mode
+        self.privileged = privileged
         self.settings = settings or self.settings_type()
         if not 0.0 < self.settings.smoothing <= UNFILTERED:
             raise ValueError(f"the filter constant must lie in (0, 1], not "
@@ -389,7 +391,13 @@ class PropScene:
         self._sense(index, sensed, gyro)
         frame = self._frame(index, sensed, gyro, accel, tilt)
         self.history[index] = frame
-        return self.history[index].ravel().copy()
+        return self.observation(index)
+
+    def observation(self, index: int) -> np.ndarray:
+        history = self.history[index].ravel()
+        if not self.privileged:
+            return history.copy()
+        return np.concatenate([history, machine_block(self.machines[index])])
 
     def _sensed_tilt(self, index: int, swing: float, rng: np.random.Generator) -> np.ndarray:
         base_up = _turn(self.up[index][None], np.array([swing]))
@@ -590,7 +598,7 @@ class PropScene:
                      "tilt": worst_tilt[i] > s.tilt_limit, "roll": worst_roll[i] > s.roll_limit,
                      **{name: flag[i] for name, flag in extra.items()}}
             causes.append(None if cut[i] else next((c for c in self.causes if flags[c]), None))
-        obs = np.zeros((n, HISTORY * self.frame))
+        obs = np.zeros((n, HISTORY * self.frame + (BLOCK if self.privileged else 0)))
         terminated = np.zeros(n, bool)
         infos: list[dict] = [{} for _ in range(n)]
         for i in range(n):
@@ -603,7 +611,7 @@ class PropScene:
                 self._sense(i, sensed, gyro)
                 self.history[i, :-1] = self.history[i, 1:]
                 self.history[i, -1] = self._frame(i, sensed, gyro, accel, tilt)
-            obs[i] = self.history[i].ravel()
+            obs[i] = self.observation(i)
             end = self.k[i] * self.period >= self.tasks[i].length - 1e-9
             if causes[i] is not None or cut[i]:
                 earned[i] = 0.0

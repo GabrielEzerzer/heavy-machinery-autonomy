@@ -26,10 +26,11 @@ SIZES = {int(mujoco.mjtJoint.mjJNT_FREE): 7, int(mujoco.mjtJoint.mjJNT_BALL): 4}
 
 def episodes(rung: str, seed: int, policy=None, mode: str = "residual",
              settings: Settings | None = None, task: Task | None = None,
-             kind: str = "prop") -> Iterator[tuple[list[PropScene], list]]:
+             kind: str = "prop",
+             privileged: bool = False) -> Iterator[tuple[list[PropScene], list]]:
     if seed >= HELD_OUT_BASE:
         raise ValueError("held-out seeds are never played")
-    scenes = [TASKS[kind](1, rung), TASKS[kind](1, rung, mode, settings)]
+    scenes = [TASKS[kind](1, rung), TASKS[kind](1, rung, mode, settings, privileged)]
     policies = [None, policy]
     obs = [scene.reset(0, seed, task)[None] for scene in scenes]
     outcomes: list[dict | None] = [None, None]
@@ -81,10 +82,11 @@ def mirror(display: PropScene, scenes: list[PropScene]):
 
 def watch(rung: str, seed: int, policy=None, mode: str = "residual",
           settings: Settings | None = None, task: Task | None = None,
-          kind: str = "prop", briefing: Briefing | None = None) -> list[dict]:
+          kind: str = "prop", briefing: Briefing | None = None,
+          privileged: bool = False) -> list[dict]:
     import mujoco.viewer
 
-    steps = episodes(rung, seed, policy, mode, settings, task, kind)
+    steps = episodes(rung, seed, policy, mode, settings, task, kind, privileged)
     scenes, outcomes = next(steps)
     screen = Screen(scenes, policy is not None, briefing)
     display = TASKS[kind](2, rung)
@@ -152,4 +154,4 @@ def watch_checkpoint(rung: str, seed: int, checkpoint: str | None = None,
     config = checkpoint_config(checkpoint, kind)
     return watch(rung, seed, load_policy(Path(checkpoint)), config["mode"],
                  TASKS[kind].settings_type(scale=config["scale"], smoothing=config["smoothing"]),
-                 task, kind, briefing)
+                 task, kind, briefing, bool(config.get("privileged")))

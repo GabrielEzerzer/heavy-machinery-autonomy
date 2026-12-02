@@ -28,7 +28,7 @@ MINI_BATCHES = 4
 COMMAND_NOISE = 0.02
 SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
-          "task")
+          "task", "privileged")
 ROLLOUT = {"prop": 350, "turn": 400}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
@@ -151,6 +151,10 @@ def pick_task(args, config: dict | None = None) -> str:
     return task
 
 
+def checkpoint_privileged(config: dict | None) -> bool:
+    return bool(config and config.get("privileged"))
+
+
 def resume_seed(seed: int, timesteps: int) -> int:
     return int(np.random.SeedSequence([seed, timesteps]).generate_state(1)[0])
 
@@ -209,6 +213,7 @@ def train(args) -> None:
         for key in CONFIG:
             setattr(args, key, config.get(key))
         args.task = task
+        args.privileged = checkpoint_privileged(config)
     else:
         args.task = pick_task(args)
         args.smoothing = TASKS[args.task].settings_type().smoothing
@@ -217,11 +222,13 @@ def train(args) -> None:
     args.hold = args.hold or 0
     if args.hold < 0:
         raise SystemExit("--hold must be 0 or more")
+    if args.privileged and args.task != "prop":
+        raise SystemExit("--privileged is built for the propping task only")
     if args.spread is None:
         args.spread = COMMAND_NOISE / args.scale if args.mode == "residual" else SPREAD[args.mode]
     envs = ProcVecEnv(args.procs, args.machines, args.rung, args.mode, args.seed,
                       TASKS[args.task].settings_type(scale=args.scale, smoothing=args.smoothing),
-                      args.task)
+                      args.task, args.privileged)
     print(f"workers: {envs.pids}", flush=True)
     try:
         if resume:
@@ -289,7 +296,8 @@ def score(args) -> None:
     if checkpoint:
         rows += run(args.rung, config["mode"], seeds, args.machines, args.procs, str(checkpoint),
                     TASKS[task].settings_type(scale=config["scale"],
-                                              smoothing=config["smoothing"]), task, held)
+                                              smoothing=config["smoothing"]), task, held,
+                    checkpoint_privileged(config))
     if prints is not None and fingerprint(checkpoint) != prints:
         raise SystemExit("the checkpoint changed while it was being scored; score it again")
     path = write(rows, out, name, held_out_note(seeds, config, prints) if held else "")
@@ -368,6 +376,9 @@ def main(argv: list[str] | None = None) -> None:
                             help="explore with state-dependent noise redrawn every N steps "
                                  "(0: fresh noise every step)")
     train_args.add_argument("--seed", type=int, default=0)
+    train_args.add_argument("--privileged", action="store_true",
+                            help="prop task: append the simulated machine's drawn parameters to "
+                                 "each observation; a checkpoint keeps its own")
     train_args.add_argument("--resume", action="store_true",
                             help="continue from --out; --steps stays the total")
     score_args = commands.choices["score"]
