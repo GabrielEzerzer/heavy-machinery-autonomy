@@ -106,7 +106,7 @@ def test_train_refuses_the_end_term_without_time_to_go(tmp_path):
     from hma.train.__main__ import main
 
     with pytest.raises(SystemExit, match="--end-term needs --time-to-go"):
-        main(["train", "--out", str(tmp_path / "run"), "--end-term"])
+        main(["train", "--out", str(tmp_path / "run"), "--end-term", "--smoke"])
 
 
 @pytest.mark.parametrize("field", ["hold_share", "landing", "carry", "still"])
