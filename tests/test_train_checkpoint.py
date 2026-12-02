@@ -105,6 +105,31 @@ def test_closing_survives_a_worker_that_died():
 
 
 @pytest.mark.train_extra
+@pytest.mark.parametrize("form", ["one scene", "scene per process"])
+def test_a_checkpoint_of_another_simulation_version_is_refused_before_any_scene_restores(
+        tmp_path, form):
+    import pickle
+
+    from hma.train.__main__ import load_checkpoint, save_checkpoint
+    from hma.train.vec import SceneVecEnv
+
+    env = SceneVecEnv(1, "nominal", "residual", 0)
+    model, venv = _ppo(env)
+    model._last_obs = venv.reset()
+    model._last_episode_starts = np.ones(1, bool)
+    checkpoint = tmp_path / "checkpoint"
+    save_checkpoint(checkpoint, model, venv, env, {"rung": "nominal"})
+    saved = pickle.loads((checkpoint / "scenes.pkl").read_bytes())
+    saved["scene"]["version"] += 1
+    (checkpoint / "scenes.pkl").write_bytes(
+        pickle.dumps(saved if form == "one scene" else [saved]))
+    other = SceneVecEnv(1, "nominal", "residual", 0)
+    other.restore = None
+    with pytest.raises(SystemExit, match="different version"):
+        load_checkpoint(checkpoint, other)
+
+
+@pytest.mark.train_extra
 def test_a_resume_draws_fresh_noise_and_fresh_episodes(tmp_path):
     import torch
 

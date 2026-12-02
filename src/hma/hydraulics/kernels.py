@@ -17,7 +17,7 @@ LOGE2 = math.log(2.0)
  C_SWING_VOLUMETRIC, C_CAVITATION, C_BRAKE_DELAY, C_PLAY_CLOSED, C_SPEED_STEP, C_GEOMETRY_LAST,
  C_SIZE) = range(18)
 (P_CORRECTOR, P_CHECK, P_CHECK_TOTAL, P_SWING, P_PUMPS, P_OPEN_BYPASS, P_PRIORITY_FIRST,
- P_ORIFICES, P_RELIEFS, P_SIZE) = range(10)
+ P_ORIFICES, P_RELIEFS, P_RETURN_JOINT, P_OPEN_RETURN, P_SIZE) = range(12)
 
 (J_Q, J_QD, J_LENGTH, J_LEVER, J_FORCE_NOW, J_PLAY, J_PER_PLAY, J_ROD, J_DRAG, J_SEAL,
  J_REDO_SPEED, J_BEST_SPEED, J_AHEAD, J_LOOSE, J_PREDICTED, J_HELD, J_FREE, J_DIAG, J_OTHERS,
@@ -52,7 +52,8 @@ def scores(work: tuple[np.ndarray, ...]) -> np.ndarray:
 
 @njit(cache=True, error_model="numpy")
 def openings(head, commands, flat, held, spool, alpha, delay_index, deadband, open_scale, piloted,
-             segment_base, slope, intercept, gain, pilot, segments, area):
+             segment_base, slope, intercept, gain, pilot, segments, area, back_joint, back_slope,
+             back_intercept, back):
     n, joints = spool.shape
     for i in range(n):
         for j in range(joints):
@@ -66,6 +67,12 @@ def openings(head, commands, flat, held, spool, alpha, delay_index, deadband, op
             piloted[i] = piloted[i] or opening * open_scale[i, j] > pilot
             opening *= open_scale[i, j]
             segment = int(opening) if opening < segments - 1 else segments - 1
+            if j == back_joint:
+                own = i * segments + segment
+                value = back_slope[own] * opening
+                value += back_intercept[own]
+                value *= gain[i, j]
+                back[i] = value if value <= 1.0 or value != value else 1.0
             segment += segment_base[i, j]
             value = slope[segment] * opening
             value += intercept[segment]
@@ -382,7 +389,7 @@ def _drops(values, start, src, dst, first, out):
 
 
 @njit(cache=True, error_model="numpy")
-def begin(circuit, p, dt, area, params, state, mj, drag, work):
+def begin(circuit, p, dt, area, back, params, state, mj, drag, work):
     (k, src, dst, checks, gain_map, demand_map, displacement, mask_extend, mask_retract,
      joint_sign, volume_slope, priority_edges, geometry_table, geometry_step, geometry_start,
      geometry_scale, geometry_base, redo_force) = circuit
@@ -439,6 +446,9 @@ def begin(circuit, p, dt, area, params, state, mj, drag, work):
             valve[i, openings + p[P_OPEN_BYPASS] + c] = 1.0 - widest
         for j in range(joints):
             valve[i, j] = valve[i, openings + j] * (1.0 if extend[j] else 0.0)
+        r, b = p[P_OPEN_RETURN], p[P_RETURN_JOINT]
+        valve[i, openings + r] = back[i] * spool_flow[i, b]
+        valve[i, r] = valve[i, openings + r] * (1.0 if extend[b] else 0.0)
         gain = wo[O_GAIN, i]
         for e in range(orifices):
             acc = 0.0

@@ -14,7 +14,9 @@ from hma.hydraulics import (
     StraightLine,
     draw_machine,
 )
-from hma.hydraulics.circuit import full_speed
+from hma.hydraulics import circuit as c
+from hma.hydraulics.circuit import full_speed, valve_opening
+from hma.hydraulics.controller import CONTROLLER_RAMP
 from hma.machine import forward_kinematics, load_scene
 from scenes import dig_pit
 
@@ -136,3 +138,15 @@ def test_command_is_feedforward_plus_proportional_error_in_valve_units():
     pushed = controller(end, q - 0.01, pressures)
     speed = np.full(4, controller.gain * 0.01)
     np.testing.assert_allclose(pushed - at_rest, speed / full_speed(q - 0.01, speed))
+
+
+@pytest.mark.parametrize(("area", "lever"), [(0.10, 0.25), (0.25, 0.5), (0.30, 0.75)])
+def test_an_overrunning_boom_raise_is_metered_through_the_return_curve(area, lever):
+    q = np.array([0.0, -0.5, 1.5, 1.0])
+    pressures = np.full((4, 2), c.TANK_PRESSURE)
+    pressures[1, 1] = 12.0e6
+    outlet = np.sqrt((pressures[1, 1] - c.TANK_PRESSURE) / c.VALVE_DROP)
+    raising = np.array([0.0, -1.0, 0.0, 0.0])
+    speed = raising * area * outlet * full_speed(q, raising)
+    opening = valve_opening(q, speed, pressures, CONTROLLER_RAMP)
+    assert opening[1] == pytest.approx(lever)

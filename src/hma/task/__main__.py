@@ -26,9 +26,9 @@ if TYPE_CHECKING:
 
 DEMO_MACHINES = (10000016, 10000022, 10000004, 10000019, 10000029)
 DEMO_CONTROLLERS = {
-    "prop": ("3ba8cc6262b6580371b4cb7b6db1cd959d57854a1473704d2353eaca7a00f3a9",
+    "prop": (None,
              "prop the machine on its bucket, hold 5 s, set down"),
-    "turn": ("8a6969fc408af0171d7c64449038d05bec6297fbefd9fc680a2deac79223b3ba",
+    "turn": (None,
              "prop on the bucket, turn the tracks 14 degrees to face the far marker (M2), "
              "set down"),
 }
@@ -70,7 +70,8 @@ def running(task, kind: str) -> str:
 def checked(checkpoint: str | None, kind: str, plan: Plan) -> bool:
     digest, rehearsed = DEMO_CONTROLLERS[kind]
     model = Path(checkpoint or "") / "model.zip"
-    return (bool(checkpoint) and plan.describe() == rehearsed and model.is_file()
+    return (bool(checkpoint) and digest is not None and plan.describe() == rehearsed
+            and model.is_file()
             and hashlib.sha256(model.read_bytes()).hexdigest() == digest)
 
 
@@ -140,8 +141,9 @@ def main(
                         help="with --run: a development seed (default: the first one)")
     parser.add_argument("--machine", type=int, choices=range(1, len(DEMO_MACHINES) + 1),
                         help="with --run: the N-th of five drawn machines, on the machines rung, "
-                             "on which the two controllers in DEMO_CONTROLLERS were checked "
-                             "beforehand to pass the plan listed beside each")
+                             "chosen before the boom-raise return curve was added; the check "
+                             "that both trained controllers pass on them has to be redone, and "
+                             "until then the viewer does not claim it (issue 102)")
     args = parser.parse_args(argv)
     if args.machine is not None:
         if args.machine_seed is not None:

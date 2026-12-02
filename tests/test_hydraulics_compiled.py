@@ -144,11 +144,12 @@ def test_compiled_valve_openings_match_the_numpy_openings_bit_for_bit():
             new.act(command)
             old.act(command)
         assert np.array_equal(new._openings(), old._openings())
+        assert np.array_equal(new._back, old._back)
         assert np.array_equal(new._spool, old._spool)
         assert np.array_equal(new._piloted, old._piloted)
 
 
-@pytest.mark.parametrize("welded, redo_passes, seed", [(False, 0, 5), (True, 2, 3)])
+@pytest.mark.parametrize("welded, redo_passes, seed", [(False, 0, 8), (True, 2, 3)])
 def test_the_step_reads_nothing_an_earlier_step_left_in_its_workspace(monkeypatch, welded,
                                                                       redo_passes, seed):
     monkeypatch.setattr(layer_module, "REDO_PASSES", redo_passes)

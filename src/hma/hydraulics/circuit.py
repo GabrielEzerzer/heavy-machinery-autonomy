@@ -50,6 +50,12 @@ FEEDS = {
 }
 REGENERATION = {"boom": "retract", "arm": "extend", "bucket": "extend"}
 PRIORITY = ("swing", "arm", 1)
+RAISE_RETURN = ("boom", "extend")
+RAISE_RETURN_CURVE = np.array([0.0, 0.10, 0.25, 0.30, 1.0])
+RETURN_JOINT = JOINT_NAMES.index(RAISE_RETURN[0])
+RETURN_DIRECTION = ("extend", "retract").index(RAISE_RETURN[1])
+RETURN_SIDE = 1 - RETURN_DIRECTION
+RETURN_POINTS = np.linspace(0.0, 1.0, len(RAISE_RETURN_CURVE))
 
 
 def _rated_flow(joint: str) -> float:
@@ -84,8 +90,9 @@ BYPASS_GAIN = STANDBY_FLOW / math.sqrt(STANDBY_PRESSURE - TANK_PRESSURE)
 
 NODES = PUMPS + 2 * len(JOINT_NAMES)
 TANK = NODES
-OPEN_BYPASS = len(JOINT_NAMES)
-OPEN_ALWAYS = len(JOINT_NAMES) + PUMPS
+OPEN_RETURN = len(JOINT_NAMES)
+OPEN_BYPASS = OPEN_RETURN + 1
+OPEN_ALWAYS = OPEN_BYPASS + PUMPS
 
 
 def chamber(k: int, side: int) -> int:
@@ -100,7 +107,8 @@ def _orifices() -> list[tuple[int, int, int, float, float]]:
                 edges.append((pump, chamber(k, side), k, *TABLES["meter_in"][:, k, pump, side]))
     for k in range(len(JOINT_NAMES)):
         for side in range(2):
-            edges.append((chamber(k, side), TANK, k, *TABLES["meter_out"][:, k, side]))
+            column = OPEN_RETURN if (k, side) == (RETURN_JOINT, RETURN_SIDE) else k
+            edges.append((chamber(k, side), TANK, column, *TABLES["meter_out"][:, k, side]))
         edges.append((chamber(k, 0), chamber(k, 1), k, 0.0, TABLES["regeneration"][1, k]))
         edges.append((chamber(k, 1), chamber(k, 0), k, TABLES["regeneration"][0, k], 0.0))
     for pump in range(PUMPS):
@@ -244,5 +252,7 @@ def valve_opening(q: np.ndarray, speed: np.ndarray, pressures: np.ndarray,
         bypass[owner] += BYPASS_GAIN * math.sqrt(max(pressure - TANK_PRESSURE, 0.0))
     bypass /= TABLES["demand"][d, joints].sum(-1)
     pushing = share + np.minimum(share / ramp, 1.0) * bypass * (1.0 - share) / (1.0 + bypass)
-    braking = share / np.maximum(outlet, 1e-6)
+    braking = np.minimum(share / np.maximum(outlet, 1e-6), 1.0)
+    raising = (joints == RETURN_JOINT) & (d == RETURN_DIRECTION)
+    braking = np.where(raising, np.interp(braking, RAISE_RETURN_CURVE, RETURN_POINTS), braking)
     return np.minimum(np.where(overrun, braking, pushing), 1.0)

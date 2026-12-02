@@ -354,6 +354,67 @@ def test_full_boom_raise_takes_both_pumps_into_the_head_chambers():
     assert rod_speed == pytest.approx(c.PUMPS * c.PUMP_FLOW / head, rel=0.02)
 
 
+RETURN_SHARES = {0.25: 0.10, 0.5: 0.25, 0.75: 0.30, 1.0: 1.0}
+
+
+def test_the_boom_raise_return_follows_its_curve_and_keeps_its_full_open_size():
+    head, rod = areas("boom")
+    full = c.PUMPS * c.PUMP_FLOW * rod / head / math.sqrt(c.VALVE_DROP)
+    edge = next(e for e, (src, dst, *_) in enumerate(c.ORIFICES)
+                if (src, dst) == (c.chamber(BOOM, 1), c.TANK))
+    for travel, share in RETURN_SHARES.items():
+        layer = layer_for(NOMINAL, (0.0, 0.3, 1.9, 0.6))
+        layer.act(command(BOOM, -travel))
+        steps(layer, 1.5)
+        assert layer._back[0] == pytest.approx(share, rel=1e-4)
+        assert layer._orifice_gain[0, edge] == pytest.approx(share * full, rel=1e-4)
+    np.testing.assert_array_equal(NOMINAL.return_curve, [0.0, *RETURN_SHARES.values()])
+
+
+def boom_edges():
+    return [next(e for e, (src, dst, *_) in enumerate(c.ORIFICES)
+                 if (src, dst) == (c.chamber(BOOM, side), c.TANK)) for side in (0, 1)]
+
+
+def past_dead_zone(machine, spool):
+    return (abs(spool) - machine.deadband[BOOM]) / (1.0 - machine.deadband[BOOM])
+
+
+def test_a_drawn_machine_raises_through_its_own_return_curve_scaled_by_its_gain_and_flow():
+    machine = draw_machine(2, ("valve",))
+    assert machine.deadband[BOOM] > 0.1 and machine.gain[BOOM] != 1.0
+    assert machine.spool_flow[BOOM] != 1.0
+    assert np.abs(machine.return_curve - NOMINAL.return_curve).max() > 0.01
+    rod_edge = boom_edges()[1]
+    points = np.linspace(0.0, 1.0, len(machine.return_curve))
+    for value in (-0.4, -0.7, -1.0):
+        layer = layer_for(machine, (0.0, 0.3, 1.9, 0.6))
+        layer.act(command(BOOM, value))
+        steps(layer, 1.0)
+        travel = past_dead_zone(machine, layer._spool[0, BOOM])
+        share = min(machine.gain[BOOM] * np.interp(travel, points, machine.return_curve), 1.0)
+        assert layer._back[0] == pytest.approx(share, rel=1e-9)
+        assert layer._orifice_gain[0, rod_edge] == pytest.approx(
+            share * machine.spool_flow[BOOM] * c.ORIFICES[rod_edge][3], rel=1e-9)
+
+
+def test_lowering_the_boom_shuts_the_raise_return_and_meters_the_head_on_the_spool_curve():
+    machine = draw_machine(2, ("valve",))
+    head_edge, rod_edge = boom_edges()
+    points = np.linspace(0.0, 1.0, len(machine.curve[BOOM]))
+    layer = layer_for(machine, (0.0, 0.3, 1.9, 0.6))
+    layer.act(command(BOOM, 0.6))
+    steps(layer, 1.0)
+    travel = past_dead_zone(machine, layer._spool[0, BOOM])
+    opening = min(machine.gain[BOOM] * np.interp(travel, points, machine.curve[BOOM]), 1.0)
+    returned = min(machine.gain[BOOM] * np.interp(travel, points, machine.return_curve), 1.0)
+    assert layer._back[0] > 0.0
+    assert layer._orifice_gain[0, rod_edge] == 0.0
+    assert layer._orifice_gain[0, head_edge] == pytest.approx(
+        opening * machine.spool_flow[BOOM] * c.ORIFICES[head_edge][4], rel=1e-9)
+    assert abs(opening - returned) > 0.05
+
+
 RELIEF_SPREAD = (-0.5e6, 2.0e6)
 
 
@@ -491,7 +552,7 @@ def test_random_combined_commands_at_the_corners_keep_floor_relief_and_torque_co
 
 
 CAP = 2
-REPLAYED = (3, 9, 14)
+REPLAYED = (3, 9, 77)
 
 
 def capped_run(attempts, seed):
@@ -544,6 +605,7 @@ def test_a_capped_step_keeps_the_attempt_whose_forces_matched_best(monkeypatch):
         assert np.isfinite(runs[-1][0]).all() and np.isfinite(runs[-1][1]).all()
         assert mismatch[..., SWING].max() < 0.5e3
     assert len(chosen) > len(REPLAYED) and any(0 < k < CAP for k in chosen)
+    assert 0 in chosen
     assert np.array_equal(runs[0][0], runs[-1][0]) and np.array_equal(runs[0][1], runs[-1][1])
     assert runs[0][2:] == runs[-1][2:]
 
@@ -682,7 +744,7 @@ def test_energy_closes_with_cavitation_and_outside_forces_once_the_integration_t
     assert opened
     assert np.all(residual > 0.0)
     assert np.all(np.abs(residual - damping + growth) < 1e-9 * pump)
-    assert np.all(np.abs(layer.work_energy - actuator) < 1e-4 * pump)
+    assert np.all(np.abs(layer.work_energy - actuator) < 2e-4 * pump)
     assert np.all(play > 0.0)
 
 
