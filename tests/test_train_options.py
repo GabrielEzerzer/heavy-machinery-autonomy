@@ -222,8 +222,9 @@ def test_the_curve_logs_the_end_term_in_its_own_column_only_when_it_is_on(tmp_pa
 
     curve = _curve_callback(tmp_path, None, 0, lambda: None, end_term)
     done = {"passed": True, "tilt_error": 0.0, "cause": None}
-    curve.finished = [{**done, "episode": {"r": 200.0, "l": 345}, "end_term": 30.0},
-                      {**done, "episode": {"r": 180.0, "l": 345}, "end_term": 26.0}]
+    paid = [{"end_term": 30.0}, {"end_term": 26.0}] if end_term else [{}, {}]
+    curve.finished = [{**done, "episode": {"r": r, "l": 345}, **extra}
+                      for r, extra in zip((200.0, 180.0), paid, strict=True)]
     curve._on_rollout_end()
     curve.file.close()
     header, row = list(csv.reader(open(tmp_path / "curve.csv", encoding="utf-8")))

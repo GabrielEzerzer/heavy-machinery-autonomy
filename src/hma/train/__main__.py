@@ -90,7 +90,7 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save, end_term
                     float(np.degrees(np.mean([d["tilt_error"] for d in done]))),
                     float(np.mean([d["cause"] is not None for d in done])),
                     round(self.collect / (now - self.start), 3)]
-                    + [float(np.mean([d["end_term"] for d in done]))] * end_term)
+                    + ([float(np.mean([d["end_term"] for d in done]))] if end_term else []))
                 self.file.flush()
             self.finished = []
 
