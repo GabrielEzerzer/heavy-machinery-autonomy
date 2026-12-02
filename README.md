@@ -1306,7 +1306,7 @@ Not planned: digging and soil; other makes, sizes or arm geometries.
 
 ## Try it
 
-Python 3.12 or newer.
+Python 3.12 or newer. The install pins MuJoCo 4.0.1, the version the recorded physics snapshot and the held-out tables were measured on; MuJoCo 4.1.0 adds option fields the snapshot test does not know, and no result here has been checked on it ([issue 101](../../issues/101)).
 
 ```
 pip install -e .
