@@ -124,7 +124,7 @@ CIRCUIT_VALUES = np.array([
     SPEED_STEP, c.GEOMETRY_LAST])
 COUNTS = np.array([CORRECTOR_PASSES, CHECK_PASSES, CHECK_PASSES + int(CHECKS.sum())
                    + CORRECTOR_PASSES, SWING, c.PUMPS, c.OPEN_BYPASS, PRIORITY_FIRST,
-                   len(c.ORIFICES), len(c.RELIEFS)])
+                   len(c.ORIFICES), len(c.RELIEFS), c.RETURN_JOINT, c.OPEN_RETURN])
 CIRCUIT = (CIRCUIT_VALUES, EDGE_ENDS[0].copy(), EDGE_ENDS[1].copy(), CHECKS, c.GAIN_MAP,
            DEMAND_MAP, DISPLACEMENT, MASK_EXTEND.copy(), MASK_RETRACT.copy(), c.JOINT_SIGN,
            VOLUME_SLOPE, c.PRIORITY_EDGES, c.GEOMETRY_TABLE, c.GEOMETRY_STEP, c.GEOMETRY_START,
@@ -228,6 +228,9 @@ class Hydraulics:
         self._open_scale = np.ones(shape)
         self._intercept = np.zeros(n * JOINTS * CURVE_SEGMENTS)
         self._slope = np.zeros(n * JOINTS * CURVE_SEGMENTS)
+        self._back_intercept = np.zeros(n * CURVE_SEGMENTS)
+        self._back_slope = np.zeros(n * CURVE_SEGMENTS)
+        self._back = np.zeros(n)
         self._gain = np.ones(shape)
         self._spool_flow = np.ones(shape)
         self._pump_max = np.ones(n)
@@ -337,6 +340,10 @@ class Hydraulics:
             raise ValueError("the valve curve must not fall as the spool opens")
         if np.any(machine.curve[:, 0] != 0.0) or np.any(machine.curve[:, -1] != 1.0):
             raise ValueError("the valve curve must run from 0 when shut to 1 when fully open")
+        if np.any(np.diff(machine.return_curve) < 0):
+            raise ValueError("the return curve must not fall as the spool opens")
+        if machine.return_curve[0] != 0.0 or machine.return_curve[-1] != 1.0:
+            raise ValueError("the return curve must run from 0 when shut to 1 when fully open")
         self.machines[index] = machine
         delay_steps = np.round(machine.delay / self.dt).astype(np.intp)
         heads = np.arange(self._command_len)[:, None]
@@ -350,6 +357,11 @@ class Hydraulics:
         self._slope[segments] = slope.ravel()
         self._intercept[segments] = (machine.curve[:, :-1]
                                      - np.arange(CURVE_SEGMENTS) * slope).ravel()
+        slope = np.diff(machine.return_curve)
+        segments = slice(index * CURVE_SEGMENTS, (index + 1) * CURVE_SEGMENTS)
+        self._back_slope[segments] = slope
+        self._back_intercept[segments] = (machine.return_curve[:-1]
+                                          - np.arange(CURVE_SEGMENTS) * slope)
         self._gain[index] = machine.gain
         self._spool_flow[index] = machine.spool_flow
         self._pump_max[index] = c.PUMP_FLOW * machine.pump_flow
@@ -441,6 +453,7 @@ class Hydraulics:
         self._held[index] = 0.0
         self._piloted[index] = False
         self._spool[index] = 0.0
+        self._back[index] = 0.0
         mujoco.mj_forward(model, data)
         _, lever = c.geometry(data.qpos[self._qpos[index]])
         force = data.qfrc_bias[self._qvel[index]] / lever
@@ -485,7 +498,8 @@ class Hydraulics:
         kernels.openings(head, self._commands, self._command_flat, self._held, self._spool,
                          self._alpha, self._delay_index, self._deadband, self._open_scale,
                          self._piloted, self._segment_base, self._slope, self._intercept,
-                         self._gain, BRAKE_PILOT * CURVE_SEGMENTS, CURVE_SEGMENTS, area)
+                         self._gain, BRAKE_PILOT * CURVE_SEGMENTS, CURVE_SEGMENTS, area,
+                         c.RETURN_JOINT, self._back_slope, self._back_intercept, self._back)
         return area
 
     @property
@@ -510,7 +524,7 @@ class Hydraulics:
         mj = (data.qpos, data.qvel, data.ctrl, model.dof_armature, model.dof_frictionloss,
               self._qpos, self._qvel, self._actuators)
         work = self._work
-        kernels.begin(CIRCUIT, COUNTS, dt, area, params, state, mj, drag, work)
+        kernels.begin(CIRCUIT, COUNTS, dt, area, self._back, params, state, mj, drag, work)
         mujoco.mj_getState(model, data, self._state, STATE)
         self.scores = []
         for attempt in range(REDO_PASSES + 2):

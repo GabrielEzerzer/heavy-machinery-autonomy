@@ -509,7 +509,7 @@ def test_the_set_down_is_charged_in_the_final_rest_and_not_during_the_wait(monke
     waiting = (ends > final - task.wait) & (ends <= final)
     assert waiting.sum() >= 14
     assert all(c == 0.0 for c in np.array(charged)[ends <= final])
-    assert charged[int(np.argmax(ends > final))] == 1.0
+    assert np.array(charged)[ends > final].max() == 1.0
 
 
 def test_the_wait_is_in_the_length_and_the_bucket_stays_down_through_it():

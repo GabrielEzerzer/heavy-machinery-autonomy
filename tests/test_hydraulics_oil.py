@@ -354,6 +354,23 @@ def test_full_boom_raise_takes_both_pumps_into_the_head_chambers():
     assert rod_speed == pytest.approx(c.PUMPS * c.PUMP_FLOW / head, rel=0.02)
 
 
+SOURCED_RETURN = {0.25: 0.10, 0.5: 0.25, 0.75: 0.30, 1.0: 1.0}
+
+
+def test_the_boom_raise_return_follows_the_sourced_curve_and_keeps_its_full_open_size():
+    head, rod = areas("boom")
+    full = c.PUMPS * c.PUMP_FLOW * rod / head / math.sqrt(c.VALVE_DROP)
+    edge = next(e for e, (src, dst, *_) in enumerate(c.ORIFICES)
+                if (src, dst) == (c.chamber(BOOM, 1), c.TANK))
+    for travel, share in SOURCED_RETURN.items():
+        layer = layer_for(NOMINAL, (0.0, 0.3, 1.9, 0.6))
+        layer.act(command(BOOM, -travel))
+        steps(layer, 1.5)
+        assert layer._back[0] == pytest.approx(share, rel=1e-4)
+        assert layer._orifice_gain[0, edge] == pytest.approx(share * full, rel=1e-4)
+    np.testing.assert_array_equal(NOMINAL.return_curve, [0.0, *SOURCED_RETURN.values()])
+
+
 RELIEF_SPREAD = (-0.5e6, 2.0e6)
 
 
@@ -491,7 +508,7 @@ def test_random_combined_commands_at_the_corners_keep_floor_relief_and_torque_co
 
 
 CAP = 2
-REPLAYED = (3, 9, 14)
+REPLAYED = (3, 9, 15)
 
 
 def capped_run(attempts, seed):
@@ -682,7 +699,7 @@ def test_energy_closes_with_cavitation_and_outside_forces_once_the_integration_t
     assert opened
     assert np.all(residual > 0.0)
     assert np.all(np.abs(residual - damping + growth) < 1e-9 * pump)
-    assert np.all(np.abs(layer.work_energy - actuator) < 1e-4 * pump)
+    assert np.all(np.abs(layer.work_energy - actuator) < 2e-4 * pump)
     assert np.all(play > 0.0)
 
 

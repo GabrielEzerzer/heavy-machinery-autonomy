@@ -359,6 +359,10 @@ def test_every_draw_lies_in_its_range():
         assert m.curve[:, 0].max() == 0.0
         np.testing.assert_allclose(m.curve[:, -1], 1.0)
         assert np.all(np.diff(m.curve, axis=1) > 0.0)
+        shift = m.return_curve - NOMINAL.return_curve
+        assert np.all(np.abs(shift) <= RANGES["return_shift"][1])
+        assert shift[0] == shift[-1] == 0.0
+        assert np.all(np.diff(m.return_curve) > 0.0)
 
 
 def test_twenty_hertz_holds_each_command_for_ten_physics_steps():
@@ -475,6 +479,8 @@ def test_control_rate_must_be_finite_positive_and_divide_the_physics_rate(contro
     {"port_relief": np.full(NOMINAL.port_relief.shape, c.TANK_PRESSURE)},
     {"curve": np.minimum(NOMINAL.curve + 0.1, 1.0)},
     {"curve": 0.9 * NOMINAL.curve},
+    {"return_curve": NOMINAL.return_curve[::-1].copy()},
+    {"return_curve": 0.9 * NOMINAL.return_curve},
 ])
 def test_reset_refuses_a_machine_with_impossible_values_and_leaves_the_layer_alone(change):
     layer = layer_for(only("mass"))
@@ -486,7 +492,8 @@ def test_reset_refuses_a_machine_with_impossible_values_and_leaves_the_layer_alo
         return [np.concatenate([x.ravel() for x in layer.true_state()]),
                 layer.model.body_mass.copy(), layer.model.dof_armature.copy(),
                 layer._spool.copy(), layer._relief.copy(), layer._pressure.copy(),
-                layer._leakage.copy(), layer._slope.copy(), layer._delay_index.copy()]
+                layer._leakage.copy(), layer._slope.copy(), layer._back_slope.copy(),
+                layer._delay_index.copy()]
 
     before, machine = snapshot(), layer.machines[0]
     with pytest.raises(ValueError):
@@ -831,7 +838,7 @@ def test_a_free_machine_climbs_ten_degrees_at_full_speed_with_the_grade_on_its_d
     pulls, start = [], None
     for k in range(round(12.0 / DT)):
         if k % round(2.0 / DT) == 0:
-            layer.act(np.array([[0.0, -0.6 if k // round(2.0 / DT) % 2 == 0 else 0.6, 0.0, 0.0]]))
+            layer.act(np.array([[0.0, -0.6 if k // round(2.0 / DT) % 2 == 0 else 0.5, 0.0, 0.0]]))
         layer.step()
         if k == round(4.0 / DT):
             start = data.qpos[:3].copy()

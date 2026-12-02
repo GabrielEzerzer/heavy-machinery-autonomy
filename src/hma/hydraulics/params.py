@@ -9,11 +9,17 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from hma.hydraulics.circuit import ENGINE_POWER, SWING_RELIEF, SWING_TORQUE
+from hma.hydraulics.circuit import (
+    ENGINE_POWER,
+    RAISE_RETURN_CURVE,
+    SWING_RELIEF,
+    SWING_TORQUE,
+)
 from hma.machine import BODY_NAMES, JOINT_NAMES
 from hma.machine.cylinders import CYLINDER_JOINTS, MAIN_RELIEF, PORT_RELIEF
 
 CURVE_SEGMENTS = 4
+RETURN_STREAM = 4
 LITRE = 1e-3
 CM3_PER_MIN_AT_10MPA = 1e-6 / 60.0 / 10.0e6
 RELIEF_TOLERANCE = (-0.5e6, 2.0e6)
@@ -27,6 +33,7 @@ RANGES = {
     "lag": (0.1, 0.4),
     "deadband": (0.0, 0.25),
     "curve_weight": (0.5, 1.5),
+    "return_shift": (-0.05, 0.05),
     "gain": (0.9, 1.1),
     "spool_flow": (0.8, 1.2),
     "pump_flow": (0.9, 1.0),
@@ -53,7 +60,7 @@ EFFECTS = ("delay", "valve", "flow", "reliefs", "oil", "holding", "backlash", "f
            "sensors")
 GROUPS = {
     "delay": ("delay", "lag"),
-    "valve": ("deadband", "curve", "gain", "spool_flow"),
+    "valve": ("deadband", "curve", "return_curve", "gain", "spool_flow"),
     "flow": ("pump_flow", "power"),
     "reliefs": ("main_relief", "port_relief"),
     "oil": ("bulk_modulus", "dead_volume", "pump_volume"),
@@ -73,6 +80,7 @@ class Machine:
     lag: np.ndarray
     deadband: np.ndarray
     curve: np.ndarray
+    return_curve: np.ndarray
     gain: np.ndarray
     spool_flow: np.ndarray
     pump_flow: float
@@ -126,6 +134,7 @@ NOMINAL = Machine(
     lag=np.full(len(JOINT_NAMES), RANGES["lag"][0]),
     deadband=np.zeros(len(JOINT_NAMES)),
     curve=np.tile(np.linspace(0.0, 1.0, CURVE_SEGMENTS + 1), (len(JOINT_NAMES), 1)),
+    return_curve=RAISE_RETURN_CURVE,
     gain=np.ones(len(JOINT_NAMES)),
     spool_flow=np.ones(len(JOINT_NAMES)),
     pump_flow=1.0,
@@ -157,6 +166,12 @@ def _curve(rng: np.random.Generator) -> np.ndarray:
     return np.concatenate([np.zeros((len(JOINT_NAMES), 1)), rise], axis=1)
 
 
+def _return_curve(seed: int) -> np.ndarray:
+    rng = np.random.default_rng((seed, RETURN_STREAM))
+    inner = RAISE_RETURN_CURVE[1:-1] + rng.uniform(*RANGES["return_shift"], CURVE_SEGMENTS - 1)
+    return np.r_[0.0, np.sort(inner), 1.0]
+
+
 def _com_shift(rng: np.random.Generator) -> np.ndarray:
     direction = rng.standard_normal((len(BODY_NAMES), 3))
     direction /= np.linalg.norm(direction, axis=1, keepdims=True)
@@ -176,6 +191,7 @@ def draw_machine(seed: int, effects: tuple[str, ...] = EFFECTS) -> Machine:
         "lag": rng.uniform(*RANGES["lag"], size=joints),
         "deadband": rng.uniform(*RANGES["deadband"], size=joints),
         "curve": _curve(rng),
+        "return_curve": _return_curve(seed),
         "gain": rng.uniform(*RANGES["gain"], size=joints),
         "spool_flow": rng.uniform(*RANGES["spool_flow"], size=joints),
         "pump_flow": float(rng.uniform(*RANGES["pump_flow"])),

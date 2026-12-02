@@ -163,6 +163,11 @@ class NumpyHydraulics(Hydraulics):
         self._piloted = (opening * self._open_scale > BRAKE_PILOT * CURVE_SEGMENTS).any(1)
         opening *= self._open_scale
         segment = np.minimum(opening.astype(np.intp), CURVE_SEGMENTS - 1)
+        own = np.arange(self.n) * CURVE_SEGMENTS + segment[:, c.RETURN_JOINT]
+        back = self._back_slope[own] * opening[:, c.RETURN_JOINT]
+        back += self._back_intercept[own]
+        back *= self._gain[:, c.RETURN_JOINT]
+        self._back = np.minimum(back, 1.0)
         segment += self._segment_base
         area = self._slope[segment] * opening
         area += self._intercept[segment]
@@ -195,6 +200,8 @@ class NumpyHydraulics(Hydraulics):
         opening[:, c.OPEN_BYPASS:c.OPEN_ALWAYS] = 1.0 - (
             np.where(wide, MASK_EXTEND, MASK_RETRACT) * area[..., None]).max(1)
         valve[:, :JOINTS] = opening[:, :JOINTS] * extend
+        opening[:, c.OPEN_RETURN] = self._back * self._spool_flow[:, c.RETURN_JOINT]
+        valve[:, c.OPEN_RETURN] = opening[:, c.OPEN_RETURN] * extend[:, c.RETURN_JOINT]
         gain = valve @ c.GAIN_MAP
         gain[:, c.PRIORITY_EDGES] *= (1.0 - area[:, PRIORITY_FIRST])[:, None]
         self._nodes[:, :NODES] = pressure
