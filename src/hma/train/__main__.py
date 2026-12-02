@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from hma.train.evaluate import read_config
+from hma.train.scene import SNAPSHOT_VERSION
 from hma.train.task import RUNGS, Settings, dev_seeds, held_out_seeds
 from hma.train.turn import TASKS
 
@@ -173,7 +174,12 @@ def load_checkpoint(path: Path, envs):
     model = PPO.load(path / "model.zip", env=venv, device="cpu")
     model.set_random_seed(resume_seed(model.seed, model.num_timesteps))
     with open(path / "scenes.pkl", "rb") as f:
-        raw = envs.restore(pickle.load(f))
+        saved = pickle.load(f)
+    scenes = saved if isinstance(saved, list) else [saved]
+    if any(scene["scene"].get("version") != SNAPSHOT_VERSION for scene in scenes):
+        raise SystemExit(f"{path} was saved by an older version of the simulation and cannot be "
+                         "resumed; it can still be scored and played, or train a new run")
+    raw = envs.restore(saved)
     with open(path / "starts.pkl", "rb") as f:
         model._last_episode_starts = pickle.load(f)
     venv.old_obs = raw

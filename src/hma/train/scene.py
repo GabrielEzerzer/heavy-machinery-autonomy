@@ -28,6 +28,7 @@ from hma.train import footing
 from hma.train.task import RUNGS, UNFILTERED, PropPath, Settings, Task, draw_task, reachable
 
 CONTROL_HZ = 10.0
+SNAPSHOT_VERSION = 2
 PREVIEW = (0.0, 0.5, 1.0)
 HISTORY = 15
 GYRO_BIAS = math.radians(0.2)
@@ -708,7 +709,8 @@ class PropScene:
         state = np.zeros(mujoco.mj_stateSize(self.model, STATE))
         mujoco.mj_getState(self.model, self.data, state, STATE)
         return {
-            "n": self.n, "rung": self.rung, "mode": self.mode, "settings": self.settings,
+            "version": SNAPSHOT_VERSION, "n": self.n, "rung": self.rung, "mode": self.mode,
+            "settings": self.settings,
             "seeds": list(self.seeds), "physics": state, "layer": self.layer.snapshot(),
             "drawn": [list(x) for x in (self.tasks, self.machines, self.grounds, self.frictions,
                                         self.heights)],
@@ -717,6 +719,9 @@ class PropScene:
         }
 
     def restore(self, snapshot: dict) -> None:
+        if snapshot.get("version") != SNAPSHOT_VERSION:
+            raise ValueError("the snapshot was taken by an older version of the simulation "
+                             "and cannot be restored")
         if (snapshot["n"], snapshot["rung"], snapshot["mode"]) != (self.n, self.rung, self.mode):
             raise ValueError("the snapshot is of a different scene")
         if snapshot["settings"] != self.settings:
