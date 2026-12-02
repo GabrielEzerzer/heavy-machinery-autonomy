@@ -63,6 +63,15 @@ class Settings:
     still: float = 0.02
     scale: float = 0.3
     smoothing: float = 0.28
+    time_to_go: bool = False
+    end_term: bool = False
+    end_bonus: float = 20.0
+    end_margin: float = 2.0
+
+    @property
+    def longest(self) -> float:
+        return (self.rest + self.ramp[1] + self.hold[1] + self.ramp_down[1] + self.wait
+                + self.final)
 
 
 UNFILTERED = 1.0
@@ -92,6 +101,12 @@ class Task:
     def hold_span(self) -> tuple[float, float]:
         start = self.rest + self.ramp_up
         return start, start + self.hold
+
+    @property
+    def schedule(self) -> tuple[float, ...]:
+        start, end = self.hold_span
+        return (self.rest, start, end, end + self.ramp_down, self.length - self.final,
+                self.length)
 
     def tilt(self, t: float) -> float:
         up = t - self.rest

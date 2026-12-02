@@ -62,6 +62,8 @@ FRAME_HIGH = np.concatenate([np.full(f[1], f[4]) for f in FIELDS])
 OBS_LOW = np.tile(FRAME_LOW, HISTORY)
 OBS_HIGH = np.tile(FRAME_HIGH, HISTORY)
 SCALE = np.concatenate([np.full(f[1], f[2]) for f in FIELDS])
+EVENTS = 6
+TO_GO_SCALE = 10.0
 EPISODE_ARRAYS = ("k", "steps_total", "stance", "est0", "sent", "smooth", "history", "up",
                   "v_prev", "gyro_bias", "accel_bias", "imu_on", "tip_prev", "apart", "front_prev",
                   "corner_prev", "touched", "rest_load", "rest_count", "landing", "recent",
@@ -116,6 +118,38 @@ def reward(s: Settings, error, change, roll, slide, landing, shortfall) -> np.nd
             - w["set_down"] * np.clip(shortfall, 0.0, 1.0))
 
 
+def _margin(inside: float, scale_in: float, scale_out: float) -> float:
+    return float(np.clip(inside / (scale_in if inside >= 0.0 else scale_out), -1.0, 1.0))
+
+
+def conditions(s: Settings, info: dict) -> list[tuple[str, bool, float]]:
+    share, landing = info["hold_share"], info["landing"]
+    carried, speed = info["front_carried"], info["front_speed"]
+    return [
+        (f"early end: {info['cause']}", info["cause"] is None,
+         1.0 if info["cause"] is None else -1.0),
+        (f"hold share in band under {s.hold_share:.2f}", share >= s.hold_share,
+         _margin(share - s.hold_share, 1.0 - s.hold_share, s.hold_share)),
+        (f"a landing at {s.landing} m/s or faster", landing < s.landing,
+         _margin(s.landing - landing, s.landing, s.landing)),
+        ("bucket on the ground at the end", not info["bucket_down"],
+         -1.0 if info["bucket_down"] else 1.0),
+        ("front of the tracks not set down", info["front_down"],
+         1.0 if info["front_down"] else -1.0),
+        (f"front carries under {s.carry:.0%} of its load", carried >= s.carry,
+         _margin(carried - s.carry, s.carry, s.carry)),
+        (f"front moving at {s.still} m/s or faster", speed < s.still,
+         _margin(s.still - speed, s.still, s.still)),
+    ]
+
+
+def end_reward(s: Settings, info: dict) -> float:
+    checks = conditions(s, info)[1:]
+    passed = all(ok for _, ok, _ in checks)
+    return (s.end_bonus * passed
+            + s.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
+
+
 def warm_compiled_step() -> None:
     model = load_scene(1)
     layer = Hydraulics(model, mujoco.MjData(model), [NOMINAL], CONTROL_HZ)
@@ -131,6 +165,14 @@ class PropScene:
     episode_arrays = EPISODE_ARRAYS
     settings_type = Settings
 
+    @classmethod
+    def bounds(cls, settings: Settings | None = None) -> tuple[np.ndarray, np.ndarray]:
+        settings = settings or cls.settings_type()
+        if not settings.time_to_go:
+            return cls.obs_low, cls.obs_high
+        return (np.concatenate([cls.obs_low, np.zeros(EVENTS)]),
+                np.concatenate([cls.obs_high, np.full(EVENTS, settings.longest / TO_GO_SCALE)]))
+
     def __init__(self, n: int, rung: str = "nominal", mode: str = "residual",
                  settings: Settings | None = None):
         if rung not in RUNGS:
@@ -142,6 +184,7 @@ class PropScene:
         if not 0.0 < self.settings.smoothing <= UNFILTERED:
             raise ValueError(f"the filter constant must lie in (0, 1], not "
                              f"{self.settings.smoothing}")
+        self.obs_size = len(self.bounds(self.settings)[0])
         model = load_scene(n)
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_WARMSTART)
         self.model, self.data = model, mujoco.MjData(model)
@@ -389,7 +432,17 @@ class PropScene:
         self._sense(index, sensed, gyro)
         frame = self._frame(index, sensed, gyro, accel, tilt)
         self.history[index] = frame
-        return self.history[index].ravel().copy()
+        return self.observation(index)
+
+    def time_to_go(self, index: int) -> np.ndarray:
+        t = self.k[index] * self.period
+        return np.maximum(np.array(self.tasks[index].schedule) - t, 0.0) / TO_GO_SCALE
+
+    def observation(self, index: int) -> np.ndarray:
+        stacked = self.history[index].ravel().copy()
+        if not self.settings.time_to_go:
+            return stacked
+        return np.concatenate([stacked, self.time_to_go(index)])
 
     def _sensed_tilt(self, index: int, swing: float, rng: np.random.Generator) -> np.ndarray:
         base_up = _turn(self.up[index][None], np.array([swing]))
@@ -590,7 +643,7 @@ class PropScene:
                      "tilt": worst_tilt[i] > s.tilt_limit, "roll": worst_roll[i] > s.roll_limit,
                      **{name: flag[i] for name, flag in extra.items()}}
             causes.append(None if cut[i] else next((c for c in self.causes if flags[c]), None))
-        obs = np.zeros((n, HISTORY * self.frame))
+        obs = np.zeros((n, self.obs_size))
         terminated = np.zeros(n, bool)
         infos: list[dict] = [{} for _ in range(n)]
         for i in range(n):
@@ -603,7 +656,7 @@ class PropScene:
                 self._sense(i, sensed, gyro)
                 self.history[i, :-1] = self.history[i, 1:]
                 self.history[i, -1] = self._frame(i, sensed, gyro, accel, tilt)
-            obs[i] = self.history[i].ravel()
+            obs[i] = self.observation(i)
             end = self.k[i] * self.period >= self.tasks[i].length - 1e-9
             if causes[i] is not None or cut[i]:
                 earned[i] = 0.0
@@ -615,8 +668,10 @@ class PropScene:
                 infos[i] = self.outcome(i, causes[i], pitch[i], float(carried[i]), speed,
                                         bool(bucket[i]), bool(down[i]))
                 infos[i]["passed"] &= not cut[i]
-                infos[i]["truncated"] = causes[i] is None
+                infos[i]["truncated"] = causes[i] is None and (bool(cut[i]) or not s.end_term)
                 infos[i]["cut_short"] = bool(cut[i])
+                if s.end_term and causes[i] is None and not cut[i]:
+                    earned[i] += end_reward(s, infos[i])
         return obs, earned, terminated, infos
 
     def _begin(self, index: int) -> None:
@@ -641,30 +696,19 @@ class PropScene:
         return {}
 
     def reasons(self, info: dict) -> list[str]:
-        s = self.settings
-        checks = ((info["cause"] is not None, f"early end: {info['cause']}"),
-                  (info["hold_share"] < s.hold_share,
-                   f"hold share in band under {s.hold_share:.2f}"),
-                  (info["landing"] >= s.landing, f"a landing at {s.landing} m/s or faster"),
-                  (info["bucket_down"], "bucket on the ground at the end"),
-                  (not info["front_down"], "front of the tracks not set down"),
-                  (info["front_carried"] < s.carry,
-                   f"front carries under {s.carry:.0%} of its load"),
-                  (info["front_speed"] >= s.still, f"front moving at {s.still} m/s or faster"))
-        return [reason for failed, reason in checks if failed]
+        return [reason for reason, ok, _ in conditions(self.settings, info) if not ok]
 
     def outcome(self, index: int, cause: str | None, final_tilt: float, carried: float,
                 speed: float, bucket_down: bool, front_down: bool) -> dict:
-        s = self.settings
         share = self.in_band[index] / max(int(self.hold_steps[index]), 1)
-        passed = (cause is None and share >= s.hold_share and self.landing[index] < s.landing
-                  and not bucket_down and front_down and carried >= s.carry and speed < s.still)
-        return {"seed": self.seeds[index], "cause": cause, "passed": bool(passed),
+        info = {"seed": self.seeds[index], "cause": cause, "passed": False,
                 "hold_share": float(share), "landing": float(self.landing[index]),
                 "bucket_down": bucket_down, "front_down": front_down,
                 "final_tilt": float(final_tilt), "front_carried": carried, "front_speed": speed,
                 "tilt_error": float(self.err_total[index] / max(int(self.steps_total[index]), 1)),
                 "decisions": int(self.k[index])}
+        info["passed"] = all(ok for _, ok, _ in conditions(self.settings, info))
+        return info
 
     def _front_load(self) -> np.ndarray:
         load = np.zeros((self.n, 2))

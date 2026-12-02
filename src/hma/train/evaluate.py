@@ -25,7 +25,7 @@ from hma.train.task import (
     TurnTask,
     training_seed,
 )
-from hma.train.turn import TurnScene
+from hma.train.turn import TASKS, TurnScene
 
 DRAWN = ("target", "ramp_up", "hold", "ramp_down", "prop_x", "pitch", "friction", "slope",
          "grade_along", "grade_across", "features", "press_height", "delay", "lag", "deadband",
@@ -65,8 +65,14 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 
 
 def read_config(path: Path) -> dict:
-    return {"smoothing": UNFILTERED,
+    return {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
             **json.loads((path / "config.json").read_text(encoding="utf-8"))}
+
+
+def config_settings(config: dict, task: str = "prop") -> Settings:
+    return TASKS[task].settings_type(scale=config["scale"], smoothing=config["smoothing"],
+                                     time_to_go=bool(config.get("time_to_go")),
+                                     end_term=bool(config.get("end_term")))
 
 
 def load_policy(checkpoint: Path):

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from hma.train.evaluate import read_config
+from hma.train.evaluate import config_settings, read_config
 from hma.train.scene import SNAPSHOT_VERSION
 from hma.train.task import RUNGS, Settings, dev_seeds, held_out_seeds
 from hma.train.turn import TASKS
@@ -28,8 +28,9 @@ MINI_BATCHES = 4
 COMMAND_NOISE = 0.02
 SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
-          "task")
+          "task", "time_to_go", "end_term")
 ROLLOUT = {"prop": 350, "turn": 400}
+OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term"}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
 
@@ -212,6 +213,9 @@ def train(args) -> None:
     else:
         args.task = pick_task(args)
         args.smoothing = TASKS[args.task].settings_type().smoothing
+    args.time_to_go, args.end_term = bool(args.time_to_go), bool(args.end_term)
+    if args.task != "prop" and (args.time_to_go or args.end_term):
+        raise SystemExit("--time-to-go and --end-term are built for the prop task only")
     if args.n_steps is None:
         args.n_steps = ROLLOUT[args.task]
     args.hold = args.hold or 0
@@ -220,8 +224,7 @@ def train(args) -> None:
     if args.spread is None:
         args.spread = COMMAND_NOISE / args.scale if args.mode == "residual" else SPREAD[args.mode]
     envs = ProcVecEnv(args.procs, args.machines, args.rung, args.mode, args.seed,
-                      TASKS[args.task].settings_type(scale=args.scale, smoothing=args.smoothing),
-                      args.task)
+                      config_settings(vars(args), args.task), args.task)
     print(f"workers: {envs.pids}", flush=True)
     try:
         if resume:
@@ -264,7 +267,9 @@ def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) ->
                   f"{prints['config.json']}; trained for {config.get('timesteps')} "
                   f"steps on task {checkpoint_task(config)}, rung {config.get('rung')}, seed "
                   f"{config.get('seed')}; run in mode {config['mode']} with correction scale "
-                  f"{config['scale']} and filter constant {config['smoothing']}.", ""]
+                  f"{config['scale']} and filter constant {config['smoothing']}"
+                  + "".join(f", {name}" for key, name in OPTIONS.items() if config.get(key))
+                  + ".", ""]
     return "\n".join(lines) + "\n"
 
 
@@ -288,8 +293,7 @@ def score(args) -> None:
                held_out=held)
     if checkpoint:
         rows += run(args.rung, config["mode"], seeds, args.machines, args.procs, str(checkpoint),
-                    TASKS[task].settings_type(scale=config["scale"],
-                                              smoothing=config["smoothing"]), task, held)
+                    config_settings(config, task), task, held)
     if prints is not None and fingerprint(checkpoint) != prints:
         raise SystemExit("the checkpoint changed while it was being scored; score it again")
     path = write(rows, out, name, held_out_note(seeds, config, prints) if held else "")
@@ -368,6 +372,12 @@ def main(argv: list[str] | None = None) -> None:
                             help="explore with state-dependent noise redrawn every N steps "
                                  "(0: fresh noise every step)")
     train_args.add_argument("--seed", type=int, default=0)
+    train_args.add_argument("--time-to-go", action="store_true",
+                            help="prop: add the time left to each event of the task's schedule "
+                                 "to the observation")
+    train_args.add_argument("--end-term", action="store_true",
+                            help="prop: pay a reward at the scheduled end from the pass rule's "
+                                 "conditions and make that end terminal")
     train_args.add_argument("--resume", action="store_true",
                             help="continue from --out; --steps stays the total")
     score_args = commands.choices["score"]

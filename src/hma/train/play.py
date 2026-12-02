@@ -147,9 +147,8 @@ def watch_checkpoint(rung: str, seed: int, checkpoint: str | None = None,
                      briefing: Briefing | None = None) -> list[dict]:
     if not checkpoint:
         return watch(rung, seed, task=task, kind=kind, briefing=briefing)
-    from hma.train.evaluate import load_policy
+    from hma.train.evaluate import config_settings, load_policy
 
     config = checkpoint_config(checkpoint, kind)
     return watch(rung, seed, load_policy(Path(checkpoint)), config["mode"],
-                 TASKS[kind].settings_type(scale=config["scale"], smoothing=config["smoothing"]),
-                 task, kind, briefing)
+                 config_settings(config, kind), task, kind, briefing)

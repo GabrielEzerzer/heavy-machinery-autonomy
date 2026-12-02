@@ -113,6 +113,8 @@ class TurnScene(PropScene):
         if rung in RUNGS and RUNGS[rung].ground:
             raise ValueError("the turning task runs on level ground only, the nominal and "
                              "machines rungs; rough ground is not built for it yet")
+        if settings is not None and (settings.time_to_go or settings.end_term):
+            raise ValueError("time to go and the end term are built for the propping task only")
         super().__init__(n, rung, mode, settings)
         self._travel = self.layer._travel
         self._wheels = drives(self.model).dofs
