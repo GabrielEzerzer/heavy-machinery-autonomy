@@ -30,7 +30,8 @@ SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
           "task", "time_to_go", "end_term")
 ROLLOUT = {"prop": 350, "turn": 400}
-OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term"}
+OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term",
+           "privileged": "the machine block in the observation"}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
 
@@ -114,7 +115,7 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save, end_term
 
 
 def build_model(venv, n_steps: int, seed: int, spread: float, batch: int | None = None,
-                hold: int = 0):
+                hold: int = 0, learning_rate: float = EGLI_HUTTER["learning_rate"]):
     from stable_baselines3 import PPO
 
     batch = batch or max(venv.num_envs * n_steps // MINI_BATCHES, 8)
@@ -122,7 +123,8 @@ def build_model(venv, n_steps: int, seed: int, spread: float, batch: int | None 
     return PPO("MlpPolicy", venv, n_steps=n_steps, batch_size=batch, **held,
                policy_kwargs={"net_arch": {"pi": NET, "vf": NET},
                               "log_std_init": math.log(spread)},
-               seed=seed, device="cpu", verbose=0, **EGLI_HUTTER)
+               seed=seed, device="cpu", verbose=0,
+               **{**EGLI_HUTTER, "learning_rate": learning_rate})
 
 
 def save_checkpoint(checkpoint: Path, model, venv, envs, config: dict) -> None:
@@ -180,13 +182,13 @@ def trim_curve(path: Path, timesteps: int) -> None:
         csv.writer(f).writerows(kept)
 
 
-def load_checkpoint(path: Path, envs):
+def load_checkpoint(path: Path, envs, learning_rate: float = EGLI_HUTTER["learning_rate"]):
     from stable_baselines3 import PPO
 
     with open(path / "normalize.pkl", "rb") as f:
         venv = pickle.load(f)
     venv.set_venv(envs)
-    model = PPO.load(path / "model.zip", env=venv, device="cpu")
+    model = PPO.load(path / "model.zip", env=venv, device="cpu", learning_rate=learning_rate)
     model.set_random_seed(resume_seed(model.seed, model.num_timesteps))
     with open(path / "scenes.pkl", "rb") as f:
         saved = pickle.load(f)
@@ -224,12 +226,15 @@ def train(args) -> None:
         for key in CONFIG:
             setattr(args, key, config.get(key))
         args.task = task
+        args.privileged = config["privileged"]
     else:
         args.task = pick_task(args)
         args.smoothing = TASKS[args.task].settings_type().smoothing
     args.time_to_go, args.end_term = bool(args.time_to_go), bool(args.end_term)
-    if args.task != "prop" and (args.time_to_go or args.end_term):
-        raise SystemExit("--time-to-go and --end-term are built for the prop task only")
+    args.privileged = bool(args.privileged)
+    if args.task != "prop" and (args.time_to_go or args.end_term or args.privileged):
+        raise SystemExit("--time-to-go, --end-term and --privileged are built for the prop task "
+                         "only")
     if args.end_term and not args.time_to_go:
         raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
                          "the controller cannot see how far off the end it pays at is")
@@ -239,6 +244,8 @@ def train(args) -> None:
     args.hold = args.hold or 0
     if args.hold < 0:
         raise SystemExit("--hold must be 0 or more")
+    if not 0.0 < args.lr < math.inf:
+        raise SystemExit("--lr must be a finite number above 0")
     if args.spread is None:
         args.spread = COMMAND_NOISE / args.scale if args.mode == "residual" else SPREAD[args.mode]
     envs = ProcVecEnv(args.procs, args.machines, args.rung, args.mode, args.seed,
@@ -246,20 +253,21 @@ def train(args) -> None:
     print(f"workers: {envs.pids}", flush=True)
     try:
         if resume:
-            model, venv, _ = load_checkpoint(found, envs)
+            model, venv, _ = load_checkpoint(found, envs, args.lr)
             trim_curve(out / "curve.csv", config["timesteps"])
         else:
             venv = VecNormalize(envs, norm_obs=True, norm_reward=False,
                                 gamma=EGLI_HUTTER["gamma"])
             model = build_model(venv, args.n_steps, args.seed, args.spread, args.batch,
-                                args.hold)
+                                args.hold, args.lr)
         print(f"{envs.num_envs} machines in {args.procs} processes; {model.n_steps} steps per "
               f"machine per update, {model.n_steps * envs.num_envs} samples, batch "
               f"{model.batch_size}; learner threads {torch.get_num_threads()}", flush=True)
 
         def save() -> None:
             save_checkpoint(checkpoint, model, venv, envs,
-                            {key: getattr(args, key) for key in CONFIG})
+                            {**{key: getattr(args, key) for key in CONFIG},
+                             **({"privileged": True} if args.privileged else {})})
 
         seconds = args.minutes * 60.0 if args.minutes else None
         learn(model, args.steps, _curve_callback(out, seconds, args.every, save, args.end_term),
@@ -420,6 +428,12 @@ def main(argv: list[str] | None = None) -> None:
     train_args.add_argument("--end-term", action="store_true",
                             help="prop: pay a reward at the scheduled end from the pass rule's "
                                  "conditions and make that end terminal")
+    train_args.add_argument("--privileged", action="store_true",
+                            help="prop: add the machine's delay, lag, deadband and sensor latency "
+                                 "to the observation; a checkpoint keeps its own")
+    train_args.add_argument("--lr", type=float, default=EGLI_HUTTER["learning_rate"],
+                            help="learning rate of this run, also when resuming (default "
+                                 f"{EGLI_HUTTER['learning_rate']})")
     train_args.add_argument("--resume", action="store_true",
                             help="continue from --out; --steps stays the total")
     score_args = commands.choices["score"]

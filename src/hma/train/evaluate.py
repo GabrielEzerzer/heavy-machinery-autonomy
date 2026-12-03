@@ -65,11 +65,12 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 
 
 def read_config(path: Path) -> dict:
-    config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
+    config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False, "privileged": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
-    if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]):
-        raise ValueError(f"{path} holds time to go or the end term for the {config['task']} "
-                         f"task; {PROP_ONLY}")
+    if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]
+                                                     or config["privileged"]):
+        raise ValueError(f"{path} holds time to go, the end term or the machine block for the "
+                         f"{config['task']} task; {PROP_ONLY}")
     if config["end_term"] and not config["time_to_go"]:
         raise ValueError(f"{path} holds the end term without time to go; {END_ALONE}")
     return config
@@ -78,7 +79,8 @@ def read_config(path: Path) -> dict:
 def config_settings(config: dict, task: str = "prop") -> Settings:
     return TASKS[task].settings_type(scale=config["scale"], smoothing=config["smoothing"],
                                      time_to_go=bool(config.get("time_to_go")),
-                                     end_term=bool(config.get("end_term")))
+                                     end_term=bool(config.get("end_term")),
+                                     privileged=bool(config.get("privileged")))
 
 
 def load_policy(checkpoint: Path):

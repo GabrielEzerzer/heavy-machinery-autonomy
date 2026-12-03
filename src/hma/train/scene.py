@@ -25,6 +25,7 @@ from hma.machine.model import (
 )
 from hma.task.checks import LIMITS
 from hma.train import footing
+from hma.train.privileged import BLOCK_HIGH, BLOCK_LOW, machine_block
 from hma.train.task import RUNGS, UNFILTERED, PropPath, Settings, Task, draw_task, reachable
 
 CONTROL_HZ = 10.0
@@ -177,10 +178,16 @@ class PropScene:
     @classmethod
     def bounds(cls, settings: Settings | None = None) -> tuple[np.ndarray, np.ndarray]:
         settings = settings or cls.settings_type()
-        if not settings.time_to_go:
+        if not (settings.time_to_go or settings.privileged):
             return cls.obs_low, cls.obs_high
-        return (np.concatenate([cls.obs_low, np.zeros(EVENTS)]),
-                np.concatenate([cls.obs_high, np.full(EVENTS, settings.longest / TO_GO_SCALE)]))
+        low, high = [cls.obs_low], [cls.obs_high]
+        if settings.time_to_go:
+            low.append(np.zeros(EVENTS))
+            high.append(np.full(EVENTS, settings.longest / TO_GO_SCALE))
+        if settings.privileged:
+            low.append(BLOCK_LOW)
+            high.append(BLOCK_HIGH)
+        return np.concatenate(low), np.concatenate(high)
 
     def __init__(self, n: int, rung: str = "nominal", mode: str = "residual",
                  settings: Settings | None = None):
@@ -451,9 +458,14 @@ class PropScene:
 
     def observation(self, index: int, back: int = 0) -> np.ndarray:
         stacked = self.history[index].ravel().copy()
-        if not self.settings.time_to_go:
+        if not (self.settings.time_to_go or self.settings.privileged):
             return stacked
-        return np.concatenate([stacked, self.time_to_go(index, back)])
+        parts = [stacked]
+        if self.settings.time_to_go:
+            parts.append(self.time_to_go(index, back))
+        if self.settings.privileged:
+            parts.append(machine_block(self.machines[index]))
+        return np.concatenate(parts)
 
     def _sensed_tilt(self, index: int, swing: float, rng: np.random.Generator) -> np.ndarray:
         base_up = _turn(self.up[index][None], np.array([swing]))
