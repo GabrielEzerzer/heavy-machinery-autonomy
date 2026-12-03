@@ -53,6 +53,7 @@ class Row:
     task: str
     rung: str
     rates: dict[str, Rate]
+    seeds: tuple[int, ...]
 
     @property
     def label(self) -> str:
@@ -80,9 +81,12 @@ def read_table(path: Path) -> Row:
         raise ValueError(f"{path} scores a seed twice for one controller")
     if set(seeds["baseline"]) != set(seeds["policy"]):
         raise ValueError(f"{path}: the baseline and trained rows are not over the same seeds")
+    held = tuple(sorted(seeds["baseline"]))
+    if held[-1] - held[0] != len(held) - 1:
+        raise ValueError(f"{path} does not cover one run of consecutive held-out seeds")
     rates = {c: Rate(sum(r["passed"] == "True" for r in rows if r["controller"] == c),
                      len(seeds[c])) for c in CONTROLLERS}
-    return Row("turn" if "heading_error" in fields else "prop", rungs.pop(), rates)
+    return Row("turn" if "heading_error" in fields else "prop", rungs.pop(), rates, held)
 
 
 def percent(value: float) -> str:
@@ -123,25 +127,35 @@ def svg(rows: list[Row]) -> str:
         raise ValueError(f"the tables hold different numbers of seeds ({sorted(totals)}); "
                          "one chart is drawn over one held-out set")
     total = totals.pop()
-    bottom = TOP + ROW_H * len(rows) - 20
+    if len({row.seeds for row in rows}) != 1:
+        raise ValueError("the tables cover different held-out seeds; one chart is drawn over "
+                         "one held-out set")
+    first, last = rows[0].seeds[0], rows[0].seeds[-1]
+    span = (f"Held-out seeds {first:,} to {last:,}, after the first {first - HELD_OUT_BASE:,}."
+            if first != HELD_OUT_BASE else "")
+    top = TOP + 48 if span else TOP
+    bottom = top + ROW_H * len(rows) - 20
     height = max(HEIGHT, bottom + 70)
     title = f"Pass rate over {total} held-out runs"
     caption = ("Each controller scored once on each run. The baseline has no stability aid. "
                "Black lines: 95% interval.")
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" '
              f'width="{WIDTH}" height="{height}" role="img" font-family="{FONT}">',
-             f"<title>{escape(title)}</title>", f"<desc>{escape(caption)}</desc>",
+             f"<title>{escape(title)}</title>",
+             f"<desc>{escape(f'{caption} {span}'.rstrip())}</desc>",
              f'<rect width="{WIDTH}" height="{height}" fill="{SURFACE}"/>',
              _text(LEFT, 96, title, 60, weight=700), _text(LEFT, 152, caption, 32, SECONDARY)]
+    if span:
+        parts.append(_text(LEFT, 200, span, 32, SECONDARY))
     for tick in range(0, 101, 25):
         x = BAR_X + BAR_W * tick / 100
-        parts += [f'<line x1="{x:.1f}" y1="{TOP + ROW_H * k + LABEL_H - 8}" x2="{x:.1f}" '
-                  f'y2="{TOP + ROW_H * k + LABEL_H + 2 * BAR_H + BAR_GAP + 8}" '
+        parts += [f'<line x1="{x:.1f}" y1="{top + ROW_H * k + LABEL_H - 8}" x2="{x:.1f}" '
+                  f'y2="{top + ROW_H * k + LABEL_H + 2 * BAR_H + BAR_GAP + 8}" '
                   f'stroke="{AXIS if tick == 0 else GRID}" stroke-width="2"/>'
                   for k in range(len(rows))]
         parts.append(_text(x, bottom + 40, f"{tick}%", 30, SECONDARY, anchor="middle"))
     for k, row in enumerate(rows):
-        y = TOP + ROW_H * k
+        y = top + ROW_H * k
         parts.append(_text(LEFT, y + 36, row.label, 38, weight=600))
         for j, controller in enumerate(CONTROLLERS):
             parts += _bar(controller, row.rates[controller],

@@ -1,5 +1,7 @@
 import csv
+import re
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 
@@ -8,6 +10,7 @@ from hma.train.__main__ import main
 from hma.train.task import DEV_BASE, HELD_OUT_BASE
 
 SVG = "{http://www.w3.org/2000/svg}"
+PUBLISHED = Path(__file__).resolve().parents[1] / "docs" / "held-out-results.svg"
 
 
 def table(path, passes, seeds=None, controllers=("baseline", "policy"), rung="machines",
@@ -50,6 +53,8 @@ def test_a_table_gives_each_controller_its_pass_rate_task_and_rung(tmp_path):
                 "policy": [HELD_OUT_BASE + k for k in range(1, 11)]}}, "same seeds"),
     ({"seeds": {"baseline": [HELD_OUT_BASE] * 10,
                 "policy": [HELD_OUT_BASE + k for k in range(10)]}}, "twice"),
+    ({"seeds": {c: [HELD_OUT_BASE + 2 * k for k in range(10)] for c in ("baseline", "policy")}},
+     "consecutive"),
 ])
 def test_tables_that_are_not_one_held_out_comparison_are_refused(tmp_path, kwargs, message):
     path = table(tmp_path / "t.csv", {"baseline": 1, "policy": 1}, **kwargs)
@@ -78,3 +83,66 @@ def test_tables_over_different_numbers_of_seeds_share_no_chart(tmp_path):
     large = table(tmp_path / "b.csv", {"baseline": 1, "policy": 1})
     with pytest.raises(SystemExit, match="different numbers"):
         main(["chart", str(small), str(large), "--out", str(tmp_path / "chart.svg")])
+
+
+def offset(start, size=10):
+    return {c: [HELD_OUT_BASE + start + k for k in range(size)] for c in ("baseline", "policy")}
+
+
+def test_tables_after_the_first_held_out_seeds_name_their_range(tmp_path):
+    first = table(tmp_path / "a.csv", {"baseline": 1, "policy": 6}, seeds=offset(500))
+    second = table(tmp_path / "b.csv", {"baseline": 8, "policy": 4}, seeds=offset(500),
+                   rung="nominal", turning=True)
+    out = tmp_path / "chart.svg"
+    main(["chart", str(first), str(second), "--out", str(out)])
+    root = ET.parse(out).getroot()
+    span = "Held-out seeds 20,000,500 to 20,000,509, after the first 500."
+    assert span in [t.text for t in root.iter(f"{SVG}text")]
+    assert root.find(f"{SVG}desc").text.endswith(span)
+    plain = tmp_path / "plain.svg"
+    main(["chart", str(table(tmp_path / "c.csv", {"baseline": 1, "policy": 6})), "--out",
+          str(plain)])
+    assert "Held-out seeds" not in plain.read_text(encoding="utf-8")
+
+
+def test_the_range_line_moves_the_rows_down_clear_of_it(tmp_path):
+    def heights(name, seeds):
+        out = tmp_path / f"{name}.svg"
+        main(["chart", str(table(tmp_path / f"{name}.csv", {"baseline": 1, "policy": 6},
+                                 seeds=seeds)), "--out", str(out)])
+        return {t.text: float(t.get("y")) for t in ET.parse(out).getroot().iter(f"{SVG}text")}
+
+    plain, moved = heights("plain", None), heights("moved", offset(500))
+    label, axis = "Prop, drawn machines, level ground", "100%"
+    span = "Held-out seeds 20,000,500 to 20,000,509, after the first 500."
+    assert moved[label] - plain[label] == moved[axis] - plain[axis] == 48
+    assert moved[label] - 38 > moved[span] > plain["Each controller scored once on each run. "
+                                                   "The baseline has no stability aid. "
+                                                   "Black lines: 95% interval."]
+
+
+def test_tables_over_different_held_out_ranges_share_no_chart(tmp_path):
+    early = table(tmp_path / "a.csv", {"baseline": 1, "policy": 1})
+    late = table(tmp_path / "b.csv", {"baseline": 1, "policy": 1}, seeds=offset(500))
+    with pytest.raises(SystemExit, match="different held-out seeds"):
+        main(["chart", str(early), str(late), "--out", str(tmp_path / "chart.svg")])
+    assert not (tmp_path / "chart.svg").exists()
+
+
+def test_tables_from_the_first_held_out_seed_still_draw_the_published_chart(tmp_path):
+    root = ET.parse(PUBLISHED).getroot()
+    names = {f"{t}, {r}": (task, rung) for task, t in chart.TASK_NAMES.items()
+             for rung, r in chart.RUNG_NAMES.items()}
+    labels = [t.text for t in root.iter(f"{SVG}text") if t.text in names]
+    counts = [tuple(map(int, re.match(r"\w+: (\d+) of (\d+) passed", g.find(f"{SVG}title").text)
+                        .groups())) for g in root.iter(f"{SVG}g")]
+    tables = []
+    for k, label in enumerate(labels):
+        (b, total), (p, _) = counts[2 * k], counts[2 * k + 1]
+        task, rung = names[label]
+        tables.append(table(tmp_path / f"{k}.csv", {"baseline": b, "policy": p},
+                            seeds=offset(0, total), rung=rung, turning=task == "turn"))
+    out = tmp_path / "chart.svg"
+    main(["chart", *map(str, tables), "--out", str(out)])
+    assert len(tables) == 5
+    assert out.read_text(encoding="utf-8") == PUBLISHED.read_text(encoding="utf-8")
