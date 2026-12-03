@@ -275,6 +275,21 @@ def fingerprint(checkpoint: Path) -> dict:
             for name in ("model.zip", "normalize.pkl", "config.json")}
 
 
+def reserve(out: Path, name: str) -> list[Path]:
+    paths = [out / f"{name}{end}" for end in (".md", ".csv")]
+    made = []
+    try:
+        for path in paths:
+            open(path, "x").close()
+            made.append(path)
+    except FileExistsError:
+        for path in made:
+            path.unlink()
+        raise SystemExit(f"{out} already holds a held-out table named {name}; a held-out score "
+                         "is not written over an earlier one") from None
+    return paths
+
+
 def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) -> str:
     count = "1 seed" if len(seeds) == 1 else f"{len(seeds)} seeds"
     lines = [f"Held-out set: seeds {seeds[0]:,} to {seeds[-1]:,}, {count}. This table covers "
@@ -308,17 +323,20 @@ def score(args) -> None:
     seeds = held_out_seeds(args.held_out, start) if held else dev_seeds(args.dev_size)
     stem = ("held_out" if start == 0 else f"held_out_from_{start}") if held else "score"
     name = f"{stem}_{args.rung}" if task == "prop" else f"{stem}_{task}_{args.rung}"
-    if held and any((out / f"{name}{end}").exists() for end in (".md", ".csv")):
-        raise SystemExit(f"{out} already holds a held-out table named {name}; a held-out score "
-                         "is not written over an earlier one")
-    rows = run(args.rung, "residual", seeds, args.machines, args.procs, None, task=task,
-               held_out=held)
-    if checkpoint:
-        rows += run(args.rung, config["mode"], seeds, args.machines, args.procs, str(checkpoint),
-                    config_settings(config, task), task, held)
-    if prints is not None and fingerprint(checkpoint) != prints:
-        raise SystemExit("the checkpoint changed while it was being scored; score it again")
-    path = write(rows, out, name, held_out_note(seeds, config, prints) if held else "")
+    reserved = reserve(out, name) if held else []
+    try:
+        rows = run(args.rung, "residual", seeds, args.machines, args.procs, None, task=task,
+                   held_out=held)
+        if checkpoint:
+            rows += run(args.rung, config["mode"], seeds, args.machines, args.procs,
+                        str(checkpoint), config_settings(config, task), task, held)
+        if prints is not None and fingerprint(checkpoint) != prints:
+            raise SystemExit("the checkpoint changed while it was being scored; score it again")
+        path = write(rows, out, name, held_out_note(seeds, config, prints) if held else "")
+    except BaseException:
+        for file in reserved:
+            file.unlink(missing_ok=True)
+        raise
     print(path.read_text(encoding="utf-8"))
 
 

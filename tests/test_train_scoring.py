@@ -340,10 +340,14 @@ def test_a_held_out_score_from_an_offset_names_its_range_and_overwrites_nothing(
     from hma.train.__main__ import main
 
     one = evaluate.run_group("nominal", "residual", [HELD_OUT_BASE], 1, None, None, "prop")[0]
-    calls = []
+    calls, second = [], []
 
     def scored(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
                held_out=False):
+        if not second:
+            second.append(True)
+            with pytest.raises(SystemExit, match="not written over an earlier one"):
+                main(command)
         calls.append((seeds, held_out))
         return [{**one, "seed": seed} for seed in seeds]
 
@@ -372,6 +376,14 @@ def test_a_held_out_score_from_an_offset_names_its_range_and_overwrites_nothing(
     assert (tmp_path / "held_out_nominal.md").read_text(encoding="utf-8").startswith(
         "Held-out set: seeds 20,000,000 to 20,000,001, 2 seeds. ")
     assert (tmp_path / "held_out_from_500_nominal.md").read_text(encoding="utf-8") == report
+
+    def stopped(*args, **kwargs):
+        raise RuntimeError("stopped")
+
+    monkeypatch.setattr(evaluate, "score", stopped)
+    with pytest.raises(RuntimeError, match="stopped"):
+        main([*command[:6], "600", *command[7:]])
+    assert not list(tmp_path.glob("held_out_from_600_*"))
 
 
 def test_a_solver_failure_while_scoring_reruns_the_other_seeds_to_the_same_result(monkeypatch):
