@@ -42,6 +42,21 @@ def output_dir(path: str) -> Path:
     return out
 
 
+def curve_header(end_term: bool) -> list[str]:
+    return ["timesteps", "seconds", "episodes", "mean_return", "pass_rate", "tilt_error_deg",
+            "early_end_share", "collect_share"] + ["mean_end_term"] * end_term
+
+
+def check_curve(path: Path, end_term: bool) -> None:
+    if not path.exists():
+        return
+    with open(path, newline="", encoding="utf-8") as f:
+        found = next(csv.reader(f), None)
+    if found is not None and found != curve_header(end_term):
+        raise SystemExit(f"{path} was written by a run with other columns; give this run its "
+                         "own --out")
+
+
 def _curve_callback(out: Path, seconds: float | None, every: int, save, end_term: bool = False):
     from stable_baselines3.common.callbacks import BaseCallback
 
@@ -58,9 +73,7 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save, end_term
             self.file = open(path, "a", newline="", encoding="utf-8")
             self.writer = csv.writer(self.file)
             if fresh:
-                self.writer.writerow(["timesteps", "seconds", "episodes", "mean_return",
-                                      "pass_rate", "tilt_error_deg", "early_end_share",
-                                      "collect_share"] + ["mean_end_term"] * end_term)
+                self.writer.writerow(curve_header(end_term))
 
         def _on_step(self) -> bool:
             for info in self.locals["infos"]:
@@ -220,6 +233,7 @@ def train(args) -> None:
     if args.end_term and not args.time_to_go:
         raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
                          "the controller cannot see how far off the end it pays at is")
+    check_curve(out / "curve.csv", args.end_term)
     if args.n_steps is None:
         args.n_steps = ROLLOUT[args.task]
     args.hold = args.hold or 0

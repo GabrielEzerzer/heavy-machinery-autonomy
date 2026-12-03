@@ -133,6 +133,16 @@ def test_train_refuses_the_end_term_without_time_to_go(tmp_path):
         main(["train", "--out", str(tmp_path / "run"), "--end-term", "--smoke"])
 
 
+@pytest.mark.train_extra
+def test_train_refuses_an_output_folder_whose_curve_has_other_columns(tmp_path):
+    from hma.train.__main__ import curve_header, main
+
+    with open(tmp_path / "curve.csv", "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerow(curve_header(False))
+    with pytest.raises(SystemExit, match="other columns"):
+        main(["train", "--out", str(tmp_path), "--time-to-go", "--end-term", "--smoke"])
+
+
 @pytest.mark.parametrize("field", ["hold_share", "landing", "carry", "still"])
 def test_a_bound_with_no_room_on_one_side_still_gives_a_verdict_and_a_margin(field):
     s = replace(Settings(), **{field: 1.0 if field == "hold_share" else 0.0})
