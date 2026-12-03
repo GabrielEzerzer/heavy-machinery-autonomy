@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from hma.train.evaluate import read_config
+from hma.train.evaluate import config_settings, read_config
 from hma.train.scene import SNAPSHOT_VERSION
 from hma.train.task import RUNGS, Settings, dev_seeds, held_out_seeds
 from hma.train.turn import TASKS
@@ -28,8 +28,9 @@ MINI_BATCHES = 4
 COMMAND_NOISE = 0.02
 SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
-          "task")
+          "task", "time_to_go", "end_term")
 ROLLOUT = {"prop": 350, "turn": 400}
+OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term"}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
 
@@ -41,7 +42,22 @@ def output_dir(path: str) -> Path:
     return out
 
 
-def _curve_callback(out: Path, seconds: float | None, every: int, save):
+def curve_header(end_term: bool) -> list[str]:
+    return ["timesteps", "seconds", "episodes", "mean_return", "pass_rate", "tilt_error_deg",
+            "early_end_share", "collect_share"] + ["mean_end_term"] * end_term
+
+
+def check_curve(path: Path, end_term: bool) -> None:
+    if not path.exists():
+        return
+    with open(path, newline="", encoding="utf-8") as f:
+        found = next(csv.reader(f), None)
+    if found is not None and found != curve_header(end_term):
+        raise SystemExit(f"{path} was written by a run with other columns; give this run its "
+                         "own --out")
+
+
+def _curve_callback(out: Path, seconds: float | None, every: int, save, end_term: bool = False):
     from stable_baselines3.common.callbacks import BaseCallback
 
     class Curve(BaseCallback):
@@ -53,13 +69,11 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save):
             self.collect = 0.0
             self.mark = self.start
             path = out / "curve.csv"
-            fresh = not path.exists()
+            fresh = not path.exists() or path.stat().st_size == 0
             self.file = open(path, "a", newline="", encoding="utf-8")
             self.writer = csv.writer(self.file)
             if fresh:
-                self.writer.writerow(["timesteps", "seconds", "episodes", "mean_return",
-                                      "pass_rate", "tilt_error_deg", "early_end_share",
-                                      "collect_share"])
+                self.writer.writerow(curve_header(end_term))
 
         def _on_step(self) -> bool:
             for info in self.locals["infos"]:
@@ -88,7 +102,8 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save):
                     float(np.mean([d["passed"] for d in done])),
                     float(np.degrees(np.mean([d["tilt_error"] for d in done]))),
                     float(np.mean([d["cause"] is not None for d in done])),
-                    round(self.collect / (now - self.start), 3)])
+                    round(self.collect / (now - self.start), 3)]
+                    + ([float(np.mean([d["end_term"] for d in done]))] if end_term else []))
                 self.file.flush()
             self.finished = []
 
@@ -212,6 +227,13 @@ def train(args) -> None:
     else:
         args.task = pick_task(args)
         args.smoothing = TASKS[args.task].settings_type().smoothing
+    args.time_to_go, args.end_term = bool(args.time_to_go), bool(args.end_term)
+    if args.task != "prop" and (args.time_to_go or args.end_term):
+        raise SystemExit("--time-to-go and --end-term are built for the prop task only")
+    if args.end_term and not args.time_to_go:
+        raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
+                         "the controller cannot see how far off the end it pays at is")
+    check_curve(out / "curve.csv", args.end_term)
     if args.n_steps is None:
         args.n_steps = ROLLOUT[args.task]
     args.hold = args.hold or 0
@@ -220,8 +242,7 @@ def train(args) -> None:
     if args.spread is None:
         args.spread = COMMAND_NOISE / args.scale if args.mode == "residual" else SPREAD[args.mode]
     envs = ProcVecEnv(args.procs, args.machines, args.rung, args.mode, args.seed,
-                      TASKS[args.task].settings_type(scale=args.scale, smoothing=args.smoothing),
-                      args.task)
+                      config_settings(vars(args), args.task), args.task)
     print(f"workers: {envs.pids}", flush=True)
     try:
         if resume:
@@ -241,7 +262,8 @@ def train(args) -> None:
                             {key: getattr(args, key) for key in CONFIG})
 
         seconds = args.minutes * 60.0 if args.minutes else None
-        learn(model, args.steps, _curve_callback(out, seconds, args.every, save), resume)
+        learn(model, args.steps, _curve_callback(out, seconds, args.every, save, args.end_term),
+              resume)
         save()
         print(f"trained to {model.num_timesteps} steps; checkpoint in {checkpoint}")
     finally:
@@ -264,7 +286,9 @@ def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) ->
                   f"{prints['config.json']}; trained for {config.get('timesteps')} "
                   f"steps on task {checkpoint_task(config)}, rung {config.get('rung')}, seed "
                   f"{config.get('seed')}; run in mode {config['mode']} with correction scale "
-                  f"{config['scale']} and filter constant {config['smoothing']}.", ""]
+                  f"{config['scale']} and filter constant {config['smoothing']}"
+                  + "".join(f", {name}" for key, name in OPTIONS.items() if config.get(key))
+                  + ".", ""]
     return "\n".join(lines) + "\n"
 
 
@@ -288,8 +312,7 @@ def score(args) -> None:
                held_out=held)
     if checkpoint:
         rows += run(args.rung, config["mode"], seeds, args.machines, args.procs, str(checkpoint),
-                    TASKS[task].settings_type(scale=config["scale"],
-                                              smoothing=config["smoothing"]), task, held)
+                    config_settings(config, task), task, held)
     if prints is not None and fingerprint(checkpoint) != prints:
         raise SystemExit("the checkpoint changed while it was being scored; score it again")
     path = write(rows, out, name, held_out_note(seeds, config, prints) if held else "")
@@ -368,6 +391,12 @@ def main(argv: list[str] | None = None) -> None:
                             help="explore with state-dependent noise redrawn every N steps "
                                  "(0: fresh noise every step)")
     train_args.add_argument("--seed", type=int, default=0)
+    train_args.add_argument("--time-to-go", action="store_true",
+                            help="prop: add the time left to each event of the task's schedule "
+                                 "to the observation")
+    train_args.add_argument("--end-term", action="store_true",
+                            help="prop: pay a reward at the scheduled end from the pass rule's "
+                                 "conditions and make that end terminal")
     train_args.add_argument("--resume", action="store_true",
                             help="continue from --out; --steps stays the total")
     score_args = commands.choices["score"]

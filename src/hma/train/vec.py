@@ -15,10 +15,11 @@ from hma.train.task import Settings, training_seed
 from hma.train.turn import TASKS
 
 
-def spaces_for(task: str = "prop") -> tuple[spaces.Box, spaces.Box]:
+def spaces_for(task: str = "prop",
+               settings: Settings | None = None) -> tuple[spaces.Box, spaces.Box]:
     kind = TASKS[task]
-    obs = spaces.Box(kind.obs_low.astype(np.float32), kind.obs_high.astype(np.float32),
-                     dtype=np.float32)
+    low, high = kind.bounds(settings)
+    obs = spaces.Box(low.astype(np.float32), high.astype(np.float32), dtype=np.float32)
     return obs, spaces.Box(-1.0, 1.0, (kind.actions,), dtype=np.float32)
 
 
@@ -33,7 +34,7 @@ class SceneVecEnv(VecEnv):
         self.lengths = np.zeros(n, np.intp)
         self._actions = np.zeros((n, self.scene.actions))
         self.render_mode = None
-        super().__init__(n, *spaces_for(task))
+        super().__init__(n, *spaces_for(task, self.scene.settings))
 
     def next_seed(self) -> int:
         if self.queue is not None:
@@ -58,7 +59,8 @@ class SceneVecEnv(VecEnv):
         for i in np.flatnonzero(done):
             infos[i]["terminal_observation"] = obs[i].astype(np.float32)
             infos[i]["TimeLimit.truncated"] = infos[i]["truncated"]
-            infos[i]["episode"] = {"r": float(self.returns[i]), "l": int(self.lengths[i])}
+            infos[i]["episode"] = {"r": float(self.returns[i] - infos[i].get("end_term", 0.0)),
+                                   "l": int(self.lengths[i])}
             obs[i] = self._start(i)
         return obs.astype(np.float32), reward.astype(np.float32), done, infos
 
@@ -75,7 +77,8 @@ class SceneVecEnv(VecEnv):
         return self.observations()
 
     def observations(self) -> np.ndarray:
-        return self.scene.history.reshape(self.num_envs, -1).astype(np.float32)
+        return np.stack([self.scene.observation(i)
+                         for i in range(self.num_envs)]).astype(np.float32)
 
     def close(self) -> None:
         pass
@@ -152,7 +155,7 @@ class ProcVecEnv(VecEnv):
                     os.environ[name] = value
         self.closed = False
         self.actions = TASKS[task].actions
-        super().__init__(scenes * n, *spaces_for(task))
+        super().__init__(scenes * n, *spaces_for(task, settings))
 
     @property
     def pids(self) -> list[int]:

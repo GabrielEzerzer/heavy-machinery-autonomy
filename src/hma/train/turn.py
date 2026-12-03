@@ -39,6 +39,7 @@ RECENTRE_CAP = 0.6
 RECENTRE_FLOOR = 0.3
 RECENTRE_PUSH = math.radians(1.0)
 RECENTRE_DONE = math.radians(0.3)
+PROP_ONLY = "time to go and the end term are built for the propping task only"
 TURN_FIELDS = (
     ("track", 2, 1.0, -1.0, 1.0),
     ("yaw_rate", 1, 2.0, -10.0, 10.0),
@@ -108,11 +109,18 @@ class TurnScene(PropScene):
                       "stray_distance", "track_band")
     settings_type = TurnSettings
 
+    @classmethod
+    def bounds(cls, settings: TurnSettings | None = None) -> tuple[np.ndarray, np.ndarray]:
+        if settings is not None and (settings.time_to_go or settings.end_term):
+            raise ValueError(PROP_ONLY)
+        return cls.obs_low, cls.obs_high
+
     def __init__(self, n: int, rung: str = "nominal", mode: str = "residual",
                  settings: TurnSettings | None = None):
         if rung in RUNGS and RUNGS[rung].ground:
             raise ValueError("the turning task runs on level ground only, the nominal and "
                              "machines rungs; rough ground is not built for it yet")
+        self.bounds(settings)
         super().__init__(n, rung, mode, settings)
         self._travel = self.layer._travel
         self._wheels = drives(self.model).dofs
