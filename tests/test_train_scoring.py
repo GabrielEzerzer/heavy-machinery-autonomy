@@ -311,6 +311,68 @@ def test_a_held_out_report_names_its_seeds_and_the_checkpoint_it_scored(tmp_path
     assert not list((tmp_path / "again").glob("held_out_*"))
 
 
+def test_held_out_seeds_can_start_after_the_first_ones():
+    assert held_out_seeds(3) == [HELD_OUT_BASE, HELD_OUT_BASE + 1, HELD_OUT_BASE + 2]
+    assert held_out_seeds(3, 500) == [HELD_OUT_BASE + 500, HELD_OUT_BASE + 501,
+                                      HELD_OUT_BASE + 502]
+
+
+@pytest.mark.parametrize("extra, message", [
+    (["--held-out-from", "5"], "not allowed without argument --held-out"),
+    (["--held-out-from", "5", "--dev-size", "4"], "not allowed without argument --held-out"),
+    (["--held-out-from", "5", "--smoke"], "not allowed with argument --smoke"),
+    (["--held-out", "4", "--held-out-from", "5", "--smoke"], "not allowed with argument --smoke"),
+    (["--held-out", "4", "--held-out-from", "-1"], "START must be at least 0"),
+])
+def test_the_command_line_refuses_a_held_out_start_without_a_held_out_score(extra, message,
+                                                                            tmp_path, capsys):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit) as stop:
+        main(["score", "--out", str(tmp_path), *extra])
+    assert stop.value.code == 2 and message in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_held_out_score_from_an_offset_names_its_range_and_overwrites_nothing(tmp_path,
+                                                                                monkeypatch):
+    from hma.train.__main__ import main
+
+    one = evaluate.run_group("nominal", "residual", [HELD_OUT_BASE], 1, None, None, "prop")[0]
+    calls = []
+
+    def scored(rung, mode, seeds, machines, procs, path, settings=None, task="prop",
+               held_out=False):
+        calls.append((seeds, held_out))
+        return [{**one, "seed": seed} for seed in seeds]
+
+    monkeypatch.setattr(evaluate, "score", scored)
+    command = ["score", "--out", str(tmp_path), "--held-out", "2", "--held-out-from", "500",
+               "--machines", "1", "--procs", "1"]
+    main(command)
+    assert calls == [([HELD_OUT_BASE + 500, HELD_OUT_BASE + 501], True)]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["held_out_from_500_nominal.csv",
+                                                          "held_out_from_500_nominal.md"]
+    report = (tmp_path / "held_out_from_500_nominal.md").read_text(encoding="utf-8")
+    assert report.startswith(
+        "Held-out set: seeds 20,000,500 to 20,000,501, 2 seeds. This table covers these seeds "
+        "only. Controllers are to be chosen on development seeds, and this table is not for "
+        "choosing between controllers or tuning anything. The score refuses to write over a "
+        "held-out table of the same name in its output folder; it does not check whether these "
+        "seeds were scored before.\n")
+    with pytest.raises(SystemExit, match="not written over an earlier one"):
+        main(command)
+    with pytest.raises(SystemExit, match="not written over an earlier one"):
+        main([*command[:4], "3", *command[5:]])
+    assert len(calls) == 1
+    assert (tmp_path / "held_out_from_500_nominal.md").read_text(encoding="utf-8") == report
+    main(["score", "--out", str(tmp_path), "--held-out", "2", "--machines", "1", "--procs", "1"])
+    assert calls[1] == ([HELD_OUT_BASE, HELD_OUT_BASE + 1], True)
+    assert (tmp_path / "held_out_nominal.md").read_text(encoding="utf-8").startswith(
+        "Held-out set: seeds 20,000,000 to 20,000,001, 2 seeds. ")
+    assert (tmp_path / "held_out_from_500_nominal.md").read_text(encoding="utf-8") == report
+
+
 def test_a_solver_failure_while_scoring_reruns_the_other_seeds_to_the_same_result(monkeypatch):
     seeds = dev_seeds(3)
     clean = evaluate.score("nominal", "residual", seeds, 3, 1, None)

@@ -122,8 +122,8 @@ def dev_seeds(size: int = DEV_SIZE) -> list[int]:
     return [DEV_BASE + k for k in range(size)]
 
 
-def held_out_seeds(size: int) -> list[int]:
-    return [HELD_OUT_BASE + k for k in range(size)]
+def held_out_seeds(size: int, start: int = 0) -> list[int]:
+    return [HELD_OUT_BASE + start + k for k in range(size)]
 
 
 def training_seed(rng: np.random.Generator) -> int:

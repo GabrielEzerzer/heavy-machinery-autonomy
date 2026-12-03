@@ -277,9 +277,11 @@ def fingerprint(checkpoint: Path) -> dict:
 
 def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) -> str:
     count = "1 seed" if len(seeds) == 1 else f"{len(seeds)} seeds"
-    lines = [f"Held-out set: seeds {seeds[0]:,} to {seeds[-1]:,}, {count}. A controller "
-             "is chosen on development seeds and scored on the held-out set once; this table is "
-             "not used to choose between controllers or to tune anything.", ""]
+    lines = [f"Held-out set: seeds {seeds[0]:,} to {seeds[-1]:,}, {count}. This table covers "
+             "these seeds only. Controllers are to be chosen on development seeds, and this "
+             "table is not for choosing between controllers or tuning anything. The score "
+             "refuses to write over a held-out table of the same name in its output folder; it "
+             "does not check whether these seeds were scored before.", ""]
     if config is not None:
         lines += [f"Checkpoint scored: model.zip SHA-256 {prints['model.zip']}, normalize.pkl "
                   f"SHA-256 {prints['normalize.pkl']}, config.json SHA-256 "
@@ -302,8 +304,9 @@ def score(args) -> None:
     config = read_config(checkpoint) if checkpoint else None
     task = pick_task(args, config)
     out = output_dir(args.out)
-    seeds = held_out_seeds(args.held_out) if held else dev_seeds(args.dev_size)
-    stem = "held_out" if held else "score"
+    start = args.held_out_from or 0
+    seeds = held_out_seeds(args.held_out, start) if held else dev_seeds(args.dev_size)
+    stem = ("held_out" if start == 0 else f"held_out_from_{start}") if held else "score"
     name = f"{stem}_{args.rung}" if task == "prop" else f"{stem}_{task}_{args.rung}"
     if held and any((out / f"{name}{end}").exists() for end in (".md", ".csv")):
         raise SystemExit(f"{out} already holds a held-out table named {name}; a held-out score "
@@ -404,8 +407,11 @@ def main(argv: list[str] | None = None) -> None:
     seed_set = score_args.add_mutually_exclusive_group()
     seed_set.add_argument("--dev-size", type=int, default=64)
     seed_set.add_argument("--held-out", type=int, metavar="SIZE",
-                          help="score on the first SIZE held-out seeds instead, once for a "
+                          help="score on SIZE held-out seeds instead, once for a "
                                "controller already chosen on development seeds")
+    score_args.add_argument("--held-out-from", type=int, metavar="START",
+                            help="with --held-out: start at held-out seed START (default 0), "
+                                 "so the seeds are 20,000,000 + START onwards")
     speed_args = commands.choices["throughput"]
     speed_args.add_argument("--seconds", type=float, default=30.0, help="time to step for")
     play_args = commands.add_parser("play", help="watch the baseline and a checkpoint on one seed")
@@ -427,6 +433,13 @@ def main(argv: list[str] | None = None) -> None:
             score_args.error("argument --held-out: not allowed with argument --smoke")
         if args.held_out < 1:
             score_args.error("argument --held-out: SIZE must be at least 1")
+    if getattr(args, "held_out_from", None) is not None:
+        if args.smoke:
+            score_args.error("argument --held-out-from: not allowed with argument --smoke")
+        if args.held_out is None:
+            score_args.error("argument --held-out-from: not allowed without argument --held-out")
+        if args.held_out_from < 0:
+            score_args.error("argument --held-out-from: START must be at least 0")
     if getattr(args, "smoke", False):
         for key, value in SMOKE.items():
             if hasattr(args, key):
