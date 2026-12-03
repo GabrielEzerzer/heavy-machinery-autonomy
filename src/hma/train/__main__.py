@@ -282,11 +282,13 @@ def reserve(out: Path, name: str) -> list[Path]:
         for path in paths:
             open(path, "x").close()
             made.append(path)
-    except FileExistsError:
+    except BaseException as error:
         for path in made:
             path.unlink()
-        raise SystemExit(f"{out} already holds a held-out table named {name}; a held-out score "
-                         "is not written over an earlier one") from None
+        if isinstance(error, FileExistsError):
+            raise SystemExit(f"{out} already holds a held-out table named {name}; a held-out "
+                             "score is not written over an earlier one") from None
+        raise
     return paths
 
 

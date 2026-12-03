@@ -385,6 +385,18 @@ def test_a_held_out_score_from_an_offset_names_its_range_and_overwrites_nothing(
         main([*command[:6], "600", *command[7:]])
     assert not list(tmp_path.glob("held_out_from_600_*"))
 
+    def denied(path, mode="r", *args, **kwargs):
+        if mode == "x" and str(path).endswith(".csv"):
+            raise PermissionError(path)
+        return open(path, mode, *args, **kwargs)
+
+    import hma.train.__main__ as command_line
+
+    monkeypatch.setattr(command_line, "open", denied, raising=False)
+    with pytest.raises(PermissionError):
+        main([*command[:6], "700", *command[7:]])
+    assert not list(tmp_path.glob("held_out_from_700_*"))
+
 
 def test_a_solver_failure_while_scoring_reruns_the_other_seeds_to_the_same_result(monkeypatch):
     seeds = dev_seeds(3)
