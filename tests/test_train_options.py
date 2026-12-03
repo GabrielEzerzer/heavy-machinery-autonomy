@@ -1,13 +1,14 @@
 import csv
 import itertools
 import json
+import pickle
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from hma.machine import machine_prefix
-from hma.train.evaluate import read_config
+from hma.train.evaluate import config_settings, read_config
 from hma.train.scene import EVENTS, HISTORY, TO_GO_SCALE, PropScene, conditions, end_reward
 from hma.train.task import DEV_BASE, Settings, TurnSettings
 from hma.train.turn import TurnScene
@@ -326,3 +327,91 @@ def test_a_checkpoint_with_both_options_scores_and_resumes_with_one_curve_header
     assert header[-1] == "mean_end_term" and len(header) == 9
     assert [int(line[0]) for line in lines] == [350, 700]
     assert all(len(line) == len(header) and float(line[-1]) >= 0.0 for line in lines)
+
+
+STRETCHED = replace(TO_GO, lowering_stretch=2.0)
+
+
+def test_a_lowering_stretch_lengthens_only_the_lowering_and_keeps_every_draw():
+    plain, stretched = PropScene(1, "nominal", settings=TO_GO), PropScene(1, "nominal",
+                                                                          settings=STRETCHED)
+    plain.reset(0, SEED)
+    obs = stretched.reset(0, SEED)
+    a, b = plain.tasks[0], stretched.tasks[0]
+    assert b.ramp_down == 2.0 * a.ramp_down
+    assert replace(b, ramp_down=a.ramp_down) == a
+    assert b.length == pytest.approx(a.length + a.ramp_down)
+    assert b.hold_span == a.hold_span
+    lowered = a.hold_span[1]
+    assert b.schedule == pytest.approx((*a.schedule[:3], lowered + 2.0 * a.ramp_down,
+                                        *(t + a.ramp_down for t in a.schedule[4:])))
+    assert np.array_equal(obs[STACKED:], np.array(b.schedule) / TO_GO_SCALE)
+    for t in (a.rest + 0.5 * a.ramp_up, lowered - 0.1):
+        assert b.tilt(t) == a.tilt(t)
+    for u in (0.25, 0.5, 0.75):
+        assert b.tilt(lowered + 2.0 * u * a.ramp_down) == pytest.approx(
+            a.tilt(lowered + u * a.ramp_down))
+    assert b.tilt(lowered + 2.0 * a.ramp_down) == pytest.approx(0.0, abs=1e-12)
+    assert b.tilt(lowered + a.ramp_down) > 0.0
+
+
+def test_a_snapshot_restores_under_another_lowering_stretch_but_not_under_other_settings():
+    stretched = PropScene(1, "nominal", settings=STRETCHED)
+    stretched.reset(0, SEED)
+    saved = stretched.snapshot()
+    other = PropScene(1, "nominal", settings=TO_GO)
+    other.reset(0, SEED + 5)
+    other.restore(saved)
+    assert other.tasks[0] == stretched.tasks[0] and other.settings == TO_GO
+    with pytest.raises(ValueError, match="different settings"):
+        PropScene(1, "nominal", settings=replace(STRETCHED, time_to_go=False)).restore(saved)
+
+
+def test_the_turning_task_and_scoring_settings_never_stretch_the_lowering():
+    with pytest.raises(ValueError, match="propping task only"):
+        TurnScene(1, "nominal", settings=replace(TurnSettings(), lowering_stretch=2.0))
+    config = {"scale": 0.3, "smoothing": 0.28, "mode": "residual", "lowering_stretch": 2.0}
+    assert config_settings(config).lowering_stretch == 1.0
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("options, message", [
+    (["--lowering-stretch", "0.5"], "1 or more"),
+    (["--lowering-stretch", "nan"], "1 or more"),
+    (["--task", "turn", "--lowering-stretch", "1.5"], "prop task only")])
+def test_train_refuses_a_lowering_stretch_below_1_or_on_the_turning_task(tmp_path, options,
+                                                                         message):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match=message):
+        main(["train", "--out", str(tmp_path / "run"), *options, "--smoke"])
+
+
+def _trained_stretch(run):
+    with open(run / "checkpoint" / "scenes.pkl", "rb") as f:
+        stretches = {scene["scene"]["settings"].lowering_stretch for scene in pickle.load(f)}
+    config = json.loads((run / "checkpoint" / "config.json").read_text(encoding="utf-8"))
+    return stretches, config.get("lowering_stretch")
+
+
+@pytest.mark.train_extra
+def test_each_run_trains_at_its_own_lowering_stretch_and_scoring_stays_unstretched(tmp_path):
+    from hma.train.__main__ import main
+
+    run, small = tmp_path / "run", ["--procs", "1", "--machines", "1"]
+    rollout = [*small, "--n-steps", "16", "--batch", "16"]
+    main(["train", "--out", str(run), "--lowering-stretch", "2", "--steps", "16", *rollout])
+    assert _trained_stretch(run) == ({2.0}, 2.0)
+    main(["train", "--out", str(run), "--resume", "--lowering-stretch", "1.5", "--steps", "32",
+          *rollout])
+    assert _trained_stretch(run) == ({1.5}, 1.5)
+    main(["score", "--out", str(tmp_path / "score"), "--checkpoint", str(run / "checkpoint"),
+          "--dev-size", "1", *small])
+    rows = list(csv.DictReader(open(tmp_path / "score" / "score_nominal.csv", encoding="utf-8")))
+    assert len(rows) == 2 and rows[0]["controller"] != rows[1]["controller"]
+    assert rows[0]["ramp_down"] == rows[1]["ramp_down"]
+    assert Settings().ramp_down[0] <= float(rows[1]["ramp_down"]) <= Settings().ramp_down[1]
+    main(["train", "--out", str(run), "--resume", "--steps", "48", *rollout])
+    assert _trained_stretch(run) == ({1.0}, None)
+    assert json.loads((run / "checkpoint" / "config.json").read_text(encoding="utf-8"))[
+        "timesteps"] == 48

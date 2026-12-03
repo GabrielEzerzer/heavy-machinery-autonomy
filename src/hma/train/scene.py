@@ -5,6 +5,7 @@ the reward, ends episodes early, and saves and restores everything a replay need
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import mujoco
 import numpy as np
@@ -782,7 +783,8 @@ class PropScene:
                              "and cannot be restored")
         if (snapshot["n"], snapshot["rung"], snapshot["mode"]) != (self.n, self.rung, self.mode):
             raise ValueError("the snapshot is of a different scene")
-        if snapshot["settings"] != self.settings:
+        saved = replace(snapshot["settings"], lowering_stretch=self.settings.lowering_stretch)
+        if saved != self.settings:
             raise ValueError("the snapshot was taken with different settings")
         tasks, machines, grounds, frictions, heights = snapshot["drawn"]
         for index in range(self.n):

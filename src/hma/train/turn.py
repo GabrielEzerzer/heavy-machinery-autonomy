@@ -39,7 +39,8 @@ RECENTRE_CAP = 0.6
 RECENTRE_FLOOR = 0.3
 RECENTRE_PUSH = math.radians(1.0)
 RECENTRE_DONE = math.radians(0.3)
-PROP_ONLY = "time to go and the end term are built for the propping task only"
+PROP_ONLY = ("time to go, the end term and the lowering stretch are built for the propping task "
+             "only")
 TURN_FIELDS = (
     ("track", 2, 1.0, -1.0, 1.0),
     ("yaw_rate", 1, 2.0, -10.0, 10.0),
@@ -111,7 +112,8 @@ class TurnScene(PropScene):
 
     @classmethod
     def bounds(cls, settings: TurnSettings | None = None) -> tuple[np.ndarray, np.ndarray]:
-        if settings is not None and (settings.time_to_go or settings.end_term):
+        if settings is not None and (settings.time_to_go or settings.end_term
+                                     or settings.lowering_stretch != 1.0):
             raise ValueError(PROP_ONLY)
         return cls.obs_low, cls.obs_high
 

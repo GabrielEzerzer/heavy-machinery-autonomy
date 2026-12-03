@@ -12,6 +12,7 @@ import math
 import pickle
 import shutil
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -233,6 +234,11 @@ def train(args) -> None:
     if args.end_term and not args.time_to_go:
         raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
                          "the controller cannot see how far off the end it pays at is")
+    stretch = args.lowering_stretch
+    if not 1.0 <= stretch < math.inf:
+        raise SystemExit(f"--lowering-stretch must be 1 or more, not {stretch:g}")
+    if args.task != "prop" and stretch != 1.0:
+        raise SystemExit("--lowering-stretch is built for the prop task only")
     check_curve(out / "curve.csv", args.end_term)
     if args.n_steps is None:
         args.n_steps = ROLLOUT[args.task]
@@ -241,8 +247,9 @@ def train(args) -> None:
         raise SystemExit("--hold must be 0 or more")
     if args.spread is None:
         args.spread = COMMAND_NOISE / args.scale if args.mode == "residual" else SPREAD[args.mode]
-    envs = ProcVecEnv(args.procs, args.machines, args.rung, args.mode, args.seed,
-                      config_settings(vars(args), args.task), args.task)
+    settings = replace(config_settings(vars(args), args.task), lowering_stretch=stretch)
+    envs = ProcVecEnv(args.procs, args.machines, args.rung, args.mode, args.seed, settings,
+                      args.task)
     print(f"workers: {envs.pids}", flush=True)
     try:
         if resume:
@@ -259,7 +266,8 @@ def train(args) -> None:
 
         def save() -> None:
             save_checkpoint(checkpoint, model, venv, envs,
-                            {key: getattr(args, key) for key in CONFIG})
+                            {**{key: getattr(args, key) for key in CONFIG},
+                             **({"lowering_stretch": stretch} if stretch != 1.0 else {})})
 
         seconds = args.minutes * 60.0 if args.minutes else None
         learn(model, args.steps, _curve_callback(out, seconds, args.every, save, args.end_term),
@@ -420,6 +428,10 @@ def main(argv: list[str] | None = None) -> None:
     train_args.add_argument("--end-term", action="store_true",
                             help="prop: pay a reward at the scheduled end from the pass rule's "
                                  "conditions and make that end terminal")
+    train_args.add_argument("--lowering-stretch", type=float, default=1.0, metavar="X",
+                            help="prop: multiply the drawn lowering time of every training "
+                                 "episode by X (1 or more); applies to this run only, also on "
+                                 "--resume; score and play never stretch")
     train_args.add_argument("--resume", action="store_true",
                             help="continue from --out; --steps stays the total")
     score_args = commands.choices["score"]

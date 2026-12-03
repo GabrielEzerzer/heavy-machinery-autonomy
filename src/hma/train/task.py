@@ -5,7 +5,7 @@ about their rear wheel to give the reference tilt, held down through the wait, t
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -67,6 +67,7 @@ class Settings:
     end_term: bool = False
     end_bonus: float = 20.0
     end_margin: float = 2.0
+    lowering_stretch: float = 1.0
 
     @property
     def longest(self) -> float:
@@ -186,7 +187,9 @@ def draw_task(seed: int, settings: Settings, pivot: tuple[float, float, float],
         )
         if reachable(PropPath(task, pivot), period) and reachable(
                 PropPath(task, pivot, ground), period):
-            return task
+            if settings.lowering_stretch == 1.0:
+                return task
+            return replace(task, ramp_down=task.ramp_down * settings.lowering_stretch)
     raise ValueError(f"no reachable propping task found for seed {seed}")
 
 
