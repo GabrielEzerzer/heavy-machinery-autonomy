@@ -286,3 +286,23 @@ def test_the_curve_logs_the_end_term_in_its_own_column_only_when_it_is_on(tmp_pa
     assert header[8:] == (["mean_end_term"] if end_term else [])
     assert float(row[3]) == 190.0
     assert row[8:] == (["28.0"] if end_term else [])
+
+
+@pytest.mark.train_extra
+def test_a_checkpoint_with_both_options_scores_and_resumes_with_one_curve_header(tmp_path):
+    from hma.train.__main__ import main
+
+    run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
+    main(["train", "--out", str(run), "--time-to-go", "--end-term", "--steps", "350",
+          "--batch", "70", *rollout])
+    config = json.loads((run / "checkpoint" / "config.json").read_text(encoding="utf-8"))
+    assert config["time_to_go"] and config["end_term"]
+    main(["score", "--out", str(tmp_path / "score"), "--checkpoint", str(run / "checkpoint"),
+          "--dev-size", "1", *rollout])
+    rows = list(csv.DictReader(open(tmp_path / "score" / "score_nominal.csv", encoding="utf-8")))
+    assert len(rows) == 2 and rows[0]["controller"] != rows[1]["controller"]
+    main(["train", "--out", str(run), "--resume", "--steps", "700", *rollout])
+    header, *lines = list(csv.reader(open(run / "curve.csv", encoding="utf-8")))
+    assert header[-1] == "mean_end_term" and len(header) == 9
+    assert [int(line[0]) for line in lines] == [350, 700]
+    assert all(len(line) == len(header) and float(line[-1]) >= 0.0 for line in lines)
