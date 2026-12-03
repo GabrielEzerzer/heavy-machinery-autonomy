@@ -105,6 +105,22 @@ def test_tables_after_the_first_held_out_seeds_name_their_range(tmp_path):
     assert "Held-out seeds" not in plain.read_text(encoding="utf-8")
 
 
+def test_the_range_line_moves_the_rows_down_clear_of_it(tmp_path):
+    def heights(name, seeds):
+        out = tmp_path / f"{name}.svg"
+        main(["chart", str(table(tmp_path / f"{name}.csv", {"baseline": 1, "policy": 6},
+                                 seeds=seeds)), "--out", str(out)])
+        return {t.text: float(t.get("y")) for t in ET.parse(out).getroot().iter(f"{SVG}text")}
+
+    plain, moved = heights("plain", None), heights("moved", offset(500))
+    label, axis = "Prop, drawn machines, level ground", "100%"
+    span = "Held-out seeds 20,000,500 to 20,000,509, after the first 500."
+    assert moved[label] - plain[label] == moved[axis] - plain[axis] == 48
+    assert moved[label] - 38 > moved[span] > plain["Each controller scored once on each run. "
+                                                   "The baseline has no stability aid. "
+                                                   "Black lines: 95% interval."]
+
+
 def test_tables_over_different_held_out_ranges_share_no_chart(tmp_path):
     early = table(tmp_path / "a.csv", {"baseline": 1, "policy": 1})
     late = table(tmp_path / "b.csv", {"baseline": 1, "policy": 1}, seeds=offset(500))

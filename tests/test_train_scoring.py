@@ -319,6 +319,7 @@ def test_held_out_seeds_can_start_after_the_first_ones():
 
 @pytest.mark.parametrize("extra, message", [
     (["--held-out-from", "5"], "not allowed without argument --held-out"),
+    (["--held-out-from", "0"], "not allowed without argument --held-out"),
     (["--held-out-from", "5", "--dev-size", "4"], "not allowed without argument --held-out"),
     (["--held-out-from", "5", "--smoke"], "not allowed with argument --smoke"),
     (["--held-out", "4", "--held-out-from", "5", "--smoke"], "not allowed with argument --smoke"),
