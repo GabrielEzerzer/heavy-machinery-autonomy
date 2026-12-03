@@ -6,6 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from hma.machine import machine_prefix
 from hma.train.evaluate import read_config
 from hma.train.scene import EVENTS, HISTORY, TO_GO_SCALE, PropScene, conditions, end_reward
 from hma.train.task import DEV_BASE, Settings, TurnSettings
@@ -82,11 +83,34 @@ def test_a_restored_environment_hands_back_the_time_to_go_it_was_saved_with():
         assert np.allclose(restored[i, STACKED:], expected_to_go(env.scene.tasks[i], 12))
 
 
-def test_the_turning_task_refuses_both_options():
+def test_the_turning_task_refuses_both_options(tmp_path):
     both = {"time_to_go": True, "end_term": True}
     for options in ({"time_to_go": True}, {"end_term": True}, both):
         with pytest.raises(ValueError, match="propping task only"):
             TurnScene(1, "nominal", settings=replace(TurnSettings(), **options))
+        with pytest.raises(ValueError, match="propping task only"):
+            TurnScene.bounds(replace(TurnSettings(), **options))
+        config = {"task": "turn", "scale": 0.3, "mode": "residual", **options}
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="propping task only"):
+            read_config(tmp_path)
+
+
+@pytest.mark.train_extra
+def test_no_observation_space_is_described_for_the_turning_task_with_time_to_go():
+    from hma.train.vec import spaces_for
+
+    with pytest.raises(ValueError, match="propping task only"):
+        spaces_for("turn", replace(TurnSettings(), time_to_go=True))
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("options", [["--time-to-go"], ["--time-to-go", "--end-term"]])
+def test_train_refuses_the_options_on_the_turning_task(tmp_path, options):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="prop task only"):
+        main(["train", "--out", str(tmp_path / "run"), "--task", "turn", *options, "--smoke"])
 
 
 def test_the_end_term_without_time_to_go_is_refused_by_the_scene_and_in_a_checkpoint(tmp_path):
@@ -173,6 +197,35 @@ def test_no_condition_moves_the_end_term_by_more_than_its_margin_weight():
         spread = (end_reward(END, {**base, **failing, field: best[field]})
                   - end_reward(END, {**base, **failing, field: worst[field]}))
         assert spread == pytest.approx(END.end_margin)
+
+
+def test_an_early_end_and_a_cut_short_episode_earn_nothing_from_the_end_term():
+    clean = {"cause": None, "hold_share": 1.0, "landing": 0.0, "bucket_down": False,
+             "front_down": True, "front_carried": 1.0, "front_speed": 0.0}
+    assert end_reward(END, clean) == END.end_bonus + 6 * END.end_margin
+    assert end_reward(END, {**clean, "cause": "tilt"}) == 0.0
+    assert end_reward(END, {**clean, "cut_short": True}) == 0.0
+
+    early = PropScene(1, "nominal", mode="direct", settings=END)
+    early.reset(0, DEV_BASE)
+    done = [False]
+    while not done[0]:
+        _, reward, done, info = early.step(np.array([[0.0, 1.0, 0.0, 0.0]]))
+    assert info[0]["cause"] == "tilt" and reward[0] == 0.0 and info[0]["end_term"] == 0.0
+    assert not info[0]["truncated"]
+
+    scene = PropScene(3, "nominal", settings=END)
+    for i in range(3):
+        scene.reset(i, SEED + i)
+    for _ in range(2):
+        scene.step(np.zeros((3, 4)))
+    scene.data.xfrc_applied[scene.model.body(machine_prefix(1) + "bucket").id, 2] = 1e30
+    _, reward, done, info = scene.step(np.zeros((3, 4)))
+    assert done.all() and np.all(reward == 0.0)
+    assert info[1]["cause"] == "unstable" and not info[1]["truncated"]
+    for i in (0, 2):
+        assert info[i]["cut_short"] and info[i]["truncated"]
+    assert [i["end_term"] for i in info] == [0.0, 0.0, 0.0]
 
 
 @pytest.mark.train_extra

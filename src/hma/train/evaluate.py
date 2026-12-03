@@ -25,7 +25,7 @@ from hma.train.task import (
     TurnTask,
     training_seed,
 )
-from hma.train.turn import TASKS, TurnScene
+from hma.train.turn import PROP_ONLY, TASKS, TurnScene
 
 DRAWN = ("target", "ramp_up", "hold", "ramp_down", "prop_x", "pitch", "friction", "slope",
          "grade_along", "grade_across", "features", "press_height", "delay", "lag", "deadband",
@@ -67,6 +67,9 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 def read_config(path: Path) -> dict:
     config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
+    if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]):
+        raise ValueError(f"{path} holds time to go or the end term for the {config['task']} "
+                         f"task; {PROP_ONLY}")
     if config["end_term"] and not config["time_to_go"]:
         raise ValueError(f"{path} holds the end term without time to go; {END_ALONE}")
     return config
