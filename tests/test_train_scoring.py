@@ -113,6 +113,20 @@ def test_a_solver_failure_ends_only_its_own_machine_and_cuts_the_rest_short(kind
         assert info[i]["front_speed"] == speed[i]
 
 
+def test_a_solver_failure_hands_back_the_time_to_go_from_before_it_with_the_frames():
+    scene = PropScene(3, "nominal", settings=replace(Settings(), time_to_go=True))
+    for i in range(3):
+        scene.reset(i, SEED + i)
+    for _ in range(2):
+        obs = scene.step(np.zeros((3, 4)))[0]
+    scene.data.xfrc_applied[scene.model.body(machine_prefix(1) + "bucket").id, 2] = 1e30
+    after, _, done, info = scene.step(np.zeros((3, 4)))
+    assert done.all() and info[1]["cause"] == "unstable"
+    assert info[0]["cut_short"] and info[2]["cut_short"]
+    assert after.shape[1] == HISTORY * scene.frame + 6
+    assert np.array_equal(after, obs)
+
+
 def test_a_machine_that_goes_non_finite_without_a_warning_ends_alone_and_keeps_a_finite_view():
     scenes = [PropScene(3, "nominal") for _ in range(2)]
     for scene in scenes:

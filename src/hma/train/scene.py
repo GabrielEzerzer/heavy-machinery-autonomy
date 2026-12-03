@@ -151,6 +151,8 @@ def conditions(s: Settings, info: dict) -> list[tuple[str, bool, float]]:
 
 
 def end_reward(s: Settings, info: dict) -> float:
+    if info["cause"] is not None or info.get("cut_short", False):
+        return 0.0
     checks = conditions(s, info)[1:]
     passed = all(ok for _, ok, _ in checks)
     return (s.end_bonus * passed
@@ -443,15 +445,15 @@ class PropScene:
         self.history[index] = frame
         return self.observation(index)
 
-    def time_to_go(self, index: int) -> np.ndarray:
-        t = self.k[index] * self.period
+    def time_to_go(self, index: int, back: int = 0) -> np.ndarray:
+        t = (self.k[index] - back) * self.period
         return np.maximum(np.array(self.tasks[index].schedule) - t, 0.0) / TO_GO_SCALE
 
-    def observation(self, index: int) -> np.ndarray:
+    def observation(self, index: int, back: int = 0) -> np.ndarray:
         stacked = self.history[index].ravel().copy()
         if not self.settings.time_to_go:
             return stacked
-        return np.concatenate([stacked, self.time_to_go(index)])
+        return np.concatenate([stacked, self.time_to_go(index, back)])
 
     def _sensed_tilt(self, index: int, swing: float, rng: np.random.Generator) -> np.ndarray:
         base_up = _turn(self.up[index][None], np.array([swing]))
@@ -661,11 +663,12 @@ class PropScene:
             gyro = gyro_sum[i] / self.steps + rng.uniform(-1.0, 1.0, 3) * GYRO_NOISE * on
             accel = accel_sum[i] / self.steps + rng.uniform(-1.0, 1.0, 3) * ACCEL_NOISE * on
             tilt = self._sensed_tilt(i, sensed.positions[i, SWING], rng)
-            if not (cut[i] or failed[i]):
+            stale = bool(cut[i] or failed[i])
+            if not stale:
                 self._sense(i, sensed, gyro)
                 self.history[i, :-1] = self.history[i, 1:]
                 self.history[i, -1] = self._frame(i, sensed, gyro, accel, tilt)
-            obs[i] = self.observation(i)
+            obs[i] = self.observation(i, int(stale))
             end = self.k[i] * self.period >= self.tasks[i].length - 1e-9
             if causes[i] is not None or cut[i]:
                 earned[i] = 0.0
@@ -680,7 +683,7 @@ class PropScene:
                 infos[i]["truncated"] = causes[i] is None and (bool(cut[i]) or not s.end_term)
                 infos[i]["cut_short"] = bool(cut[i])
                 if s.end_term:
-                    term = end_reward(s, infos[i]) if causes[i] is None and not cut[i] else 0.0
+                    term = end_reward(s, infos[i])
                     infos[i]["end_term"] = term
                     earned[i] += term
         return obs, earned, terminated, infos
