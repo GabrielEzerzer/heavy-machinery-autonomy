@@ -299,6 +299,16 @@ def test_the_curve_logs_the_end_term_in_its_own_column_only_when_it_is_on(tmp_pa
 
 
 @pytest.mark.train_extra
+def test_an_empty_curve_file_gets_its_header(tmp_path):
+    from hma.train.__main__ import _curve_callback, curve_header
+
+    (tmp_path / "curve.csv").write_bytes(b"")
+    curve = _curve_callback(tmp_path, None, 0, lambda: None, True)
+    curve.file.close()
+    assert list(csv.reader(open(tmp_path / "curve.csv", encoding="utf-8"))) == [curve_header(True)]
+
+
+@pytest.mark.train_extra
 def test_a_checkpoint_with_both_options_scores_and_resumes_with_one_curve_header(tmp_path):
     from hma.train.__main__ import main
 

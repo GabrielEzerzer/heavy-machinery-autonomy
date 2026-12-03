@@ -69,7 +69,7 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save, end_term
             self.collect = 0.0
             self.mark = self.start
             path = out / "curve.csv"
-            fresh = not path.exists()
+            fresh = not path.exists() or path.stat().st_size == 0
             self.file = open(path, "a", newline="", encoding="utf-8")
             self.writer = csv.writer(self.file)
             if fresh:
