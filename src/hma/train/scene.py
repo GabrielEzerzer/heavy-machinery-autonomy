@@ -67,8 +67,8 @@ TO_GO_SCALE = 10.0
 EPISODE_ARRAYS = ("k", "steps_total", "stance", "est0", "sent", "smooth", "history", "up",
                   "v_prev", "gyro_bias", "accel_bias", "imu_on", "tip_prev", "apart", "front_prev",
                   "corner_prev", "touched", "rest_load", "rest_count", "landing", "recent",
-                  "end_load", "end_steps", "in_band", "hold_steps", "err_total", "done",
-                  "active")
+                  "end_load", "end_steps", "in_band", "hold_steps", "err_total", "settled",
+                  "done", "active")
 
 
 def _matrices(quat: np.ndarray) -> np.ndarray:
@@ -121,6 +121,8 @@ def reward(s: Settings, error, change, roll, slide, landing, shortfall) -> np.nd
 TURN_ONLY = "holding the heading after the turn is built for the turning task only"
 END_ALONE = ("the end term needs time to go in the observation: without it the controller cannot "
              "see how far off the end it pays at is")
+SETTLE_ALONE = ("settle pay moves part of the end term to the end of the hold, so it needs the end "
+                "term")
 
 
 def _margin(inside: float, scale_in: float, scale_out: float) -> float:
@@ -130,14 +132,17 @@ def _margin(inside: float, scale_in: float, scale_out: float) -> float:
     return float(np.clip(inside / scale, -1.0, 1.0))
 
 
+def _hold(s: Settings, share: float) -> tuple[bool, float]:
+    return share >= s.hold_share, _margin(share - s.hold_share, 1.0 - s.hold_share, s.hold_share)
+
+
 def conditions(s: Settings, info: dict) -> list[tuple[str, bool, float]]:
     share, landing = info["hold_share"], info["landing"]
     carried, speed = info["front_carried"], info["front_speed"]
     return [
         (f"early end: {info['cause']}", info["cause"] is None,
          1.0 if info["cause"] is None else -1.0),
-        (f"hold share in band under {s.hold_share:.2f}", share >= s.hold_share,
-         _margin(share - s.hold_share, 1.0 - s.hold_share, s.hold_share)),
+        (f"hold share in band under {s.hold_share:.2f}", *_hold(s, share)),
         (f"a landing at {s.landing} m/s or faster", landing < s.landing,
          _margin(s.landing - landing, s.landing, s.landing)),
         ("bucket on the ground at the end", not info["bucket_down"],
@@ -151,13 +156,22 @@ def conditions(s: Settings, info: dict) -> list[tuple[str, bool, float]]:
     ]
 
 
-def end_reward(s: Settings, info: dict) -> float:
-    if info["cause"] is not None or info.get("cut_short", False):
+def end_reward(s: Settings, info: dict, paid: float = 0.0) -> float:
+    if info.get("cut_short", False):
         return 0.0
-    checks = conditions(s, info)[1:]
-    passed = all(ok for _, ok, _ in checks)
-    return (s.end_bonus * passed
-            + s.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
+    if info["cause"] is not None:
+        whole = 0.0
+    else:
+        checks = conditions(s, info)[1:]
+        passed = all(ok for _, ok, _ in checks)
+        whole = (s.end_bonus * passed
+                 + s.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
+    return whole - paid if s.settle_pay else whole
+
+
+def hold_reward(s: Settings, share: float) -> float:
+    ok, margin = _hold(s, share)
+    return s.end_bonus / 2.0 * ok + s.end_margin * (1.0 + margin) / 2.0
 
 
 def warm_compiled_step() -> None:
@@ -198,6 +212,8 @@ class PropScene:
                              f"{self.settings.smoothing}")
         if self.settings.end_term and not self.settings.time_to_go:
             raise ValueError(END_ALONE)
+        if self.settings.settle_pay and not self.settings.end_term:
+            raise ValueError(SETTLE_ALONE)
         self.obs_size = len(self.bounds(self.settings)[0])
         model = load_scene(n)
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_WARMSTART)
@@ -295,6 +311,7 @@ class PropScene:
         self.in_band = np.zeros(n, np.intp)
         self.hold_steps = np.zeros(n, np.intp)
         self.err_total = np.zeros(n)
+        self.settled = np.zeros(n)
         self.done = np.zeros(n, bool)
         self.active = np.zeros(n, bool)
         self._bad = [(self.data.warning[int(getattr(mujoco.mjtWarning, name))], owners)
@@ -433,6 +450,7 @@ class PropScene:
         self.in_band[index] = 0
         self.hold_steps[index] = 0
         self.err_total[index] = 0.0
+        self.settled[index] = 0.0
         self.done[index] = False
         self.active[index] = True
         self._begin(index)
@@ -675,6 +693,10 @@ class PropScene:
             end = self.k[i] * self.period >= self.tasks[i].length - 1e-9
             if causes[i] is not None or cut[i]:
                 earned[i] = 0.0
+            elif (s.settle_pay and self.hold_over(i, self.k[i])
+                  and not self.hold_over(i, self.k[i] - 1)):
+                self.settled[i] = hold_reward(s, self.hold_share(i))
+                earned[i] += self.settled[i]
             if causes[i] is not None or cut[i] or end:
                 terminated[i] = True
                 self.done[i] = True
@@ -686,10 +708,17 @@ class PropScene:
                 infos[i]["truncated"] = causes[i] is None and (bool(cut[i]) or not s.end_term)
                 infos[i]["cut_short"] = bool(cut[i])
                 if s.end_term:
-                    term = end_reward(s, infos[i])
-                    infos[i]["end_term"] = term
+                    paid = float(self.settled[i])
+                    term = end_reward(s, infos[i], paid)
+                    infos[i]["end_term"] = term + paid if s.settle_pay else term
                     earned[i] += term
         return obs, earned, terminated, infos
+
+    def hold_share(self, index: int) -> float:
+        return float(self.in_band[index] / max(int(self.hold_steps[index]), 1))
+
+    def hold_over(self, index: int, k: int) -> bool:
+        return bool((k * self.steps + 1) * self.dt >= self.tasks[index].hold_span[1])
 
     def _begin(self, index: int) -> None:
         pass
@@ -717,9 +746,8 @@ class PropScene:
 
     def outcome(self, index: int, cause: str | None, final_tilt: float, carried: float,
                 speed: float, bucket_down: bool, front_down: bool) -> dict:
-        share = self.in_band[index] / max(int(self.hold_steps[index]), 1)
         info = {"seed": self.seeds[index], "cause": cause, "passed": False,
-                "hold_share": float(share), "landing": float(self.landing[index]),
+                "hold_share": self.hold_share(index), "landing": float(self.landing[index]),
                 "bucket_down": bucket_down, "front_down": front_down,
                 "final_tilt": float(final_tilt), "front_carried": carried, "front_speed": speed,
                 "tilt_error": float(self.err_total[index] / max(int(self.steps_total[index]), 1)),

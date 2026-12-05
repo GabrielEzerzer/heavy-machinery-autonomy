@@ -8,7 +8,15 @@ import pytest
 
 from hma.machine import machine_prefix
 from hma.train.evaluate import config_settings, read_config
-from hma.train.scene import EVENTS, HISTORY, TO_GO_SCALE, PropScene, conditions, end_reward
+from hma.train.scene import (
+    EVENTS,
+    HISTORY,
+    TO_GO_SCALE,
+    PropScene,
+    conditions,
+    end_reward,
+    hold_reward,
+)
 from hma.train.task import DEV_BASE, Settings, TurnSettings
 from hma.train.turn import ACTIONS, TurnScene
 
@@ -16,6 +24,7 @@ SEED = DEV_BASE + 3
 STACKED = HISTORY * PropScene.frame
 TO_GO = replace(Settings(), time_to_go=True)
 END = replace(Settings(), time_to_go=True, end_term=True)
+SETTLE = replace(END, settle_pay=True)
 HOLD = replace(TurnSettings(), hold_heading=True)
 
 
@@ -84,9 +93,9 @@ def test_a_restored_environment_hands_back_the_time_to_go_it_was_saved_with():
         assert np.allclose(restored[i, STACKED:], expected_to_go(env.scene.tasks[i], 12))
 
 
-def test_the_turning_task_refuses_both_options(tmp_path):
-    both = {"time_to_go": True, "end_term": True}
-    for options in ({"time_to_go": True}, {"end_term": True}, both):
+def test_the_turning_task_refuses_the_options(tmp_path):
+    every = {"time_to_go": True, "end_term": True, "settle_pay": True}
+    for options in ({"time_to_go": True}, {"end_term": True}, {"settle_pay": True}, every):
         with pytest.raises(ValueError, match="propping task only"):
             TurnScene(1, "nominal", settings=replace(TurnSettings(), **options))
         with pytest.raises(ValueError, match="propping task only"):
@@ -132,6 +141,31 @@ def test_train_refuses_the_end_term_without_time_to_go(tmp_path):
 
     with pytest.raises(SystemExit, match="--end-term needs --time-to-go"):
         main(["train", "--out", str(tmp_path / "run"), "--end-term", "--smoke"])
+
+
+def test_settle_pay_without_the_end_term_is_refused_by_the_scene_and_in_a_checkpoint(tmp_path):
+    with pytest.raises(ValueError, match="needs the end term"):
+        PropScene(1, "nominal", settings=replace(TO_GO, settle_pay=True))
+    config = {"scale": 0.3, "mode": "residual", "time_to_go": True, "end_term": False,
+              "settle_pay": True}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="settle pay without the end term"):
+        read_config(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({**config, "end_term": True}),
+                                          encoding="utf-8")
+    assert config_settings(read_config(tmp_path)).settle_pay
+    del config["settle_pay"]
+    (tmp_path / "config.json").write_text(json.dumps({**config, "end_term": True}),
+                                          encoding="utf-8")
+    assert not config_settings(read_config(tmp_path)).settle_pay
+
+
+@pytest.mark.train_extra
+def test_train_refuses_settle_pay_without_the_end_term(tmp_path):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="--settle-pay needs --end-term"):
+        main(["train", "--out", str(tmp_path / "run"), "--time-to-go", "--settle-pay", "--smoke"])
 
 
 @pytest.mark.train_extra
@@ -181,6 +215,84 @@ def test_every_passing_episode_earns_more_from_the_end_term_than_every_failing_o
     assert passing and failing
     assert min(passing) > max(failing)
     assert min(passing) >= END.end_bonus
+
+
+def test_settle_pay_splits_the_end_term_of_every_outcome_into_two_payments_with_the_same_sum():
+    kinds = set()
+    for s, info in _outcomes():
+        held = info["hold_share"] >= s.hold_share
+        hold = hold_reward(SETTLE, info["hold_share"])
+        split = hold + end_reward(SETTLE, info, hold)
+        assert split == pytest.approx(end_reward(END, info), abs=1e-12)
+        assert hold + end_reward(SETTLE, {**info, "cause": "tilt"}, hold) == 0.0
+        assert end_reward(SETTLE, {**info, "cut_short": True}, hold) == 0.0
+        for ended in ({"cause": "tilt"}, {"cut_short": True}):
+            assert end_reward(SETTLE, {**info, **ended}) == 0.0
+        kinds.add((info["passed"], held))
+    assert kinds == {(True, True), (False, True), (False, False)}
+    clean = {"cause": None, "hold_share": 1.0, "landing": 0.0, "bucket_down": False,
+             "front_down": True, "front_carried": 1.0, "front_speed": 0.0}
+    hold = hold_reward(SETTLE, 1.0)
+    assert hold == SETTLE.end_bonus / 2.0 + SETTLE.end_margin
+    assert end_reward(SETTLE, clean, hold) == SETTLE.end_bonus / 2.0 + 5 * SETTLE.end_margin
+
+
+def test_settle_pay_takes_the_hold_part_back_from_an_early_end_but_not_from_a_cut_short_one():
+    scene = PropScene(2, "nominal", settings=SETTLE)
+    for i, seed in enumerate((DEV_BASE + 6, DEV_BASE + 5)):
+        scene.reset(i, seed)
+    while not all(scene.hold_over(i, scene.k[i]) for i in range(2)):
+        _, reward, done, _ = scene.step(np.zeros((2, 4)))
+        assert not done.any()
+    paid = scene.settled.copy()
+    assert np.array_equal(paid, [hold_reward(SETTLE, scene.hold_share(i)) for i in range(2)])
+    assert paid.min() > 0.0
+    scene.data.xfrc_applied[scene.model.body(machine_prefix(0) + "bucket").id, 2] = 1e30
+    _, reward, done, info = scene.step(np.zeros((2, 4)))
+    assert done.all()
+    assert info[0]["cause"] == "unstable" and info[1]["cut_short"]
+    assert reward[0] == -paid[0] and reward[1] == 0.0
+    assert [i["end_term"] for i in info] == [0.0, paid[1]]
+
+    scene.data.xfrc_applied[:] = 0.0
+    for i, seed in enumerate((DEV_BASE + 6, DEV_BASE + 5)):
+        scene.reset(i, seed)
+    for _ in range(2):
+        scene.step(np.zeros((2, 4)))
+    assert not scene.hold_over(0, scene.k[0])
+    scene.data.xfrc_applied[scene.model.body(machine_prefix(0) + "bucket").id, 2] = 1e30
+    _, reward, done, info = scene.step(np.zeros((2, 4)))
+    assert done.all() and info[0]["cause"] == "unstable"
+    assert reward[0] == 0.0 and info[0]["end_term"] == 0.0
+
+
+def _run_out(scene, seeds):
+    rewards, ends = [], {}
+    while len(ends) < scene.n:
+        _, reward, done, info = scene.step(np.zeros((scene.n, 4)))
+        rewards.append(reward)
+        for i in np.flatnonzero(done):
+            ends.setdefault(int(i), info[i]["end_term"])
+            scene.reset(int(i), seeds[i])
+    return np.array(rewards), ends
+
+
+def test_settle_pay_survives_a_snapshot_taken_after_the_hold_payment():
+    seeds = (DEV_BASE + 6, DEV_BASE + 5)
+    scene = PropScene(2, "nominal", settings=SETTLE)
+    for i, seed in enumerate(seeds):
+        scene.reset(i, seed)
+    while not all(scene.hold_over(i, scene.k[i]) for i in range(2)):
+        scene.step(np.zeros((2, 4)))
+    assert scene.settled.min() > 0.0
+    saved = scene.snapshot()
+    other = PropScene(2, "nominal", settings=SETTLE)
+    for i in range(2):
+        other.reset(i, SEED + i)
+    other.restore(saved)
+    first, second = _run_out(scene, seeds), _run_out(other, seeds)
+    assert np.array_equal(first[0], second[0])
+    assert first[1] == second[1]
 
 
 @pytest.mark.parametrize("field, near, far", [("hold_share", 0.7, 0.4), ("landing", 0.35, 0.55),
@@ -280,6 +392,53 @@ def test_the_end_term_is_paid_once_at_the_scheduled_end_and_kept_out_of_the_logg
 
 
 @pytest.mark.train_extra
+def test_settle_pay_pays_the_hold_part_once_when_the_hold_ends_and_keeps_it_out_of_the_return():
+    from hma.train.vec import SceneVecEnv
+
+    seeds = [DEV_BASE + 4, DEV_BASE + 6]
+    plain = SceneVecEnv(2, "nominal", "residual", 0, END, seeds=seeds)
+    settle = SceneVecEnv(2, "nominal", "residual", 0, SETTLE, seeds=seeds)
+    assert np.array_equal(plain.reset(), settle.reset())
+    scene, k = settle.scene, [0, 0]
+    paid: dict[int, tuple] = {}
+    finished: dict[int, tuple] = {}
+    while len(finished) < len(seeds):
+        before = scene.hold_steps.copy()
+        for env in (plain, settle):
+            env.step_async(np.zeros((2, 4)))
+        a, ra, da, ia = plain.step_wait()
+        b, rb, db, ib = settle.step_wait()
+        assert np.array_equal(a, b) and np.array_equal(da, db)
+        for i in range(2):
+            if i in finished:
+                continue
+            k[i] += 1
+            if da[i]:
+                finished[i] = (ia[i], ib[i], rb[i] - ra[i])
+            elif scene.hold_over(i, k[i]) and not scene.hold_over(i, k[i] - 1):
+                assert i not in paid and scene.hold_steps[i] > before[i]
+                paid[i] = (rb[i] - ra[i], scene.hold_share(i), int(scene.hold_steps[i]))
+            else:
+                assert ra[i] == rb[i]
+                if i in paid:
+                    assert int(scene.hold_steps[i]) == paid[i][2]
+    verdicts = set()
+    for i, (scored, info, last) in finished.items():
+        gap, share, _ = paid[i]
+        assert info["cause"] is None and info["hold_share"] == share
+        hold = hold_reward(SETTLE, share)
+        rest = end_reward(SETTLE, info, hold)
+        assert gap == pytest.approx(hold, abs=1e-4)
+        assert last == pytest.approx(rest - end_reward(END, info), abs=1e-4)
+        assert info["end_term"] == pytest.approx(hold + rest, abs=1e-12)
+        assert info["end_term"] == pytest.approx(scored["end_term"], abs=1e-12)
+        assert info["episode"]["r"] == pytest.approx(scored["episode"]["r"], abs=1e-9)
+        assert info["episode"]["l"] == scored["episode"]["l"] == k[i]
+        verdicts.add(info["passed"])
+    assert verdicts == {True, False}
+
+
+@pytest.mark.train_extra
 @pytest.mark.parametrize("end_term", [False, True])
 def test_the_curve_logs_the_end_term_in_its_own_column_only_when_it_is_on(tmp_path, end_term):
     from hma.train.__main__ import _curve_callback
@@ -314,10 +473,10 @@ def test_a_checkpoint_with_both_options_scores_and_resumes_with_one_curve_header
     from hma.train.__main__ import main
 
     run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
-    main(["train", "--out", str(run), "--time-to-go", "--end-term", "--steps", "350",
-          "--batch", "70", *rollout])
+    main(["train", "--out", str(run), "--time-to-go", "--end-term", "--settle-pay", "--steps",
+          "350", "--batch", "70", *rollout])
     config = json.loads((run / "checkpoint" / "config.json").read_text(encoding="utf-8"))
-    assert config["time_to_go"] and config["end_term"]
+    assert config["time_to_go"] and config["end_term"] and config["settle_pay"]
     main(["score", "--out", str(tmp_path / "score"), "--checkpoint", str(run / "checkpoint"),
           "--dev-size", "1", *rollout])
     rows = list(csv.DictReader(open(tmp_path / "score" / "score_nominal.csv", encoding="utf-8")))

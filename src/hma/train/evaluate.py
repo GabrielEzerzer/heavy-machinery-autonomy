@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from hma.train.scene import END_ALONE, TURN_ONLY, PropScene, warm_compiled_step
+from hma.train.scene import END_ALONE, SETTLE_ALONE, TURN_ONLY, PropScene, warm_compiled_step
 from hma.train.task import (
     DEV_BASE,
     HELD_OUT_BASE,
@@ -66,15 +66,18 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 
 def read_config(path: Path) -> dict:
     config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
-              "hold_heading": False,
+              "settle_pay": False, "hold_heading": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
-    if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]):
-        raise ValueError(f"{path} holds time to go or the end term for the {config['task']} "
-                         f"task; {PROP_ONLY}")
+    if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]
+                                                     or config["settle_pay"]):
+        raise ValueError(f"{path} holds time to go, the end term or settle pay for the "
+                         f"{config['task']} task; {PROP_ONLY}")
     if (config.get("task") or "prop") == "prop" and config["hold_heading"]:
         raise ValueError(f"{path} holds the held heading for the propping task; {TURN_ONLY}")
     if config["end_term"] and not config["time_to_go"]:
         raise ValueError(f"{path} holds the end term without time to go; {END_ALONE}")
+    if config["settle_pay"] and not config["end_term"]:
+        raise ValueError(f"{path} holds settle pay without the end term; {SETTLE_ALONE}")
     return config
 
 
@@ -82,6 +85,7 @@ def config_settings(config: dict, task: str = "prop") -> Settings:
     return TASKS[task].settings_type(scale=config["scale"], smoothing=config["smoothing"],
                                      time_to_go=bool(config.get("time_to_go")),
                                      end_term=bool(config.get("end_term")),
+                                     settle_pay=bool(config.get("settle_pay")),
                                      hold_heading=bool(config.get("hold_heading")))
 
 

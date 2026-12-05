@@ -65,6 +65,7 @@ class Settings:
     smoothing: float = 0.28
     time_to_go: bool = False
     end_term: bool = False
+    settle_pay: bool = False
     hold_heading: bool = False
     end_bonus: float = 20.0
     end_margin: float = 2.0
