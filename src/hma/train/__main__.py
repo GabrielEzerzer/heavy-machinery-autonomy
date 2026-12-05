@@ -117,7 +117,8 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save, end_term
 
 
 def build_model(venv, n_steps: int, seed: int, spread: float, batch: int | None = None,
-                hold: int = 0, gamma: float = EGLI_HUTTER["gamma"]):
+                hold: int = 0, gamma: float = EGLI_HUTTER["gamma"],
+                learning_rate: float = EGLI_HUTTER["learning_rate"]):
     from stable_baselines3 import PPO
 
     batch = batch or max(venv.num_envs * n_steps // MINI_BATCHES, 8)
@@ -125,7 +126,8 @@ def build_model(venv, n_steps: int, seed: int, spread: float, batch: int | None 
     return PPO("MlpPolicy", venv, n_steps=n_steps, batch_size=batch, **held,
                policy_kwargs={"net_arch": {"pi": NET, "vf": NET},
                               "log_std_init": math.log(spread)},
-               seed=seed, device="cpu", verbose=0, **{**EGLI_HUTTER, "gamma": gamma})
+               seed=seed, device="cpu", verbose=0,
+               **{**EGLI_HUTTER, "gamma": gamma, "learning_rate": learning_rate})
 
 
 def save_checkpoint(checkpoint: Path, model, venv, envs, config: dict) -> None:
@@ -183,13 +185,13 @@ def trim_curve(path: Path, timesteps: int) -> None:
         csv.writer(f).writerows(kept)
 
 
-def load_checkpoint(path: Path, envs):
+def load_checkpoint(path: Path, envs, learning_rate: float = EGLI_HUTTER["learning_rate"]):
     from stable_baselines3 import PPO
 
     with open(path / "normalize.pkl", "rb") as f:
         venv = pickle.load(f)
     venv.set_venv(envs)
-    model = PPO.load(path / "model.zip", env=venv, device="cpu")
+    model = PPO.load(path / "model.zip", env=venv, device="cpu", learning_rate=learning_rate)
     model.set_random_seed(resume_seed(model.seed, model.num_timesteps))
     with open(path / "scenes.pkl", "rb") as f:
         saved = pickle.load(f)
@@ -259,6 +261,8 @@ def train(args) -> None:
     args.hold = args.hold or 0
     if args.hold < 0:
         raise SystemExit("--hold must be 0 or more")
+    if not 0.0 < args.lr < math.inf:
+        raise SystemExit("--lr must be a finite number above 0")
     if args.spread is None:
         args.spread = COMMAND_NOISE / args.scale if args.mode == "residual" else SPREAD[args.mode]
     envs = ProcVecEnv(args.procs, args.machines, args.rung, args.mode, args.seed,
@@ -266,13 +270,13 @@ def train(args) -> None:
     print(f"workers: {envs.pids}", flush=True)
     try:
         if resume:
-            model, venv, _ = load_checkpoint(found, envs)
+            model, venv, _ = load_checkpoint(found, envs, args.lr)
             trim_curve(out / "curve.csv", config["timesteps"])
         else:
             venv = VecNormalize(envs, norm_obs=True, norm_reward=False,
                                 gamma=args.gamma)
             model = build_model(venv, args.n_steps, args.seed, args.spread, args.batch,
-                                args.hold, args.gamma)
+                                args.hold, args.gamma, args.lr)
         print(f"{envs.num_envs} machines in {args.procs} processes; {model.n_steps} steps per "
               f"machine per update, {model.n_steps * envs.num_envs} samples, batch "
               f"{model.batch_size}; learner threads {torch.get_num_threads()}", flush=True)
@@ -437,6 +441,9 @@ def main(argv: list[str] | None = None) -> None:
     train_args.add_argument("--gamma", type=float, default=EGLI_HUTTER["gamma"],
                             help="discount of future rewards, between 0 and 1 "
                                  f"(default {EGLI_HUTTER['gamma']})")
+    train_args.add_argument("--lr", type=float, default=EGLI_HUTTER["learning_rate"],
+                            help="learning rate of this run, also when resuming (default "
+                                 f"{EGLI_HUTTER['learning_rate']})")
     train_args.add_argument("--time-to-go", action="store_true",
                             help="prop: add the time left to each event of the task's schedule "
                                  "to the observation")
