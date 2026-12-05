@@ -139,6 +139,26 @@ def test_save_restore_and_replay_mid_turn_is_bit_for_bit():
     assert np.array_equal(scene.smooth, other.smooth)
 
 
+
+def test_save_restore_and_replay_after_the_turn_with_the_heading_held_is_bit_for_bit():
+    hold = replace(TurnSettings(), hold_heading=True)
+    scene = TurnScene(2, "nominal", settings=hold)
+    scene.reset(0, SEED)
+    scene.reset(1, SEED + 2)
+    start = int(max(task.turn_span[1] for task in scene.tasks) / scene.period) + 3
+    actions = valve_noise(4, (start + 20, 2)) * 0.2
+    run(scene, actions[:start])
+    assert np.all(scene.turn_heading != 0.0)
+    saved = pickle.loads(pickle.dumps(scene.snapshot()))
+    straight = run(scene, actions[start:])
+    other = TurnScene(2, "nominal", settings=hold)
+    other.reset(0, 11)
+    other.reset(1, 12)
+    run(other, actions[:5])
+    other.restore(saved)
+    assert same(straight, run(other, actions[start:]))
+    assert np.array_equal(scene.turn_heading, other.turn_heading)
+
 def test_resetting_one_machine_leaves_its_turning_neighbour_bit_for_bit():
     decisions = 150
     actions = valve_noise(1, (decisions, 2))

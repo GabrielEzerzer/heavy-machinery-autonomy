@@ -7,15 +7,16 @@ import numpy as np
 import pytest
 
 from hma.machine import machine_prefix
-from hma.train.evaluate import read_config
+from hma.train.evaluate import config_settings, read_config
 from hma.train.scene import EVENTS, HISTORY, TO_GO_SCALE, PropScene, conditions, end_reward
 from hma.train.task import DEV_BASE, Settings, TurnSettings
-from hma.train.turn import TurnScene
+from hma.train.turn import ACTIONS, TurnScene
 
 SEED = DEV_BASE + 3
 STACKED = HISTORY * PropScene.frame
 TO_GO = replace(Settings(), time_to_go=True)
 END = replace(Settings(), time_to_go=True, end_term=True)
+HOLD = replace(TurnSettings(), hold_heading=True)
 
 
 def expected_to_go(task, k):
@@ -326,3 +327,87 @@ def test_a_checkpoint_with_both_options_scores_and_resumes_with_one_curve_header
     assert header[-1] == "mean_end_term" and len(header) == 9
     assert [int(line[0]) for line in lines] == [350, 700]
     assert all(len(line) == len(header) and float(line[-1]) >= 0.0 for line in lines)
+
+
+def charged_heading(scene, before, after):
+    task = scene.tasks[0]
+    end = task.turn_span[1]
+    times = end + scene.dt * np.arange(-5, scene.steps - 5)[None, :]
+    scene._prepare(times, np.zeros((1, ACTIONS)))
+    for step, t in enumerate(times[0]):
+        angle = scene.heading0[0] + (before if t < end else after)
+        c, s = np.cos(angle), np.sin(angle)
+        rot = np.array([[[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]])
+        scene._watch(step, rot, np.zeros(1), np.zeros(1))
+    return float(scene._tracked[0])
+
+
+def test_holding_the_heading_makes_a_heading_fix_after_the_turn_cost_instead_of_pay():
+    charged = {}
+    for name, settings in (("off", TurnSettings()), ("on", HOLD)):
+        scene = TurnScene(1, "nominal", settings=settings)
+        scene.reset(0, SEED)
+        goal = scene.tasks[0].heading
+        for case, before, after in (("full", goal, goal), ("short", 0.94 * goal, 0.94 * goal),
+                                    ("fixed", 0.94 * goal, goal)):
+            charged[name, case] = charged_heading(scene, before, after)
+    assert charged["off", "fixed"] < charged["off", "short"]
+    assert charged["on", "fixed"] > charged["on", "short"]
+    assert charged["on", "full"] < charged["on", "short"]
+    assert charged["on", "short"] == pytest.approx(charged["off", "short"], rel=1e-12)
+    assert charged["on", "full"] == pytest.approx(charged["off", "full"], rel=1e-12)
+
+
+def test_holding_the_heading_leaves_the_rewards_alone_until_the_turn_ends():
+    plain, held = TurnScene(1, "nominal"), TurnScene(1, "nominal", settings=HOLD)
+    plain.reset(0, SEED)
+    held.reset(0, SEED)
+    end = plain.tasks[0].turn_span[1]
+    while plain.k[0] * plain.period + plain.period <= end:
+        a, ra, _, _ = plain.step(np.zeros((1, ACTIONS)))
+        b, rb, _, _ = held.step(np.zeros((1, ACTIONS)))
+        assert np.array_equal(a, b) and np.array_equal(ra, rb)
+    for _ in range(5):
+        _, ra, _, _ = plain.step(np.zeros((1, ACTIONS)))
+        _, rb, _, _ = held.step(np.zeros((1, ACTIONS)))
+    assert not np.array_equal(ra, rb)
+    assert held.turn_heading[0] != 0.0 == plain.turn_heading[0]
+
+
+def test_the_propping_task_refuses_the_held_heading(tmp_path):
+    with pytest.raises(ValueError, match="turning task only"):
+        PropScene(1, "nominal", settings=replace(Settings(), hold_heading=True))
+    with pytest.raises(ValueError, match="turning task only"):
+        PropScene.bounds(replace(Settings(), hold_heading=True))
+    for task in ({}, {"task": "prop"}):
+        config = {"scale": 0.3, "mode": "residual", "hold_heading": True, **task}
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="turning task only"):
+            read_config(tmp_path)
+    config = {"task": "turn", "scale": 0.3, "mode": "residual", "hold_heading": True}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert read_config(tmp_path)["hold_heading"]
+    assert TurnScene(1, "nominal", settings=HOLD).obs_size == TurnScene(1, "nominal").obs_size
+
+
+@pytest.mark.train_extra
+def test_train_refuses_the_held_heading_on_the_propping_task(tmp_path):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="turn task only"):
+        main(["train", "--out", str(tmp_path / "run"), "--hold-heading", "--smoke"])
+
+
+@pytest.mark.train_extra
+def test_a_checkpoint_with_the_held_heading_keeps_it_through_a_resume(tmp_path):
+    from hma.train.__main__ import main
+
+    run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
+    main(["train", "--out", str(run), "--task", "turn", "--hold-heading", "--steps", "400",
+          "--batch", "80", *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["hold_heading"] and config_settings(config, "turn").hold_heading
+    main(["train", "--out", str(run), "--resume", "--steps", "800", *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["timesteps"] == 800
+    assert config["hold_heading"] and config_settings(config, "turn").hold_heading

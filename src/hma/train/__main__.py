@@ -28,9 +28,10 @@ MINI_BATCHES = 4
 COMMAND_NOISE = 0.02
 SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
-          "task", "time_to_go", "end_term")
+          "task", "time_to_go", "end_term", "hold_heading")
 ROLLOUT = {"prop": 350, "turn": 400}
-OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term"}
+OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term",
+           "hold_heading": "the heading held after the turn"}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
 
@@ -228,8 +229,11 @@ def train(args) -> None:
         args.task = pick_task(args)
         args.smoothing = TASKS[args.task].settings_type().smoothing
     args.time_to_go, args.end_term = bool(args.time_to_go), bool(args.end_term)
+    args.hold_heading = bool(args.hold_heading)
     if args.task != "prop" and (args.time_to_go or args.end_term):
         raise SystemExit("--time-to-go and --end-term are built for the prop task only")
+    if args.task == "prop" and args.hold_heading:
+        raise SystemExit("--hold-heading is built for the turn task only")
     if args.end_term and not args.time_to_go:
         raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
                          "the controller cannot see how far off the end it pays at is")
@@ -420,6 +424,11 @@ def main(argv: list[str] | None = None) -> None:
     train_args.add_argument("--end-term", action="store_true",
                             help="prop: pay a reward at the scheduled end from the pass rule's "
                                  "conditions and make that end terminal")
+    train_args.add_argument("--hold-heading", action="store_true",
+                            help="turn: after the turn's scheduled end, charge the heading "
+                                 "shortfall the turn left plus any heading change since, so "
+                                 "correcting the heading with the tracks after the turn no "
+                                 "longer pays")
     train_args.add_argument("--resume", action="store_true",
                             help="continue from --out; --steps stays the total")
     score_args = commands.choices["score"]

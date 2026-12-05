@@ -106,7 +106,7 @@ class TurnScene(PropScene):
     causes = (*CAUSES, "slide", "overshoot", "stray")
     episode_arrays = (*EPISODE_ARRAYS, "heading0", "heading_est", "head_total", "turn_tip",
                       "turn_started", "turn_slide", "peak_roll", "belt_heading", "stray_travel",
-                      "stray_distance", "track_band")
+                      "stray_distance", "track_band", "turn_heading")
     settings_type = TurnSettings
 
     @classmethod
@@ -135,6 +135,7 @@ class TurnScene(PropScene):
         self.stray_travel = np.zeros((n, 2))
         self.stray_distance = np.zeros(n)
         self.track_band = np.full((n, 2), TRACK_DEADBAND)
+        self.turn_heading = np.zeros(n)
 
     def _draw(self, seed: int, surface) -> TurnTask:
         return draw_turn_task(seed, self.settings, self.pivot, self.period)
@@ -161,6 +162,7 @@ class TurnScene(PropScene):
         self.belt_heading[index] = 0.0
         self.stray_travel[index] = 0.0
         self.stray_distance[index] = 0.0
+        self.turn_heading[index] = 0.0
 
     def _sense(self, index: int, sensed, gyro: np.ndarray) -> None:
         if self.k[index] > 0:
@@ -189,6 +191,7 @@ class TurnScene(PropScene):
         marks = np.array([(*task.turn_span, task.recentre_span[0]) for task in tasks])
         self._in_turn = (times >= marks[:, :1]) & (times < marks[:, 1:2])
         self._centring = times >= marks[:, 2:]
+        self._turned = times >= marks[:, 1:2]
         self._goal = np.array([task.heading for task in tasks])
         self._tracked = np.zeros(self.n)
         self._distance_before = self.stray_distance.copy()
@@ -199,6 +202,11 @@ class TurnScene(PropScene):
         heading = _wrap(_heading(rot) - self.heading0)
         error = np.abs(heading - self._head_ref[:, step])
         self.head_total += error
+        if s.hold_heading:
+            turned = self._turned[:, step]
+            self.turn_heading = np.where(turned, self.turn_heading, heading)
+            error = np.where(turned, np.abs(self.turn_heading - self._goal)
+                             + np.abs(heading - self.turn_heading), error)
         swing = np.abs(_wrap(self.data.qpos[self._swing_q]))
         self._tracked += error + np.where(self._centring[:, step], swing, 0.0)
         self.peak_roll = np.maximum(self.peak_roll, np.abs(roll))
