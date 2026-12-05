@@ -25,7 +25,7 @@ from hma.train.task import (
     TurnTask,
     training_seed,
 )
-from hma.train.turn import PROP_ONLY, TASKS, TurnScene
+from hma.train.turn import PROP_ONLY, RESIDUAL_ONLY, TASKS, TurnScene
 
 DRAWN = ("target", "ramp_up", "hold", "ramp_down", "prop_x", "pitch", "friction", "slope",
          "grade_along", "grade_across", "features", "press_height", "delay", "lag", "deadband",
@@ -66,14 +66,19 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 
 def read_config(path: Path) -> dict:
     config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
-              "settle_pay": False, "hold_heading": False,
+              "settle_pay": False, "hold_heading": False, "tracks_in_turn": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
     if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]
                                                      or config["settle_pay"]):
         raise ValueError(f"{path} holds time to go, the end term or settle pay for the "
                          f"{config['task']} task; {PROP_ONLY}")
-    if (config.get("task") or "prop") == "prop" and config["hold_heading"]:
-        raise ValueError(f"{path} holds the held heading for the propping task; {TURN_ONLY}")
+    if (config.get("task") or "prop") == "prop" and (config["hold_heading"]
+                                                     or config["tracks_in_turn"]):
+        raise ValueError(f"{path} holds the held heading or the tracks kept to the turn for the "
+                         f"propping task; {TURN_ONLY}")
+    if config["tracks_in_turn"] and config.get("mode") == "direct":
+        raise ValueError(f"{path} holds the tracks kept to the turn in direct mode; "
+                         f"{RESIDUAL_ONLY}")
     if config["end_term"] and not config["time_to_go"]:
         raise ValueError(f"{path} holds the end term without time to go; {END_ALONE}")
     if config["settle_pay"] and not config["end_term"]:
@@ -86,7 +91,8 @@ def config_settings(config: dict, task: str = "prop") -> Settings:
                                      time_to_go=bool(config.get("time_to_go")),
                                      end_term=bool(config.get("end_term")),
                                      settle_pay=bool(config.get("settle_pay")),
-                                     hold_heading=bool(config.get("hold_heading")))
+                                     hold_heading=bool(config.get("hold_heading")),
+                                     tracks_in_turn=bool(config.get("tracks_in_turn")))
 
 
 def load_policy(checkpoint: Path):

@@ -40,6 +40,8 @@ RECENTRE_FLOOR = 0.3
 RECENTRE_PUSH = math.radians(1.0)
 RECENTRE_DONE = math.radians(0.3)
 PROP_ONLY = "time to go, the end term and settle pay are built for the propping task only"
+RESIDUAL_ONLY = ("keeping the track corrections to the turn is built for residual mode only: it "
+                 "zeroes the policy's correction to the track commands outside the turn")
 TURN_FIELDS = (
     ("track", 2, 1.0, -1.0, 1.0),
     ("yaw_rate", 1, 2.0, -10.0, 10.0),
@@ -122,6 +124,8 @@ class TurnScene(PropScene):
             raise ValueError("the turning task runs on level ground only, the nominal and "
                              "machines rungs; rough ground is not built for it yet")
         self.bounds(settings)
+        if settings is not None and settings.tracks_in_turn and mode != "residual":
+            raise ValueError(RESIDUAL_ONLY)
         super().__init__(n, rung, mode, settings)
         self._travel = self.layer._travel
         self._wheels = drives(self.model).dofs
@@ -179,6 +183,12 @@ class TurnScene(PropScene):
                                 [float(t + ahead >= task.recentre_span[0]) for ahead in PREVIEW]])
         return np.concatenate([super()._frame(index, sensed, gyro, accel, tilt),
                                extra / TURN_SCALE])
+
+    def _mask(self, times: np.ndarray) -> None:
+        if self.settings.tracks_in_turn:
+            spans = np.array([task.turn_span for task in self.tasks])
+            inside = ((times >= spans[:, :1]) & (times < spans[:, 1:])).all(1)
+            self.smooth[~inside, JOINTS:] = 0.0
 
     def _send(self, commands: np.ndarray) -> None:
         self.layer.act(commands[:, :JOINTS])

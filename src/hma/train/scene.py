@@ -118,7 +118,8 @@ def reward(s: Settings, error, change, roll, slide, landing, shortfall) -> np.nd
             - w["set_down"] * np.clip(shortfall, 0.0, 1.0))
 
 
-TURN_ONLY = "holding the heading after the turn is built for the turning task only"
+TURN_ONLY = ("holding the heading after the turn and keeping the track corrections to the turn "
+             "are built for the turning task only")
 END_ALONE = ("the end term needs time to go in the observation: without it the controller cannot "
              "see how far off the end it pays at is")
 SETTLE_ALONE = ("settle pay moves part of the end term to the end of the hold, so it needs the end "
@@ -192,7 +193,7 @@ class PropScene:
     @classmethod
     def bounds(cls, settings: Settings | None = None) -> tuple[np.ndarray, np.ndarray]:
         settings = settings or cls.settings_type()
-        if settings.hold_heading:
+        if settings.hold_heading or settings.tracks_in_turn:
             raise ValueError(TURN_ONLY)
         if not settings.time_to_go:
             return cls.obs_low, cls.obs_high
@@ -542,14 +543,15 @@ class PropScene:
         if not self.active.all():
             raise ValueError("every machine must be reset before the scene steps")
         commands = np.clip(actions, -1.0, 1.0)
+        n, dt, data, s = self.n, self.dt, self.data, self.settings
+        times = (self.k[:, None] * self.steps + np.arange(1, self.steps + 1)) * dt
         if self.mode == "residual":
             smoothing = self.settings.smoothing
             self.smooth = (commands if smoothing == UNFILTERED
                            else self.smooth + smoothing * (commands - self.smooth))
+            self._mask(times)
             commands = np.clip(self.baseline() + self.settings.scale * self.smooth, -1.0, 1.0)
         self._send(commands)
-        n, dt, data, s = self.n, self.dt, self.data, self.settings
-        times = (self.k[:, None] * self.steps + np.arange(1, self.steps + 1)) * dt
         reference = np.array([[task.tilt(t) for t in row]
                               for task, row in zip(self.tasks, times, strict=True)])
         holds = np.array([task.hold_span for task in self.tasks])
@@ -724,6 +726,9 @@ class PropScene:
         pass
 
     def _sense(self, index: int, sensed, gyro: np.ndarray) -> None:
+        pass
+
+    def _mask(self, times: np.ndarray) -> None:
         pass
 
     def _send(self, commands: np.ndarray) -> None:

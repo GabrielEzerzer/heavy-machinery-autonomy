@@ -67,6 +67,7 @@ class Settings:
     end_term: bool = False
     settle_pay: bool = False
     hold_heading: bool = False
+    tracks_in_turn: bool = False
     end_bonus: float = 20.0
     end_margin: float = 2.0
 

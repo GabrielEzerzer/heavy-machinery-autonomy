@@ -21,6 +21,7 @@ from hma.train.task import DEV_BASE, Settings, TurnSettings
 from hma.train.turn import ACTIONS, TurnScene
 
 SEED = DEV_BASE + 3
+VALVES = 4
 STACKED = HISTORY * PropScene.frame
 TO_GO = replace(Settings(), time_to_go=True)
 END = replace(Settings(), time_to_go=True, end_term=True)
@@ -570,6 +571,129 @@ def test_a_checkpoint_with_the_held_heading_keeps_it_through_a_resume(tmp_path):
     config = read_config(run / "checkpoint")
     assert config["timesteps"] == 800
     assert config["hold_heading"] and config_settings(config, "turn").hold_heading
+
+
+def recorded_baseline(scene):
+    seen, original = [], scene.baseline
+
+    def baseline():
+        out = original()
+        seen.append(out.copy())
+        return out
+
+    scene.baseline = baseline
+    return seen
+
+
+def drive_through_the_turn(settings, action, seeds=(SEED, SEED + 4)):
+    scene = TurnScene(len(seeds), "nominal", settings=settings)
+    for slot, seed in enumerate(seeds):
+        scene.reset(slot, seed)
+    seen = recorded_baseline(scene)
+    spans = np.array([task.turn_span for task in scene.tasks])
+    steps = []
+    while scene.k[0] * scene.period < spans[:, 1].max() + 3 * scene.period:
+        k = int(scene.k[0])
+        times = (k * scene.steps + np.arange(1, scene.steps + 1)) * scene.dt
+        _, _, done, _ = scene.step(action)
+        assert not done.any()
+        inside = [bool(np.all((times >= start) & (times < end))) for start, end in spans]
+        assert inside == [bool(row.all()) for row in scene._in_turn]
+        steps.append((inside, seen[-1].copy(), scene.sent.copy()))
+    return scene, steps
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_tracks_in_turn_sends_the_baseline_track_commands_outside_the_turn_only_when_on(on):
+    action = np.tile([0.02, -0.02, 0.01, 0.0, 0.4, -0.4], (2, 1))
+    scene, steps = drive_through_the_turn(replace(TurnSettings(), tracks_in_turn=on), action)
+    assert sum(inside[0] != inside[1] for inside, _, _ in steps) >= 8
+    gain = scene.settings.smoothing
+    for slot in range(2):
+        smooth = np.zeros(ACTIONS)
+        restarts = 0
+        for k, (inside, base, sent) in enumerate(steps):
+            smooth = smooth + gain * (action[slot] - smooth)
+            if on and not inside[slot]:
+                smooth[VALVES:] = 0.0
+            expected = np.clip(base[slot] + scene.settings.scale * smooth, -1.0, 1.0)
+            assert np.array_equal(sent[slot], expected)
+            if on and not inside[slot]:
+                assert np.array_equal(sent[slot, VALVES:], base[slot, VALVES:])
+            if on and inside[slot] and k and not steps[k - 1][0][slot]:
+                restarts += 1
+                assert np.array_equal(smooth[VALVES:], gain * action[slot, VALVES:])
+        outside = [(base[slot], sent[slot]) for inside, base, sent in steps if not inside[slot]]
+        assert any(inside[slot] for inside, _, _ in steps) and outside
+        assert restarts == int(on)
+        differs = [not np.array_equal(sent[VALVES:], base[VALVES:]) for base, sent in outside]
+        assert all(differs) != on
+
+
+def test_tracks_in_turn_leaves_zero_track_corrections_and_the_valves_alone():
+    plain = TurnScene(1, "nominal")
+    masked = TurnScene(1, "nominal", settings=replace(TurnSettings(), tracks_in_turn=True))
+    plain.reset(0, SEED)
+    masked.reset(0, SEED)
+    actions = np.random.default_rng(3).uniform(-0.3, 0.3, (200, 1, ACTIONS))
+    actions[..., VALVES:] = 0.0
+    for action in actions:
+        a, ra, da, _ = plain.step(action)
+        b, rb, db, _ = masked.step(action)
+        assert np.array_equal(a, b) and np.array_equal(ra, rb) and np.array_equal(da, db)
+        if da[0]:
+            break
+    assert plain.turn_started[0]
+
+
+def test_tracks_in_turn_is_refused_for_propping_and_direct_mode_and_read_from_config(tmp_path):
+    with pytest.raises(ValueError, match="turning task only"):
+        PropScene(1, "nominal", settings=replace(Settings(), tracks_in_turn=True))
+    with pytest.raises(ValueError, match="turning task only"):
+        PropScene.bounds(replace(Settings(), tracks_in_turn=True))
+    with pytest.raises(ValueError, match="residual mode only"):
+        TurnScene(1, "nominal", "direct", settings=replace(TurnSettings(), tracks_in_turn=True))
+    config = {"task": "turn", "scale": 0.3, "mode": "direct", "tracks_in_turn": True}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="residual mode only"):
+        read_config(tmp_path)
+    for task in ({}, {"task": "prop"}):
+        config = {"scale": 0.3, "mode": "residual", "tracks_in_turn": True, **task}
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="turning task only"):
+            read_config(tmp_path)
+    config = {"task": "turn", "scale": 0.3, "mode": "residual", "tracks_in_turn": True}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert config_settings(read_config(tmp_path), "turn").tracks_in_turn
+    del config["tracks_in_turn"]
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert not config_settings(read_config(tmp_path), "turn").tracks_in_turn
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("argv, message", [
+    (["--tracks-in-turn"], "turn task only"),
+    (["--task", "turn", "--mode", "direct", "--tracks-in-turn"], "residual mode only")])
+def test_train_refuses_tracks_in_turn_on_propping_and_in_direct_mode(tmp_path, argv, message):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match=message):
+        main(["train", "--out", str(tmp_path / "run"), *argv, "--smoke"])
+
+
+@pytest.mark.train_extra
+def test_a_checkpoint_with_tracks_in_turn_keeps_it_through_a_resume(tmp_path):
+    from hma.train.__main__ import main
+
+    run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
+    main(["train", "--out", str(run), "--task", "turn", "--tracks-in-turn", "--steps", "400",
+          "--batch", "80", *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["tracks_in_turn"] and config_settings(config, "turn").tracks_in_turn
+    main(["train", "--out", str(run), "--resume", "--steps", "800", *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["timesteps"] == 800
+    assert config["tracks_in_turn"] and config_settings(config, "turn").tracks_in_turn
 
 
 @pytest.mark.train_extra
