@@ -28,7 +28,7 @@ MINI_BATCHES = 4
 COMMAND_NOISE = 0.02
 SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
-          "task", "time_to_go", "end_term", "hold_heading")
+          "task", "time_to_go", "end_term", "hold_heading", "gamma")
 ROLLOUT = {"prop": 350, "turn": 400}
 OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term",
            "hold_heading": "the heading held after the turn"}
@@ -115,7 +115,7 @@ def _curve_callback(out: Path, seconds: float | None, every: int, save, end_term
 
 
 def build_model(venv, n_steps: int, seed: int, spread: float, batch: int | None = None,
-                hold: int = 0):
+                hold: int = 0, gamma: float = EGLI_HUTTER["gamma"]):
     from stable_baselines3 import PPO
 
     batch = batch or max(venv.num_envs * n_steps // MINI_BATCHES, 8)
@@ -123,7 +123,7 @@ def build_model(venv, n_steps: int, seed: int, spread: float, batch: int | None 
     return PPO("MlpPolicy", venv, n_steps=n_steps, batch_size=batch, **held,
                policy_kwargs={"net_arch": {"pi": NET, "vf": NET},
                               "log_std_init": math.log(spread)},
-               seed=seed, device="cpu", verbose=0, **EGLI_HUTTER)
+               seed=seed, device="cpu", verbose=0, **{**EGLI_HUTTER, "gamma": gamma})
 
 
 def save_checkpoint(checkpoint: Path, model, venv, envs, config: dict) -> None:
@@ -237,6 +237,10 @@ def train(args) -> None:
     if args.end_term and not args.time_to_go:
         raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
                          "the controller cannot see how far off the end it pays at is")
+    if args.gamma is None:
+        args.gamma = EGLI_HUTTER["gamma"]
+    if not 0.0 < args.gamma < 1.0:
+        raise SystemExit("--gamma must lie between 0 and 1, both excluded")
     check_curve(out / "curve.csv", args.end_term)
     if args.n_steps is None:
         args.n_steps = ROLLOUT[args.task]
@@ -254,9 +258,9 @@ def train(args) -> None:
             trim_curve(out / "curve.csv", config["timesteps"])
         else:
             venv = VecNormalize(envs, norm_obs=True, norm_reward=False,
-                                gamma=EGLI_HUTTER["gamma"])
+                                gamma=args.gamma)
             model = build_model(venv, args.n_steps, args.seed, args.spread, args.batch,
-                                args.hold)
+                                args.hold, args.gamma)
         print(f"{envs.num_envs} machines in {args.procs} processes; {model.n_steps} steps per "
               f"machine per update, {model.n_steps * envs.num_envs} samples, batch "
               f"{model.batch_size}; learner threads {torch.get_num_threads()}", flush=True)
@@ -418,6 +422,9 @@ def main(argv: list[str] | None = None) -> None:
                             help="explore with state-dependent noise redrawn every N steps "
                                  "(0: fresh noise every step)")
     train_args.add_argument("--seed", type=int, default=0)
+    train_args.add_argument("--gamma", type=float, default=EGLI_HUTTER["gamma"],
+                            help="discount of future rewards, between 0 and 1 "
+                                 f"(default {EGLI_HUTTER['gamma']})")
     train_args.add_argument("--time-to-go", action="store_true",
                             help="prop: add the time left to each event of the task's schedule "
                                  "to the observation")

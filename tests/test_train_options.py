@@ -411,3 +411,38 @@ def test_a_checkpoint_with_the_held_heading_keeps_it_through_a_resume(tmp_path):
     config = read_config(run / "checkpoint")
     assert config["timesteps"] == 800
     assert config["hold_heading"] and config_settings(config, "turn").hold_heading
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("option, gamma", [([], 0.97), (["--gamma", "0.99"], 0.99)])
+def test_train_builds_ppo_with_the_discount_it_is_given_and_saves_it(tmp_path, option, gamma):
+    from stable_baselines3 import PPO
+
+    from hma.train.__main__ import main
+
+    main(["train", "--out", str(tmp_path), *option, "--smoke"])
+    config = json.loads((tmp_path / "checkpoint" / "config.json").read_text(encoding="utf-8"))
+    assert config["gamma"] == gamma
+    assert PPO.load(tmp_path / "checkpoint" / "model.zip", device="cpu").gamma == gamma
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("gamma", ["0", "1", "1.5", "-0.1"])
+def test_train_refuses_a_discount_outside_zero_to_one(tmp_path, gamma):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="--gamma must lie between 0 and 1"):
+        main(["train", "--out", str(tmp_path / "run"), "--gamma", gamma, "--smoke"])
+
+
+@pytest.mark.train_extra
+def test_a_resume_keeps_the_saved_discount_and_reads_a_checkpoint_without_one_as_097(tmp_path):
+    from hma.train.__main__ import main
+
+    path = tmp_path / "checkpoint" / "config.json"
+    main(["train", "--out", str(tmp_path), "--smoke"])
+    config = json.loads(path.read_text(encoding="utf-8"))
+    del config["gamma"]
+    path.write_text(json.dumps(config), encoding="utf-8")
+    main(["train", "--out", str(tmp_path), "--resume", "--gamma", "0.99", "--smoke"])
+    assert json.loads(path.read_text(encoding="utf-8"))["gamma"] == 0.97
