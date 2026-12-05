@@ -4,6 +4,7 @@ from hma.hydraulics.controller import (
     CONTROLLER_GAIN,
     CONTROLLER_LEAD,
     BaseController,
+    CentredController,
     Circle,
     StraightLine,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "NOMINAL",
     "RANGES",
     "BaseController",
+    "CentredController",
     "Circle",
     "Hydraulics",
     "Machine",

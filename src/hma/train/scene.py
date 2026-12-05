@@ -9,7 +9,7 @@ import math
 import mujoco
 import numpy as np
 
-from hma.hydraulics import NOMINAL, BaseController, Hydraulics, draw_machine
+from hma.hydraulics import NOMINAL, BaseController, CentredController, Hydraulics, draw_machine
 from hma.hydraulics.layer import JOINTS, STATE, SWING
 from hma.machine import TIP_SITE, inverse_kinematics, load_scene, machine_prefix
 from hma.machine.contact import draw_friction, set_friction
@@ -124,6 +124,8 @@ END_ALONE = ("the end term needs time to go in the observation: without it the c
              "see how far off the end it pays at is")
 SETTLE_ALONE = ("settle pay moves part of the end term to the end of the hold, so it needs the end "
                 "term")
+CENTRED_RESIDUAL = ("the centred base is built for residual mode only: in direct mode no base "
+                    "controller adds to the policy's action")
 
 
 def _margin(inside: float, scale_in: float, scale_out: float) -> float:
@@ -215,6 +217,8 @@ class PropScene:
             raise ValueError(END_ALONE)
         if self.settings.settle_pay and not self.settings.end_term:
             raise ValueError(SETTLE_ALONE)
+        if self.settings.centred_base and mode != "residual":
+            raise ValueError(CENTRED_RESIDUAL)
         self.obs_size = len(self.bounds(self.settings)[0])
         model = load_scene(n)
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_WARMSTART)
@@ -414,7 +418,8 @@ class PropScene:
         return draw_task(seed, self.settings, self.pivot, surface, self.period)
 
     def _controller(self, task: Task):
-        return BaseController(PropPath(task, self.pivot), CONTROL_HZ)
+        base = CentredController if self.settings.centred_base else BaseController
+        return base(PropPath(task, self.pivot), CONTROL_HZ)
 
     def reset(self, index: int, seed: int, task: Task | None = None) -> np.ndarray:
         if task is None:

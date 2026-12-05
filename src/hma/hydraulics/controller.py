@@ -1,6 +1,6 @@
-"""The base controller: reference speed feedforward turned into valve openings through the nominal
-circuit at the measured pose and pressures, plus proportional feedback on joint angle error with
-no integral term. StraightLine and Circle are bucket-tip paths that start and end at rest."""
+"""Base controllers: reference speed turned into valve openings through the nominal circuit, with
+proportional feedback, tuned to the nominal machine or to the middle of the machine draw ranges.
+StraightLine and Circle are bucket-tip paths that start and end at rest."""
 
 from __future__ import annotations
 
@@ -10,12 +10,22 @@ from dataclasses import dataclass
 import numpy as np
 
 from hma.hydraulics.circuit import full_speed, valve_opening
-from hma.hydraulics.params import NOMINAL
+from hma.hydraulics.params import NOMINAL, RANGES
 from hma.machine import inverse_kinematics
 
 CONTROLLER_GAIN = 0.25
 CONTROLLER_LEAD = float(NOMINAL.delay[0] + NOMINAL.lag[0])
 CONTROLLER_RAMP = 0.02
+CENTRED_GAIN = 1.0
+CENTRED_LEAD = 0.45
+
+
+def _centre(name: str) -> float:
+    return (RANGES[name][0] + RANGES[name][1]) / 2.0
+
+
+CENTRED_LATENCY = _centre("sensor_latency")
+CENTRED_DEADBAND = _centre("deadband")
 
 
 def _ease(t: float, duration: float) -> float:
@@ -80,3 +90,21 @@ class BaseController:
         feedback = speed / full_speed(positions, speed)
         opening = np.sign(feedforward) * valve_opening(positions, feedforward, pressures, self.ramp)
         return np.clip(opening + feedback, -1.0, 1.0)
+
+
+def across_deadband(opening: np.ndarray, deadband: float, ramp: float) -> np.ndarray:
+    size = np.minimum(np.abs(opening), 1.0)
+    return np.sign(opening) * (deadband * np.minimum(size / ramp, 1.0) + (1.0 - deadband) * size)
+
+
+class CentredController(BaseController):
+    def __init__(self, path, control_hz: float):
+        super().__init__(path, control_hz, CENTRED_GAIN, CENTRED_LEAD)
+
+    def __call__(self, t: float, positions: np.ndarray, pressures: np.ndarray) -> np.ndarray:
+        ahead = self.reference(t + self.lead)
+        feedforward = _wrap(self.reference(t + self.lead + self.period) - ahead) / self.period
+        positions = np.asarray(positions, float)
+        speed = feedforward + self.gain * _wrap(self.reference(t - CENTRED_LATENCY) - positions)
+        opening = np.sign(speed) * valve_opening(positions, speed, pressures, self.ramp)
+        return across_deadband(opening, CENTRED_DEADBAND, self.ramp)

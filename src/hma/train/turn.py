@@ -39,7 +39,8 @@ RECENTRE_CAP = 0.6
 RECENTRE_FLOOR = 0.3
 RECENTRE_PUSH = math.radians(1.0)
 RECENTRE_DONE = math.radians(0.3)
-PROP_ONLY = "time to go, the end term and settle pay are built for the propping task only"
+PROP_ONLY = ("time to go, the end term, settle pay and the centred base are built for the propping "
+             "task only")
 RESIDUAL_ONLY = ("keeping the track corrections to the turn is built for residual mode only: it "
                  "zeroes the policy's correction to the track commands outside the turn")
 TURN_FIELDS = (
@@ -114,7 +115,7 @@ class TurnScene(PropScene):
     @classmethod
     def bounds(cls, settings: TurnSettings | None = None) -> tuple[np.ndarray, np.ndarray]:
         if settings is not None and (settings.time_to_go or settings.end_term
-                                     or settings.settle_pay):
+                                     or settings.settle_pay or settings.centred_base):
             raise ValueError(PROP_ONLY)
         return cls.obs_low, cls.obs_high
 

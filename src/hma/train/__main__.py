@@ -29,11 +29,12 @@ COMMAND_NOISE = 0.02
 SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
           "task", "time_to_go", "end_term", "settle_pay", "hold_heading", "tracks_in_turn",
-          "gamma")
+          "gamma", "centred_base")
 ROLLOUT = {"prop": 350, "turn": 400}
 OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term",
            "settle_pay": "settle pay", "hold_heading": "the heading held after the turn",
-           "tracks_in_turn": "track corrections inside the turn only"}
+           "tracks_in_turn": "track corrections inside the turn only",
+           "centred_base": "the centred base"}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
 
@@ -234,10 +235,11 @@ def train(args) -> None:
         args.smoothing = TASKS[args.task].settings_type().smoothing
     args.time_to_go, args.end_term = bool(args.time_to_go), bool(args.end_term)
     args.settle_pay, args.hold_heading = bool(args.settle_pay), bool(args.hold_heading)
-    args.tracks_in_turn = bool(args.tracks_in_turn)
-    if args.task != "prop" and (args.time_to_go or args.end_term or args.settle_pay):
-        raise SystemExit("--time-to-go, --end-term and --settle-pay are built for the prop task "
-                         "only")
+    args.tracks_in_turn, args.centred_base = bool(args.tracks_in_turn), bool(args.centred_base)
+    if args.task != "prop" and (args.time_to_go or args.end_term or args.settle_pay
+                                or args.centred_base):
+        raise SystemExit("--time-to-go, --end-term, --settle-pay and --centred-base are built for "
+                         "the prop task only")
     if args.task == "prop" and args.hold_heading:
         raise SystemExit("--hold-heading is built for the turn task only")
     if args.task == "prop" and args.tracks_in_turn:
@@ -245,6 +247,9 @@ def train(args) -> None:
     if args.tracks_in_turn and args.mode != "residual":
         raise SystemExit("--tracks-in-turn is built for residual mode only: it zeroes the "
                          "policy's correction to the track commands outside the turn")
+    if args.centred_base and args.mode != "residual":
+        raise SystemExit("--centred-base is built for residual mode only: in direct mode no base "
+                         "controller adds to the policy's action")
     if args.end_term and not args.time_to_go:
         raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
                          "the controller cannot see how far off the end it pays at is")
@@ -462,6 +467,12 @@ def main(argv: list[str] | None = None) -> None:
                             help="turn, residual: zero the policy's correction to both track "
                                  "commands outside the scheduled turn, so there the tracks get "
                                  "the baseline's commands only")
+    train_args.add_argument("--centred-base", action="store_true",
+                            help="prop, residual: add the policy's correction to a base "
+                                 "controller set for the middle of the machine draws (longer "
+                                 "lead, stronger feedback, a dead-zone jump) instead of the one "
+                                 "tuned to the nominal machine; the scored baseline stays the "
+                                 "nominal one")
     train_args.add_argument("--resume", action="store_true",
                             help="continue from --out; --steps stays the total")
     score_args = commands.choices["score"]

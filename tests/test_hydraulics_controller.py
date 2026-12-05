@@ -9,6 +9,7 @@ from hma.hydraulics import (
     NOMINAL,
     RANGES,
     BaseController,
+    CentredController,
     Circle,
     Hydraulics,
     StraightLine,
@@ -16,7 +17,13 @@ from hma.hydraulics import (
 )
 from hma.hydraulics import circuit as c
 from hma.hydraulics.circuit import full_speed, valve_opening
-from hma.hydraulics.controller import CONTROLLER_RAMP
+from hma.hydraulics.controller import (
+    CENTRED_DEADBAND,
+    CENTRED_LATENCY,
+    CENTRED_LEAD,
+    CONTROLLER_RAMP,
+    across_deadband,
+)
 from hma.machine import forward_kinematics, load_scene
 from scenes import dig_pit
 
@@ -138,6 +145,38 @@ def test_command_is_feedforward_plus_proportional_error_in_valve_units():
     pushed = controller(end, q - 0.01, pressures)
     speed = np.full(4, controller.gain * 0.01)
     np.testing.assert_allclose(pushed - at_rest, speed / full_speed(q - 0.01, speed))
+
+
+def test_the_centred_controller_takes_the_middle_of_the_latency_and_dead_band_ranges():
+    assert RANGES["delay"][0] + RANGES["lag"][0] < CENTRED_LEAD < sum(RANGES["delay"]) / 2 + sum(
+        RANGES["lag"]) / 2
+    assert CENTRED_LATENCY == pytest.approx(0.1)
+    assert CENTRED_DEADBAND == pytest.approx(0.125)
+
+
+def test_the_dead_band_jump_starts_at_the_dead_band_and_ends_at_a_full_command():
+    opening = np.array([0.0, CONTROLLER_RAMP / 2, -CONTROLLER_RAMP, 0.5, -1.0, 2.0])
+    np.testing.assert_allclose(across_deadband(opening, 0.125, CONTROLLER_RAMP), [
+        0.0, 0.0625 + 0.875 * 0.01, -(0.125 + 0.875 * 0.02), 0.125 + 0.875 * 0.5, -1.0, 1.0])
+    np.testing.assert_array_equal(across_deadband(opening, 0.0, CONTROLLER_RAMP),
+                                  np.clip(opening, -1.0, 1.0))
+
+
+def test_the_centred_command_is_feedback_on_the_late_reference_through_the_valve_and_dead_band():
+    controller = CentredController(LINE, 10.0)
+    end = LINE.duration + 1.0
+    q = controller.reference(end)
+    pressures = np.full((4, 2), 5.0e6)
+    assert np.all(controller(end, q, pressures) == 0.0)
+    speed = np.full(4, controller.gain * 0.01)
+    expected = across_deadband(valve_opening(q - 0.01, speed, pressures, CONTROLLER_RAMP),
+                               CENTRED_DEADBAND, CONTROLLER_RAMP)
+    np.testing.assert_allclose(controller(end, q - 0.01, pressures), expected)
+    late = LINE.duration + CENTRED_LATENCY / 2
+    held = controller.reference(LINE.duration - CENTRED_LATENCY / 2)
+    assert controller.reference(late) == pytest.approx(controller.reference(end))
+    assert np.any(np.abs(held - controller.reference(end)) > 1e-6)
+    np.testing.assert_allclose(controller(late, held, pressures), 0.0, atol=1e-12)
 
 
 @pytest.mark.parametrize(("area", "lever"), [(0.10, 0.25), (0.25, 0.5), (0.30, 0.75)])

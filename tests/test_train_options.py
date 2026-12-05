@@ -729,3 +729,75 @@ def test_a_resume_keeps_the_saved_discount_and_reads_a_checkpoint_without_one_as
     path.write_text(json.dumps(config), encoding="utf-8")
     main(["train", "--out", str(tmp_path), "--resume", "--gamma", "0.99", "--smoke"])
     assert json.loads(path.read_text(encoding="utf-8"))["gamma"] == 0.97
+
+
+CENTRED = replace(Settings(), centred_base=True)
+
+
+def test_the_centred_base_sends_the_centred_controllers_commands_under_a_zero_residual():
+    from hma.hydraulics import BaseController, CentredController
+    from hma.train.scene import CONTROL_HZ
+    from hma.train.task import PropPath
+
+    plain, centred = PropScene(1, "machines"), PropScene(1, "machines", settings=CENTRED)
+    plain.reset(0, SEED)
+    centred.reset(0, SEED)
+    assert type(plain.controllers[0]) is BaseController
+    assert type(centred.controllers[0]) is CentredController
+    scripted = CentredController(PropPath(centred.tasks[0], centred.pivot), CONTROL_HZ)
+    nominal = BaseController(PropPath(centred.tasks[0], centred.pivot), CONTROL_HZ)
+    differs, done = 0, False
+    while not done:
+        sensed = centred.layer.observe()
+        t = centred.k[0] * centred.period
+        expected = scripted(t, sensed.positions[0], sensed.pressures[0])
+        differs += not np.allclose(expected, nominal(t, sensed.positions[0], sensed.pressures[0]))
+        _, _, ended, _ = centred.step(np.zeros((1, VALVES)))
+        assert np.array_equal(centred.sent[0], expected)
+        done = bool(ended[0])
+    assert differs > 10
+
+
+def test_the_centred_base_is_refused_for_turning_and_direct_mode_and_read_from_config(tmp_path):
+    with pytest.raises(ValueError, match="residual mode only"):
+        PropScene(1, "nominal", "direct", settings=CENTRED)
+    with pytest.raises(ValueError, match="propping task only"):
+        TurnScene(1, "nominal", settings=replace(TurnSettings(), centred_base=True))
+    for config, message in (({"task": "turn", "mode": "residual"}, "propping task only"),
+                            ({"mode": "direct"}, "residual mode only")):
+        config = {"scale": 0.3, "centred_base": True, **config}
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match=message):
+            read_config(tmp_path)
+    config = {"scale": 0.3, "mode": "residual", "centred_base": True}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert config_settings(read_config(tmp_path)).centred_base
+    del config["centred_base"]
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert not config_settings(read_config(tmp_path)).centred_base
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("argv, message", [
+    (["--task", "turn", "--centred-base"], "prop task only"),
+    (["--mode", "direct", "--centred-base"], "residual mode only")])
+def test_train_refuses_the_centred_base_on_turning_and_in_direct_mode(tmp_path, argv, message):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match=message):
+        main(["train", "--out", str(tmp_path / "run"), *argv, "--smoke"])
+
+
+@pytest.mark.train_extra
+def test_a_checkpoint_with_the_centred_base_keeps_it_through_a_resume(tmp_path):
+    from hma.train.__main__ import main
+
+    run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
+    main(["train", "--out", str(run), "--centred-base", "--steps", "350", "--batch", "70",
+          *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["centred_base"] and config_settings(config).centred_base
+    main(["train", "--out", str(run), "--resume", "--steps", "700", *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["timesteps"] == 700
+    assert config["centred_base"] and config_settings(config).centred_base
