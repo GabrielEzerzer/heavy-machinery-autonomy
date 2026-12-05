@@ -116,8 +116,9 @@ def test_a_restored_scene_carries_the_drawn_track_bands():
     assert np.array_equal(scene.track_band, other.track_band)
 
 
-def test_save_restore_and_replay_mid_turn_is_bit_for_bit():
-    scene = TurnScene(2, "nominal")
+@pytest.mark.parametrize("settings", [TurnSettings(), replace(TurnSettings(), fused_heading=True)])
+def test_save_restore_and_replay_mid_turn_is_bit_for_bit(settings):
+    scene = TurnScene(2, "nominal", settings=settings)
     scene.reset(0, SEED)
     scene.reset(1, SEED + 2)
     start = int(min(task.turn_span[0] for task in scene.tasks) / scene.period) + 5
@@ -127,7 +128,7 @@ def test_save_restore_and_replay_mid_turn_is_bit_for_bit():
     assert scene.smooth.shape == (2, ACTIONS) and np.all(scene.smooth[:, :VALVES] != 0.0)
     saved = pickle.loads(pickle.dumps(scene.snapshot()))
     straight = run(scene, actions[start:])
-    other = TurnScene(2, "nominal")
+    other = TurnScene(2, "nominal", settings=settings)
     other.reset(0, 11)
     other.reset(1, 12)
     run(other, actions[:5])

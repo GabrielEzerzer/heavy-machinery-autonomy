@@ -74,7 +74,7 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 def read_config(path: Path) -> dict:
     config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
               "settle_pay": False, "hold_heading": False, "tracks_in_turn": False,
-              "centred_base": False,
+              "centred_base": False, "fused_heading": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
     if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]
                                                      or config["settle_pay"]
@@ -82,9 +82,10 @@ def read_config(path: Path) -> dict:
         raise ValueError(f"{path} holds time to go, the end term, settle pay or the centred base "
                          f"for the {config['task']} task; {PROP_ONLY}")
     if (config.get("task") or "prop") == "prop" and (config["hold_heading"]
-                                                     or config["tracks_in_turn"]):
-        raise ValueError(f"{path} holds the held heading or the tracks kept to the turn for the "
-                         f"propping task; {TURN_ONLY}")
+                                                     or config["tracks_in_turn"]
+                                                     or config["fused_heading"]):
+        raise ValueError(f"{path} holds the held heading, the tracks kept to the turn or the "
+                         f"fused heading for the propping task; {TURN_ONLY}")
     if config["tracks_in_turn"] and config.get("mode") == "direct":
         raise ValueError(f"{path} holds the tracks kept to the turn in direct mode; "
                          f"{RESIDUAL_ONLY}")
@@ -104,7 +105,8 @@ def config_settings(config: dict, task: str = "prop") -> Settings:
                                      settle_pay=bool(config.get("settle_pay")),
                                      hold_heading=bool(config.get("hold_heading")),
                                      tracks_in_turn=bool(config.get("tracks_in_turn")),
-                                     centred_base=bool(config.get("centred_base")))
+                                     centred_base=bool(config.get("centred_base")),
+                                     fused_heading=bool(config.get("fused_heading")))
 
 
 def load_policy(checkpoint: Path):

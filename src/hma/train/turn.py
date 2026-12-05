@@ -39,6 +39,7 @@ RECENTRE_CAP = 0.6
 RECENTRE_FLOOR = 0.3
 RECENTRE_PUSH = math.radians(1.0)
 RECENTRE_DONE = math.radians(0.3)
+SWING_BLEND = 0.8
 PROP_ONLY = ("time to go, the end term, settle pay and the centred base are built for the propping "
              "task only")
 RESIDUAL_ONLY = ("keeping the track corrections to the turn is built for residual mode only: it "
@@ -109,7 +110,8 @@ class TurnScene(PropScene):
     causes = (*CAUSES, "slide", "overshoot", "stray")
     episode_arrays = (*EPISODE_ARRAYS, "heading0", "heading_est", "head_total", "turn_tip",
                       "turn_started", "turn_slide", "peak_roll", "belt_heading", "stray_travel",
-                      "stray_distance", "track_band", "turn_heading")
+                      "stray_distance", "track_band", "turn_heading", "gyro_heading",
+                      "swing_seen", "still_count", "still_sum", "still_moment")
     settings_type = TurnSettings
 
     @classmethod
@@ -142,6 +144,11 @@ class TurnScene(PropScene):
         self.stray_distance = np.zeros(n)
         self.track_band = np.full((n, 2), TRACK_DEADBAND)
         self.turn_heading = np.zeros(n)
+        self.gyro_heading = np.zeros(n)
+        self.swing_seen = np.zeros(n)
+        self.still_count = np.zeros(n, np.intp)
+        self.still_sum = np.zeros(n)
+        self.still_moment = np.zeros(n)
 
     def _draw(self, seed: int, surface) -> TurnTask:
         return draw_turn_task(seed, self.settings, self.pivot, self.period)
@@ -169,10 +176,41 @@ class TurnScene(PropScene):
         self.stray_travel[index] = 0.0
         self.stray_distance[index] = 0.0
         self.turn_heading[index] = 0.0
+        self.gyro_heading[index] = 0.0
+        self.swing_seen[index] = 0.0
+        self.still_count[index] = 0
+        self.still_sum[index] = 0.0
+        self.still_moment[index] = 0.0
 
     def _sense(self, index: int, sensed, gyro: np.ndarray) -> None:
-        if self.k[index] > 0:
+        if self.settings.fused_heading:
+            self._fuse(index, sensed.positions[index, SWING], sensed.velocities[index, SWING],
+                       gyro[2])
+        elif self.k[index] > 0:
             self.heading_est[index] += self.period * (gyro[2] - sensed.velocities[index, SWING])
+
+    def _fuse(self, index: int, swing: float, speed: float, yaw_rate: float) -> None:
+        k = int(self.k[index])
+        if k == 0:
+            self.swing_seen[index] = swing
+            return
+        dt = self.period
+        self.swing_seen[index] = (SWING_BLEND * (self.swing_seen[index] + dt * speed)
+                                  + (1.0 - SWING_BLEND) * swing)
+        self.gyro_heading[index] += dt * yaw_rate
+        if k * dt <= self.tasks[index].turn_span[0]:
+            seen = self.gyro_heading[index] - swing
+            self.still_count[index] += 1
+            self.still_sum[index] += seen
+            self.still_moment[index] += k * seen
+        n = int(self.still_count[index])
+        steps = n * (n + 1) / 2
+        spread = n * n * (n + 1) * (2 * n + 1) / 6 - steps * steps
+        drift = ((n * self.still_moment[index] - steps * self.still_sum[index]) / spread
+                 if spread > 0 else 0.0)
+        offset = (self.still_sum[index] - drift * steps) / n
+        self.heading_est[index] = (self.gyro_heading[index] - drift * k - offset
+                                   - self.swing_seen[index])
 
     def _frame(self, index: int, sensed, gyro, accel, tilt) -> np.ndarray:
         task = self.tasks[index]

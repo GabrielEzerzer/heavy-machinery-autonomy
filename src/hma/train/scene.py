@@ -118,8 +118,8 @@ def reward(s: Settings, error, change, roll, slide, landing, shortfall) -> np.nd
             - w["set_down"] * np.clip(shortfall, 0.0, 1.0))
 
 
-TURN_ONLY = ("holding the heading after the turn and keeping the track corrections to the turn "
-             "are built for the turning task only")
+TURN_ONLY = ("holding the heading after the turn, keeping the track corrections to the turn and "
+             "the fused heading estimate are built for the turning task only")
 END_ALONE = ("the end term needs time to go in the observation: without it the controller cannot "
              "see how far off the end it pays at is")
 SETTLE_ALONE = ("settle pay moves part of the end term to the end of the hold, so it needs the end "
@@ -195,7 +195,7 @@ class PropScene:
     @classmethod
     def bounds(cls, settings: Settings | None = None) -> tuple[np.ndarray, np.ndarray]:
         settings = settings or cls.settings_type()
-        if settings.hold_heading or settings.tracks_in_turn:
+        if settings.hold_heading or settings.tracks_in_turn or settings.fused_heading:
             raise ValueError(TURN_ONLY)
         if not settings.time_to_go:
             return cls.obs_low, cls.obs_high

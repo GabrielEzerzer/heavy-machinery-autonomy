@@ -29,12 +29,13 @@ COMMAND_NOISE = 0.02
 SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
           "task", "time_to_go", "end_term", "settle_pay", "hold_heading", "tracks_in_turn",
-          "gamma", "centred_base")
+          "fused_heading", "gamma", "centred_base")
 ROLLOUT = {"prop": 350, "turn": 400}
 OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term",
            "settle_pay": "settle pay", "hold_heading": "the heading held after the turn",
            "tracks_in_turn": "track corrections inside the turn only",
-           "centred_base": "the centred base"}
+           "centred_base": "the centred base",
+           "fused_heading": "the fused heading estimate"}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
 
@@ -236,6 +237,7 @@ def train(args) -> None:
     args.time_to_go, args.end_term = bool(args.time_to_go), bool(args.end_term)
     args.settle_pay, args.hold_heading = bool(args.settle_pay), bool(args.hold_heading)
     args.tracks_in_turn, args.centred_base = bool(args.tracks_in_turn), bool(args.centred_base)
+    args.fused_heading = bool(args.fused_heading)
     if args.task != "prop" and (args.time_to_go or args.end_term or args.settle_pay
                                 or args.centred_base):
         raise SystemExit("--time-to-go, --end-term, --settle-pay and --centred-base are built for "
@@ -244,6 +246,8 @@ def train(args) -> None:
         raise SystemExit("--hold-heading is built for the turn task only")
     if args.task == "prop" and args.tracks_in_turn:
         raise SystemExit("--tracks-in-turn is built for the turn task only")
+    if args.task == "prop" and args.fused_heading:
+        raise SystemExit("--fused-heading is built for the turn task only")
     if args.tracks_in_turn and args.mode != "residual":
         raise SystemExit("--tracks-in-turn is built for residual mode only: it zeroes the "
                          "policy's correction to the track commands outside the turn")
@@ -473,6 +477,10 @@ def main(argv: list[str] | None = None) -> None:
                                  "lead, stronger feedback, a dead-zone jump) instead of the one "
                                  "tuned to the nominal machine; the scored baseline stays the "
                                  "nominal one")
+    train_args.add_argument("--fused-heading", action="store_true",
+                            help="turn: build the heading estimate from the gyro, less its bias "
+                                 "taken before the turn, and the swing angle sensor, instead of "
+                                 "integrating the gyro less the swing speed sensor")
     train_args.add_argument("--resume", action="store_true",
                             help="continue from --out; --steps stays the total")
     score_args = commands.choices["score"]

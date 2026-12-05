@@ -1,6 +1,7 @@
 import csv
 import itertools
 import json
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -10,15 +11,17 @@ from hma.machine import machine_prefix
 from hma.train.evaluate import config_settings, read_config
 from hma.train.scene import (
     EVENTS,
+    FRAME,
     HISTORY,
     TO_GO_SCALE,
     PropScene,
+    _wrap,
     conditions,
     end_reward,
     hold_reward,
 )
 from hma.train.task import DEV_BASE, Settings, TurnSettings
-from hma.train.turn import ACTIONS, TurnScene
+from hma.train.turn import ACTIONS, TurnScene, _heading
 
 SEED = DEV_BASE + 3
 VALVES = 4
@@ -27,6 +30,9 @@ TO_GO = replace(Settings(), time_to_go=True)
 END = replace(Settings(), time_to_go=True, end_term=True)
 SETTLE = replace(END, settle_pay=True)
 HOLD = replace(TurnSettings(), hold_heading=True)
+FUSED = replace(TurnSettings(), fused_heading=True)
+HEADING_TO_GO = [frame * TurnScene.frame + FRAME + 3 for frame in range(HISTORY)]
+DRAWN_SEED = DEV_BASE + 2
 
 
 def expected_to_go(task, k):
@@ -694,6 +700,98 @@ def test_a_checkpoint_with_tracks_in_turn_keeps_it_through_a_resume(tmp_path):
     config = read_config(run / "checkpoint")
     assert config["timesteps"] == 800
     assert config["tracks_in_turn"] and config_settings(config, "turn").tracks_in_turn
+
+
+def heading_error(scene):
+    true = _wrap(_heading(scene._base_rot()[0]) - scene.heading0[0])
+    return math.degrees(_wrap(scene.heading_est[0] - true))
+
+
+def turn_with_and_without_the_fused_heading(rung, seed, after):
+    off, on = TurnScene(1, rung), TurnScene(1, rung, settings=FUSED)
+    seen = [(off.reset(0, seed)[None], on.reset(0, seed)[None])]
+    gaps = []
+    while off.k[0] * off.period < off.tasks[0].turn_span[1] + after:
+        a, ra, da, _ = off.step(np.zeros((1, ACTIONS)))
+        b, rb, db, _ = on.step(np.zeros((1, ACTIONS)))
+        assert not da[0]
+        assert np.array_equal(ra, rb) and np.array_equal(da, db)
+        assert np.array_equal(off.data.qpos, on.data.qpos)
+        seen.append((a, b))
+        gaps.append(abs(heading_error(on) - heading_error(off)))
+    for a, b in seen:
+        assert set(np.flatnonzero(a[0] != b[0])) <= set(HEADING_TO_GO)
+    assert not np.array_equal(seen[-1][0], seen[-1][1])
+    return off, on, gaps
+
+
+def test_the_fused_heading_changes_only_the_heading_to_go_and_is_closer_on_a_drawn_machine():
+    off, on, _ = turn_with_and_without_the_fused_heading("machines", DRAWN_SEED, 0.0)
+    assert abs(heading_error(on)) < 0.5 < 1.5 < abs(heading_error(off))
+
+
+def test_the_fused_heading_agrees_with_the_integrated_one_with_no_sensor_noise():
+    _, _, gaps = turn_with_and_without_the_fused_heading("nominal", SEED, 1.0)
+    assert max(gaps) < 0.5 and gaps[-1] < 0.1
+
+
+@pytest.mark.parametrize("seed, push", [(SEED, 0.5), (SEED, 1.0), (DEV_BASE + 2, 1.0)])
+def test_the_fused_heading_does_not_take_a_swing_before_the_turn_as_gyro_bias(seed, push):
+    scene = TurnScene(1, "nominal", settings=FUSED)
+    scene.reset(0, seed)
+    swing = np.zeros((1, ACTIONS))
+    swing[0, 0] = push
+    while scene.k[0] * scene.period < scene.tasks[0].turn_span[1]:
+        k = int(scene.k[0])
+        if k * scene.period <= scene.tasks[0].turn_span[0]:
+            swung = math.degrees(abs(_wrap(scene.data.qpos[scene._swing_q[0]])))
+        _, _, done, _ = scene.step(swing if 20 <= k < 30 else np.zeros((1, ACTIONS)))
+        assert not done[0]
+    assert swung > 1.0
+    assert abs(heading_error(scene)) < 0.5
+
+
+def test_the_fused_heading_is_refused_for_propping_and_read_from_config(tmp_path):
+    with pytest.raises(ValueError, match="turning task only"):
+        PropScene(1, "nominal", settings=replace(Settings(), fused_heading=True))
+    with pytest.raises(ValueError, match="turning task only"):
+        PropScene.bounds(replace(Settings(), fused_heading=True))
+    for task in ({}, {"task": "prop"}):
+        config = {"scale": 0.3, "mode": "residual", "fused_heading": True, **task}
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="turning task only"):
+            read_config(tmp_path)
+    for mode in ("residual", "direct"):
+        config = {"task": "turn", "scale": 0.3, "mode": mode, "fused_heading": True}
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        assert config_settings(read_config(tmp_path), "turn").fused_heading
+    del config["fused_heading"]
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert not config_settings(read_config(tmp_path), "turn").fused_heading
+    assert TurnScene(1, "nominal", settings=FUSED).obs_size == TurnScene(1, "nominal").obs_size
+
+
+@pytest.mark.train_extra
+def test_train_refuses_the_fused_heading_on_the_propping_task(tmp_path):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="turn task only"):
+        main(["train", "--out", str(tmp_path / "run"), "--fused-heading", "--smoke"])
+
+
+@pytest.mark.train_extra
+def test_a_checkpoint_with_the_fused_heading_keeps_it_through_a_resume(tmp_path):
+    from hma.train.__main__ import main
+
+    run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
+    main(["train", "--out", str(run), "--task", "turn", "--fused-heading", "--steps", "400",
+          "--batch", "80", *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["fused_heading"] and config_settings(config, "turn").fused_heading
+    main(["train", "--out", str(run), "--resume", "--steps", "800", *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["timesteps"] == 800
+    assert config["fused_heading"] and config_settings(config, "turn").fused_heading
 
 
 @pytest.mark.train_extra
