@@ -9,7 +9,15 @@ import math
 import mujoco
 import numpy as np
 
-from hma.hydraulics import NOMINAL, BaseController, CentredController, Hydraulics, draw_machine
+from hma.hydraulics import (
+    NOMINAL,
+    BaseController,
+    CentredController,
+    Hydraulics,
+    Machine,
+    ToldController,
+    draw_machine,
+)
 from hma.hydraulics.layer import JOINTS, STATE, SWING
 from hma.machine import TIP_SITE, inverse_kinematics, load_scene, machine_prefix
 from hma.machine.contact import draw_friction, set_friction
@@ -126,6 +134,10 @@ SETTLE_ALONE = ("settle pay moves part of the end term to the end of the hold, s
                 "term")
 CENTRED_RESIDUAL = ("the centred base is built for residual mode only: in direct mode no base "
                     "controller adds to the policy's action")
+TOLD_RESIDUAL = ("the told base is built for residual mode only: in direct mode no base "
+                 "controller adds to the policy's action")
+TOLD_CENTRED = ("the told base and the centred base each replace the base controller, so only one "
+                "of them can be on")
 LOSS_ALONE = ("pay at loss moves the pass bonus of the end term to the decisions where the landing "
               "or the hold fails, so it needs the end term")
 LOSS_SETTLE = ("pay at loss and settle pay both move the hold condition's share of the end term, "
@@ -256,6 +268,10 @@ class PropScene:
             raise ValueError(GENTLE_ALONE)
         if self.settings.centred_base and mode != "residual":
             raise ValueError(CENTRED_RESIDUAL)
+        if self.settings.told_base and mode != "residual":
+            raise ValueError(TOLD_RESIDUAL)
+        if self.settings.told_base and self.settings.centred_base:
+            raise ValueError(TOLD_CENTRED)
         self.obs_size = len(self.bounds(self.settings)[0])
         model = load_scene(n)
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_WARMSTART)
@@ -449,14 +465,17 @@ class PropScene:
             self.layer.reset(index, machine, self._start(task))
         self.seeds[index], self.tasks[index], self.machines[index] = seed, task, machine
         self.grounds[index], self.frictions[index], self.heights[index] = ground, friction, height
-        self.controllers[index] = self._controller(task)
+        self.controllers[index] = self._controller(task, machine)
 
     def _draw(self, seed: int, surface) -> Task:
         return draw_task(seed, self.settings, self.pivot, surface, self.period)
 
-    def _controller(self, task: Task):
+    def _controller(self, task: Task, machine: Machine):
+        path = PropPath(task, self.pivot)
+        if self.settings.told_base:
+            return ToldController(path, CONTROL_HZ, machine)
         base = CentredController if self.settings.centred_base else BaseController
-        return base(PropPath(task, self.pivot), CONTROL_HZ)
+        return base(path, CONTROL_HZ)
 
     def reset(self, index: int, seed: int, task: Task | None = None) -> np.ndarray:
         if task is None:
@@ -893,7 +912,7 @@ class PropScene:
             self._apply(index, grounds[index], frictions[index])
             self.layer.machines[index] = machines[index]
             self.layer._apply_mass(index, machines[index])
-            self.controllers[index] = self._controller(tasks[index])
+            self.controllers[index] = self._controller(tasks[index], machines[index])
         set_const(self.model, self.layer._scratch)
         self.seeds = list(snapshot["seeds"])
         self.tasks, self.machines, self.grounds = list(tasks), list(machines), list(grounds)

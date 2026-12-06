@@ -29,12 +29,13 @@ COMMAND_NOISE = 0.02
 SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
           "task", "time_to_go", "end_term", "settle_pay", "hold_heading", "tracks_in_turn",
-          "fused_heading", "gamma", "centred_base", "pay_at_loss", "gentle_lowering")
+          "fused_heading", "gamma", "centred_base", "told_base", "pay_at_loss",
+          "gentle_lowering")
 ROLLOUT = {"prop": 350, "turn": 400}
 OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term",
            "settle_pay": "settle pay", "hold_heading": "the heading held after the turn",
            "tracks_in_turn": "track corrections inside the turn only",
-           "centred_base": "the centred base",
+           "centred_base": "the centred base", "told_base": "the told base",
            "fused_heading": "the fused heading estimate", "pay_at_loss": "pay at loss",
            "gentle_lowering": "gentle lowering"}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
@@ -239,7 +240,7 @@ def train(args) -> None:
     args.settle_pay, args.hold_heading = bool(args.settle_pay), bool(args.hold_heading)
     args.tracks_in_turn, args.centred_base = bool(args.tracks_in_turn), bool(args.centred_base)
     args.fused_heading, args.pay_at_loss = bool(args.fused_heading), bool(args.pay_at_loss)
-    args.gentle_lowering = bool(args.gentle_lowering)
+    args.gentle_lowering, args.told_base = bool(args.gentle_lowering), bool(args.told_base)
     if args.task != "prop" and args.settle_pay:
         raise SystemExit("--settle-pay is built for the prop task only")
     if args.task == "prop" and args.hold_heading:
@@ -254,6 +255,12 @@ def train(args) -> None:
     if args.centred_base and args.mode != "residual":
         raise SystemExit("--centred-base is built for residual mode only: in direct mode no base "
                          "controller adds to the policy's action")
+    if args.told_base and args.mode != "residual":
+        raise SystemExit("--told-base is built for residual mode only: in direct mode no base "
+                         "controller adds to the policy's action")
+    if args.told_base and args.centred_base:
+        raise SystemExit("--told-base and --centred-base each replace the base controller, so "
+                         "only one of them can be on")
     if args.end_term and not args.time_to_go:
         raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
                          "the controller cannot see how far off the end it pays at is")
@@ -498,6 +505,14 @@ def main(argv: list[str] | None = None) -> None:
                                  "re-centring that finds the swing dead zone) instead of the one "
                                  "tuned to the nominal machine; the scored baseline stays the "
                                  "nominal one")
+    train_args.add_argument("--told-base", action="store_true",
+                            help="residual: add the policy's correction to a base controller "
+                                 "told the drawn machine's true parameters (valve delays, lags, "
+                                 "dead zones, curves, gains, spool flows, sensor latency and "
+                                 "pressure offsets; for turning also the track dead band) "
+                                 "instead of the one tuned to the nominal machine; it reads the "
+                                 "simulator's truth, so it measures a ceiling for a calibrated "
+                                 "controller; the scored baseline stays the nominal one")
     train_args.add_argument("--fused-heading", action="store_true",
                             help="turn: build the heading estimate from the gyro, less its bias "
                                  "taken before the turn, and the swing angle sensor, instead of "

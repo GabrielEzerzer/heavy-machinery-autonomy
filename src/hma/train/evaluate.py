@@ -23,6 +23,8 @@ from hma.train.scene import (
     LOSS_ALONE,
     LOSS_SETTLE,
     SETTLE_ALONE,
+    TOLD_CENTRED,
+    TOLD_RESIDUAL,
     TURN_ONLY,
     PropScene,
     warm_compiled_step,
@@ -77,8 +79,8 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 def read_config(path: Path) -> dict:
     config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
               "settle_pay": False, "pay_at_loss": False, "hold_heading": False,
-              "tracks_in_turn": False, "centred_base": False, "fused_heading": False,
-              "gentle_lowering": False,
+              "tracks_in_turn": False, "centred_base": False, "told_base": False,
+              "fused_heading": False, "gentle_lowering": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
     if (config.get("task") or "prop") != "prop" and config["settle_pay"]:
         raise ValueError(f"{path} holds settle pay for the {config['task']} task; {PROP_ONLY}")
@@ -92,6 +94,10 @@ def read_config(path: Path) -> dict:
                          f"{RESIDUAL_ONLY}")
     if config["centred_base"] and config.get("mode") == "direct":
         raise ValueError(f"{path} holds the centred base in direct mode; {CENTRED_RESIDUAL}")
+    if config["told_base"] and config.get("mode") == "direct":
+        raise ValueError(f"{path} holds the told base in direct mode; {TOLD_RESIDUAL}")
+    if config["told_base"] and config["centred_base"]:
+        raise ValueError(f"{path} holds both the told base and the centred base; {TOLD_CENTRED}")
     if config["end_term"] and not config["time_to_go"]:
         raise ValueError(f"{path} holds the end term without time to go; {END_ALONE}")
     if config["settle_pay"] and not config["end_term"]:
@@ -115,6 +121,7 @@ def config_settings(config: dict, task: str = "prop") -> Settings:
                                      hold_heading=bool(config.get("hold_heading")),
                                      tracks_in_turn=bool(config.get("tracks_in_turn")),
                                      centred_base=bool(config.get("centred_base")),
+                                     told_base=bool(config.get("told_base")),
                                      fused_heading=bool(config.get("fused_heading")))
 
 

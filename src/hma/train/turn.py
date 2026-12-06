@@ -1,7 +1,7 @@
 """The turning scene: a PropScene whose machines prop on the bucket, counter-rotate their tracks to
 a new heading while propped, set down and re-centre the upper structure; its six commands, sensed
-heading, drive-wheel travel, pass rule and early ends, the scripted baseline, and a scripted base
-set for the middle of the machine draws."""
+heading, drive-wheel travel, pass rule and early ends, the scripted baseline, and scripted bases
+set for the middle of the machine draws or told the machine's parameters."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import math
 
 import numpy as np
 
-from hma.hydraulics import BaseController
+from hma.hydraulics import BaseController, Machine, ToldController
 from hma.hydraulics.circuit import valve_opening
 from hma.hydraulics.controller import (
     CENTRED_DEADBAND,
@@ -17,9 +17,11 @@ from hma.hydraulics.controller import (
     CENTRED_LEAD,
     CONTROLLER_RAMP,
     across_deadband,
+    told_command,
 )
 from hma.hydraulics.layer import JOINTS, SWING
 from hma.machine.mass import GAUGE
+from hma.machine.model import TIMESTEP
 from hma.machine.tracks import WHEEL_RADIUS, drives
 from hma.train.scene import (
     CAUSES,
@@ -80,6 +82,10 @@ WIDEN = 0.07
 WIDEST = 0.4
 NARROW = 0.03
 START_STATE = (math.nan, 0.0, math.nan, math.nan, 0.0, CENTRED_DEADBAND, math.nan, 0.0)
+TOLD_START = (math.nan, 0.0)
+TOLD_EXTRA = 0.2
+TOLD_CAP = 0.45
+TOLD_CAP_TIME = 0.3
 TURN_EVENTS = 8
 PROP_ONLY = "settle pay is built for the propping task only"
 RESIDUAL_ONLY = ("keeping the track corrections to the turn is built for residual mode only: it "
@@ -274,6 +280,89 @@ class CentredTurnController:
         return np.clip(out, -1.0, 1.0)
 
 
+class ToldTurnController:
+    def __init__(self, task: TurnTask, pivot: tuple[float, float, float], machine: Machine,
+                 band: np.ndarray, control_hz: float = CONTROL_HZ):
+        self.task, self.machine, self.band = task, machine, np.asarray(band, float)
+        self.period = 1.0 / control_hz
+        dead = np.round(machine.delay / TIMESTEP) * TIMESTEP + machine.lag
+        path = EarlyPath(PropPath(task, pivot), task.rest + task.ramp_up, float(dead[1:].max()))
+        self.arm = ToldController(path, control_hz, machine)
+        self.gains = np.minimum(self.arm.gain, FEEDBACK_TIME / (self.arm.leads + self.arm.latency
+                                                                + self.period))
+        self.swing_lead = float(dead[SWING])
+        self.ahead = self.swing_lead + machine.sensor_latency + TOLD_EXTRA
+        self.cap = min(TOLD_CAP, TOLD_CAP_TIME / self.ahead)
+        rear = abs(pivot[0])
+        self.reach = rear * (1.0 + rear / task.prop_x)
+
+    def swing_command(self, area: float) -> float:
+        if not area:
+            return 0.0
+        opening = np.zeros(JOINTS)
+        opening[SWING] = area
+        return float(told_command(opening, self.machine, CONTROLLER_RAMP)[SWING])
+
+    def joints(self, t: float, positions: np.ndarray, pressures: np.ndarray) -> np.ndarray:
+        task = self.task
+        start, end = task.turn_span
+        gains = self.gains.copy()
+        for j in QUIET:
+            if start - self.arm.leads[j] <= t < end:
+                gains[j] = 0.0
+        if end <= t < end + task.ramp_down:
+            gains[BUCKET] = 0.0
+        if t < start:
+            pressures = np.array(pressures, float)
+            if pressures[1, 1] > LIFTING:
+                pressures[1, 1] = max(pressures[1, 1], LIFT_PRESSURE)
+        return self.arm.track(t, positions, pressures, gains)
+
+    def recentre(self, history: np.ndarray, speed: float, state: np.ndarray) -> float:
+        smooth, calls = state
+        smooth = speed if math.isnan(smooth) else smooth + FILTER * (speed - smooth)
+        calls += 1
+        recent = _wrap(history[-int(min(calls, 5)):])
+        near, slow = float(np.mean(recent[-3:])), float(np.mean(recent))
+        ahead = near + self.ahead * smooth
+        area = float(np.clip(-PULL * ahead - DAMP * smooth, -self.cap, self.cap))
+        if area * near > 0.0:
+            area = 0.0
+        if abs(ahead) < SETTLED and abs(smooth) < STILL:
+            area = 0.0
+        elif abs(slow) > SETTLED and abs(smooth) < STILL:
+            area = -math.copysign(max(abs(area), FLOOR), slow)
+        state[:] = (smooth, calls)
+        return self.swing_command(area)
+
+    def __call__(self, t: float, positions: np.ndarray, pressures: np.ndarray,
+                 history: np.ndarray, speed: float, state: np.ndarray) -> np.ndarray:
+        task = self.task
+        out = np.zeros(ACTIONS)
+        out[:JOINTS] = self.joints(t, positions, pressures)
+        start, end = task.turn_span
+        centre = task.recentre_span[0]
+        if start <= t < end:
+            rate = task.heading_rate(t)
+            forward = self.reach * abs(task.heading_at(t)) * abs(rate)
+            share = np.clip(np.array([forward - rate * HALF_GAUGE, forward + rate * HALF_GAUGE])
+                            / TRACK_SPEED, -1.0, 1.0)
+            out[JOINTS:] = np.sign(share) * (self.band + np.abs(share) * (1.0 - self.band))
+        if start - self.swing_lead <= t < end - self.swing_lead:
+            out[SWING] = self.swing_command(-math.copysign(SWING_OPEN, task.heading))
+        elif t < centre:
+            out[SWING] = 0.0
+        else:
+            out[SWING] = self.recentre(history, speed, state)
+        return np.clip(out, -1.0, 1.0)
+
+
+def track_band(seed: int, drawn: bool) -> np.ndarray:
+    if not drawn:
+        return np.full(2, TRACK_DEADBAND)
+    return np.random.default_rng((seed, TRACK_BAND_STREAM)).uniform(*TRACK_BAND_RANGE, 2)
+
+
 class TurnScene(PropScene):
     actions = ACTIONS
     frame = TURN_FRAME
@@ -283,7 +372,7 @@ class TurnScene(PropScene):
                       "turn_started", "turn_slide", "peak_roll", "belt_heading", "stray_travel",
                       "stray_distance", "track_band", "turn_heading", "gyro_heading",
                       "swing_seen", "still_count", "still_sum", "still_moment", "heading_fused",
-                      "swing_history", "swing_speed", "centred_state")
+                      "swing_history", "swing_speed", "centred_state", "told_state")
     settings_type = TurnSettings
     events = TURN_EVENTS
     conditions = staticmethod(turn_conditions)
@@ -327,37 +416,39 @@ class TurnScene(PropScene):
         self.swing_history = np.zeros((n, HISTORY_SIZE))
         self.swing_speed = np.zeros(n)
         self.centred_state = np.tile(START_STATE, (n, 1))
+        self.told_state = np.tile(TOLD_START, (n, 1))
 
     def _draw(self, seed: int, surface) -> TurnTask:
         return draw_turn_task(seed, self.settings, self.pivot, self.period)
 
-    def _controller(self, task: TurnTask) -> TurnController | CentredTurnController:
+    def _controller(self, task: TurnTask, machine: Machine
+                    ) -> TurnController | CentredTurnController | ToldTurnController:
+        if self.settings.told_base:
+            return ToldTurnController(task, self.pivot, machine,
+                                      track_band(task.seed, RUNGS[self.rung].machines))
         if self.settings.centred_base:
             return CentredTurnController(task, self.pivot)
         return TurnController(task, self.pivot)
 
     def baseline(self) -> np.ndarray:
-        if not self.settings.centred_base:
+        centred, told = self.settings.centred_base, self.settings.told_base
+        if not (centred or told):
             return super().baseline()
         sensed = self.layer.observe()
         out = np.zeros((self.n, self.actions))
         for i, controller in enumerate(self.controllers):
             if controller is not None and self.active[i]:
-                out[i] = controller(self.k[i] * self.period, sensed.positions[i],
-                                    sensed.pressures[i], self.swing_history[i],
-                                    self.swing_speed[i], self.heading_fused[i],
-                                    self.centred_state[i])
+                seen = (self.k[i] * self.period, sensed.positions[i], sensed.pressures[i],
+                        self.swing_history[i], self.swing_speed[i])
+                out[i] = (controller(*seen, self.heading_fused[i], self.centred_state[i])
+                          if centred else controller(*seen, self.told_state[i]))
         return out
 
     def _base_rot(self) -> np.ndarray:
         return _matrices(self.data.qpos[self._base_q[:, None] + np.arange(3, 7)])
 
     def _begin(self, index: int) -> None:
-        if RUNGS[self.rung].machines:
-            rng = np.random.default_rng((self.seeds[index], TRACK_BAND_STREAM))
-            self.track_band[index] = rng.uniform(*TRACK_BAND_RANGE, 2)
-        else:
-            self.track_band[index] = TRACK_DEADBAND
+        self.track_band[index] = track_band(self.seeds[index], RUNGS[self.rung].machines)
         self.heading0[index] = _heading(self._base_rot()[index])
         self.heading_est[index] = 0.0
         self.head_total[index] = 0.0
@@ -376,12 +467,13 @@ class TurnScene(PropScene):
         self.still_moment[index] = 0.0
         self.heading_fused[index] = 0.0
         self.centred_state[index] = START_STATE
+        self.told_state[index] = TOLD_START
 
     def _sense(self, index: int, sensed, gyro: np.ndarray) -> None:
         swing, speed = sensed.positions[index, SWING], sensed.velocities[index, SWING]
         if self.settings.fused_heading or self.settings.centred_base:
             self._fuse(index, swing, speed, gyro[2])
-        if self.settings.centred_base:
+        if self.settings.centred_base or self.settings.told_base:
             if self.k[index] == 0:
                 self.swing_history[index] = swing
             else:

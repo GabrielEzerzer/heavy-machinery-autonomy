@@ -4,6 +4,7 @@ import json
 import math
 import pickle
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -1645,3 +1646,178 @@ def test_turning_gentle_lowering_forgives_lag_on_the_lowering_and_charges_a_fast
     fired = extra > 1e-6
     assert fired.sum() >= 3 and np.all(near[fired]) and np.all(falls[fired] > limit[fired])
     assert scored_off["landing"] >= TurnSettings().landing
+
+
+TOLD = replace(Settings(), told_base=True)
+TOLD_TURN = replace(TurnSettings(), told_base=True)
+TOLD_FIXTURE = Path(__file__).resolve().parents[1] / "mock" / "told"
+
+
+def test_the_told_bases_give_the_commands_of_the_scripts_they_were_ported_from():
+    from hma.hydraulics import ToldController
+    from hma.train.scene import CONTROL_HZ
+    from hma.train.task import PropPath
+    from hma.train.turn import ToldTurnController
+
+    recorded = json.loads((TOLD_FIXTURE / "prop.json").read_text(encoding="utf-8"))
+    scene = PropScene(1, "machines")
+    scene.reset(0, recorded["seed"])
+    told = ToldController(PropPath(scene.tasks[0], scene.pivot), CONTROL_HZ, scene.machines[0])
+    for row in recorded["states"]:
+        command = told(row["t"], np.array(row["positions"]), np.array(row["pressures"]))
+        np.testing.assert_allclose(command, row["command"], rtol=0.0, atol=1e-9)
+    centring = 0
+    for recorded in json.loads((TOLD_FIXTURE / "turn.json").read_text(encoding="utf-8")):
+        scene = TurnScene(1, "machines")
+        scene.reset(0, recorded["seed"])
+        told = ToldTurnController(scene.tasks[0], scene.pivot, scene.machines[0],
+                                  scene.track_band[0])
+        for row in recorded["states"]:
+            state = np.array(row["before"])
+            command = told(row["t"], np.array(row["positions"]), np.array(row["pressures"]),
+                           np.array(row["history"]), row["speed"], state)
+            np.testing.assert_allclose(command, row["command"], rtol=0.0, atol=1e-9)
+            np.testing.assert_allclose(state, row["after"], rtol=0.0, atol=1e-9)
+            centring += state[1] > 0 and command[0] != 0.0
+    assert centring > 20
+
+
+def test_the_told_base_sends_the_told_controllers_commands_for_the_drawn_machine():
+    from hma.hydraulics import BaseController, ToldController
+    from hma.train.scene import CONTROL_HZ
+    from hma.train.task import PropPath
+
+    scene = PropScene(1, "machines", settings=TOLD)
+    scene.reset(0, SEED)
+    assert type(scene.controllers[0]) is ToldController
+    assert scene.controllers[0].machine is scene.machines[0]
+    path = PropPath(scene.tasks[0], scene.pivot)
+    scripted = ToldController(path, CONTROL_HZ, scene.machines[0])
+    nominal = BaseController(path, CONTROL_HZ)
+    differs, done = 0, False
+    while not done:
+        sensed = scene.layer.observe()
+        t = scene.k[0] * scene.period
+        expected = scripted(t, sensed.positions[0], sensed.pressures[0])
+        differs += not np.allclose(expected, nominal(t, sensed.positions[0], sensed.pressures[0]))
+        _, _, ended, _ = scene.step(np.zeros((1, VALVES)))
+        assert np.array_equal(scene.sent[0], expected)
+        done = bool(ended[0])
+    assert differs > 100
+
+
+def test_the_told_turn_base_sends_its_commands_with_the_other_turning_options_on():
+    from hma.train.turn import SWING, TOLD_START, ToldTurnController
+
+    settings = replace(TURN_END, told_base=True, hold_heading=True, tracks_in_turn=True,
+                       fused_heading=True, pay_at_loss=True, gentle_lowering=True)
+    seeds = (RAMP_SEED, SEED)
+    scene = TurnScene(2, "machines", settings=settings)
+    for slot, seed in enumerate(seeds):
+        scene.reset(slot, seed)
+    assert all(type(c) is ToldTurnController for c in scene.controllers)
+    assert all(c.machine is m for c, m in zip(scene.controllers, scene.machines, strict=True))
+    assert np.array_equal([c.band for c in scene.controllers], scene.track_band)
+    scripted = [ToldTurnController(task, scene.pivot, machine, band) for task, machine, band
+                in zip(scene.tasks, scene.machines, scene.track_band, strict=True)]
+    states = np.tile(TOLD_START, (2, 1))
+    history = np.zeros((2, 10))
+    done = False
+    while not done:
+        sensed, mean = scene.layer.observe(), scene.layer.observe_mean()
+        if scene.k[0] == 0:
+            history[:] = mean.positions[:, SWING, None]
+        else:
+            history = np.concatenate([history[:, 1:], mean.positions[:, SWING, None]], axis=1)
+        t = scene.k[0] * scene.period
+        expected = np.array([scripted[i](t, sensed.positions[i], sensed.pressures[i], history[i],
+                                         mean.velocities[i, SWING], states[i]) for i in range(2)])
+        _, _, ended, _ = scene.step(np.zeros((2, ACTIONS)))
+        assert np.array_equal(scene.sent, expected)
+        assert np.array_equal(scene.told_state, states, equal_nan=True)
+        done = bool(ended.any())
+    assert t > max(task.recentre_span[0] for task in scene.tasks)
+    assert states[0, 1] > 0
+
+
+def test_the_told_turn_base_restores_mid_re_centring_bit_for_bit():
+    scene = TurnScene(2, "machines", settings=TOLD_TURN)
+    scene.reset(0, RAMP_SEED)
+    scene.reset(1, SEED)
+    start = int(scene.tasks[0].recentre_span[0] / scene.period) + 3
+    actions = np.random.default_rng(5).uniform(-0.05, 0.05, (start + 25, 2, ACTIONS))
+    for action in actions[:start]:
+        scene.step(action)
+    assert scene.told_state[0, 1] > 0
+    saved = pickle.loads(pickle.dumps(scene.snapshot()))
+    straight = [scene.step(action)[:3] for action in actions[start:]]
+    other = TurnScene(2, "machines", settings=TOLD_TURN)
+    other.reset(0, 11)
+    other.reset(1, 12)
+    other.step(actions[0])
+    other.restore(saved)
+    replay = [other.step(action)[:3] for action in actions[start:]]
+    assert all(np.array_equal(x, y) for a, b in zip(straight, replay, strict=True)
+               for x, y in zip(a, b, strict=True))
+    assert np.array_equal(scene.told_state, other.told_state, equal_nan=True)
+    assert np.array_equal(scene.sent, other.sent)
+
+
+def test_the_told_base_is_refused_in_direct_mode_or_with_the_centred_base_and_read_from_config(
+        tmp_path):
+    for scene, settings in ((PropScene, TOLD), (TurnScene, TOLD_TURN)):
+        with pytest.raises(ValueError, match="residual mode only"):
+            scene(1, "nominal", "direct", settings=settings)
+        with pytest.raises(ValueError, match="only one"):
+            scene(1, "nominal", settings=replace(settings, centred_base=True))
+        assert scene(1, "nominal", settings=settings).obs_size == scene(1, "nominal").obs_size
+    for task in ({}, {"task": "turn"}):
+        kind = task.get("task", "prop")
+        config = {"scale": 0.3, "mode": "direct", "told_base": True, **task}
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="residual mode only"):
+            read_config(tmp_path)
+        config.update(mode="residual", centred_base=True)
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="only one"):
+            read_config(tmp_path)
+        del config["centred_base"]
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        assert config_settings(read_config(tmp_path), kind).told_base
+        del config["told_base"]
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        assert not config_settings(read_config(tmp_path), kind).told_base
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("task", [[], ["--task", "turn"]])
+def test_train_refuses_the_told_base_in_direct_mode_or_with_the_centred_base(tmp_path, task):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="residual mode only"):
+        main(["train", "--out", str(tmp_path / "run"), *task, "--mode", "direct",
+              "--told-base", "--smoke"])
+    with pytest.raises(SystemExit, match="only one"):
+        main(["train", "--out", str(tmp_path / "run"), *task, "--told-base", "--centred-base",
+              "--smoke"])
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("options, steps", [
+    (["--time-to-go", "--end-term", "--pay-at-loss", "--gentle-lowering"], 350),
+    (["--task", "turn", "--tracks-in-turn", "--fused-heading", "--hold-heading"], 400)])
+def test_a_checkpoint_with_the_told_base_keeps_it_through_a_resume(tmp_path, options, steps):
+    from hma.train.__main__ import main
+
+    run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
+    main(["train", "--out", str(run), "--told-base", *options, "--steps", str(steps),
+          "--batch", str(steps // 5), *rollout])
+    task = "turn" if "turn" in options else "prop"
+    config = read_config(run / "checkpoint")
+    assert config["told_base"] and config_settings(config, task).told_base
+    main(["train", "--out", str(run), "--resume", "--steps", str(2 * steps), *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["timesteps"] == 2 * steps
+    settings = config_settings(config, task)
+    assert settings.told_base and not settings.centred_base
+    assert settings.end_term == (task == "prop") and settings.hold_heading == (task == "turn")
