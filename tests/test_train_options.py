@@ -2,6 +2,7 @@ import csv
 import itertools
 import json
 import math
+import pickle
 from dataclasses import replace
 
 import numpy as np
@@ -609,10 +610,13 @@ def drive_through_the_turn(settings, action, seeds=(SEED, SEED + 4)):
     return scene, steps
 
 
+@pytest.mark.parametrize("centred", [False, True])
 @pytest.mark.parametrize("on", [False, True])
-def test_tracks_in_turn_sends_the_baseline_track_commands_outside_the_turn_only_when_on(on):
+def test_tracks_in_turn_sends_the_baseline_track_commands_outside_the_turn_only_when_on(on,
+                                                                                        centred):
     action = np.tile([0.02, -0.02, 0.01, 0.0, 0.4, -0.4], (2, 1))
-    scene, steps = drive_through_the_turn(replace(TurnSettings(), tracks_in_turn=on), action)
+    settings = replace(TurnSettings(), tracks_in_turn=on, centred_base=centred)
+    scene, steps = drive_through_the_turn(settings, action)
     assert sum(inside[0] != inside[1] for inside, _, _ in steps) >= 8
     gain = scene.settings.smoothing
     for slot in range(2):
@@ -707,8 +711,10 @@ def heading_error(scene):
     return math.degrees(_wrap(scene.heading_est[0] - true))
 
 
-def turn_with_and_without_the_fused_heading(rung, seed, after):
-    off, on = TurnScene(1, rung), TurnScene(1, rung, settings=FUSED)
+def turn_with_and_without_the_fused_heading(rung, seed, after, base=None):
+    base = base or TurnSettings()
+    off = TurnScene(1, rung, settings=base)
+    on = TurnScene(1, rung, settings=replace(base, fused_heading=True))
     seen = [(off.reset(0, seed)[None], on.reset(0, seed)[None])]
     gaps = []
     while off.k[0] * off.period < off.tasks[0].turn_span[1] + after:
@@ -856,46 +862,150 @@ def test_the_centred_base_sends_the_centred_controllers_commands_under_a_zero_re
     assert differs > 10
 
 
-def test_the_centred_base_is_refused_for_turning_and_direct_mode_and_read_from_config(tmp_path):
+def test_the_centred_base_is_refused_in_direct_mode_and_read_from_config_for_both_tasks(tmp_path):
     with pytest.raises(ValueError, match="residual mode only"):
         PropScene(1, "nominal", "direct", settings=CENTRED)
-    with pytest.raises(ValueError, match="propping task only"):
-        TurnScene(1, "nominal", settings=replace(TurnSettings(), centred_base=True))
-    for config, message in (({"task": "turn", "mode": "residual"}, "propping task only"),
-                            ({"mode": "direct"}, "residual mode only")):
-        config = {"scale": 0.3, "centred_base": True, **config}
+    with pytest.raises(ValueError, match="residual mode only"):
+        TurnScene(1, "nominal", "direct", settings=CENTRED_TURN)
+    for task in ({}, {"task": "turn"}):
+        config = {"scale": 0.3, "mode": "direct", "centred_base": True, **task}
         (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match="residual mode only"):
             read_config(tmp_path)
-    config = {"scale": 0.3, "mode": "residual", "centred_base": True}
-    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    assert config_settings(read_config(tmp_path)).centred_base
-    del config["centred_base"]
-    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    assert not config_settings(read_config(tmp_path)).centred_base
+        config["mode"] = "residual"
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        kind = task.get("task", "prop")
+        assert config_settings(read_config(tmp_path), kind).centred_base
+        del config["centred_base"]
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        assert not config_settings(read_config(tmp_path), kind).centred_base
+    centred = TurnScene(1, "nominal", settings=CENTRED_TURN)
+    assert centred.obs_size == TurnScene(1, "nominal").obs_size
 
 
 @pytest.mark.train_extra
-@pytest.mark.parametrize("argv, message", [
-    (["--task", "turn", "--centred-base"], "prop task only"),
-    (["--mode", "direct", "--centred-base"], "residual mode only")])
-def test_train_refuses_the_centred_base_on_turning_and_in_direct_mode(tmp_path, argv, message):
+@pytest.mark.parametrize("task", [[], ["--task", "turn"]])
+def test_train_refuses_the_centred_base_in_direct_mode(tmp_path, task):
     from hma.train.__main__ import main
 
-    with pytest.raises(SystemExit, match=message):
-        main(["train", "--out", str(tmp_path / "run"), *argv, "--smoke"])
+    with pytest.raises(SystemExit, match="residual mode only"):
+        main(["train", "--out", str(tmp_path / "run"), *task, "--mode", "direct",
+              "--centred-base", "--smoke"])
 
 
 @pytest.mark.train_extra
-def test_a_checkpoint_with_the_centred_base_keeps_it_through_a_resume(tmp_path):
+@pytest.mark.parametrize("options, steps", [
+    ([], 350), (["--task", "turn", "--tracks-in-turn", "--fused-heading"], 400)])
+def test_a_checkpoint_with_the_centred_base_keeps_it_through_a_resume(tmp_path, options, steps):
     from hma.train.__main__ import main
 
     run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
-    main(["train", "--out", str(run), "--centred-base", "--steps", "350", "--batch", "70",
-          *rollout])
+    main(["train", "--out", str(run), "--centred-base", *options, "--steps", str(steps),
+          "--batch", str(steps // 5), *rollout])
+    task = "turn" if options else "prop"
     config = read_config(run / "checkpoint")
-    assert config["centred_base"] and config_settings(config).centred_base
-    main(["train", "--out", str(run), "--resume", "--steps", "700", *rollout])
+    assert config["centred_base"] and config_settings(config, task).centred_base
+    main(["train", "--out", str(run), "--resume", "--steps", str(2 * steps), *rollout])
     config = read_config(run / "checkpoint")
-    assert config["timesteps"] == 700
-    assert config["centred_base"] and config_settings(config).centred_base
+    assert config["timesteps"] == 2 * steps
+    settings = config_settings(config, task)
+    assert settings.centred_base
+    assert settings.tracks_in_turn == settings.fused_heading == bool(options)
+
+
+CENTRED_TURN = replace(TurnSettings(), centred_base=True)
+RAMP_SEED = DEV_BASE + 2
+
+
+def test_the_centred_turn_base_sends_the_scripted_commands_under_a_zero_residual():
+    from hma.train.turn import START_STATE, SWING, CentredTurnController, TurnController
+
+    seeds = (RAMP_SEED, SEED)
+    scene = TurnScene(2, "machines", settings=CENTRED_TURN)
+    for slot, seed in enumerate(seeds):
+        scene.reset(slot, seed)
+    assert all(type(c) is CentredTurnController for c in scene.controllers)
+    scripted = [CentredTurnController(task, scene.pivot) for task in scene.tasks]
+    nominal = [TurnController(task, scene.pivot) for task in scene.tasks]
+    states = np.tile(START_STATE, (2, 1))
+    history = np.zeros((2, 10))
+    finding, differs, done = np.zeros(2, int), 0, False
+    while not done:
+        sensed, mean = scene.layer.observe(), scene.layer.observe_mean()
+        if scene.k[0] == 0:
+            history[:] = mean.positions[:, SWING, None]
+        else:
+            history = np.concatenate([history[:, 1:], mean.positions[:, SWING, None]], axis=1)
+        t = scene.k[0] * scene.period
+        expected = np.array([scripted[i](t, sensed.positions[i], sensed.pressures[i], history[i],
+                                         mean.velocities[i, SWING], scene.heading_fused[i],
+                                         states[i]) for i in range(2)])
+        differs += sum(not np.allclose(expected[i], nominal[i](t, sensed.positions[i],
+                                                               sensed.pressures[i]))
+                       for i in range(2))
+        _, _, ended, _ = scene.step(np.zeros((2, ACTIONS)))
+        assert np.array_equal(scene.sent, expected)
+        assert np.array_equal(scene.centred_state, states, equal_nan=True)
+        finding += (states[:, 1] > 0) & (states[:, 4] == 0)
+        done = bool(ended.any())
+    assert t > max(task.recentre_span[0] for task in scene.tasks)
+    assert finding[0] > 3 and differs > 100
+
+
+def test_the_centred_turn_base_restores_mid_re_centring_bit_for_bit():
+    scene = TurnScene(2, "machines", settings=CENTRED_TURN)
+    scene.reset(0, RAMP_SEED)
+    scene.reset(1, SEED)
+    start = int(scene.tasks[0].recentre_span[0] / scene.period) + 3
+    actions = np.random.default_rng(5).uniform(-0.05, 0.05, (start + 25, 2, ACTIONS))
+    for action in actions[:start]:
+        scene.step(action)
+    assert scene.centred_state[0, 1] > 0 and scene.centred_state[0, 4] == 0
+    saved = pickle.loads(pickle.dumps(scene.snapshot()))
+    straight = [scene.step(action)[:3] for action in actions[start:]]
+    other = TurnScene(2, "machines", settings=CENTRED_TURN)
+    other.reset(0, 11)
+    other.reset(1, 12)
+    other.step(actions[0])
+    other.restore(saved)
+    replay = [other.step(action)[:3] for action in actions[start:]]
+    assert all(np.array_equal(x, y) for a, b in zip(straight, replay, strict=True)
+               for x, y in zip(a, b, strict=True))
+    assert np.array_equal(scene.data.qpos, other.data.qpos)
+    assert np.array_equal(scene.centred_state, other.centred_state, equal_nan=True)
+    assert np.array_equal(scene.sent, other.sent)
+
+
+def test_the_centred_turn_base_steers_by_the_fused_heading_whether_or_not_it_is_observed():
+    off, on, _ = turn_with_and_without_the_fused_heading("machines", DRAWN_SEED, 1.0,
+                                                         CENTRED_TURN)
+    assert np.array_equal(off.heading_fused, on.heading_fused)
+    assert np.array_equal(on.heading_est, on.heading_fused)
+    assert not np.array_equal(off.heading_est, off.heading_fused)
+
+
+def test_the_re_centring_ramps_the_swing_command_until_the_swing_moves():
+    from hma.train import footing
+    from hma.train.task import draw_turn_task
+    from hma.train.turn import START_STATE, CentredTurnController
+
+    task = draw_turn_task(SEED, TurnSettings(), footing.rear_pivot(), 0.1)
+    controller = CentredTurnController(task, footing.rear_pivot())
+    t0 = task.recentre_span[0]
+    state = np.array(START_STATE)
+    history = np.full(10, math.radians(2.0))
+    ramp = [controller.recentre(t0 + 0.1 * k, history, 0.0, state) for k in range(5)]
+    assert np.allclose(ramp, [-0.02 * k for k in range(5)]) and state[4] == 0
+    controller.recentre(t0 + 0.5, history, 0.2, state)
+    assert state[4] == 1 and state[5] == 0.0
+
+    state = np.array(START_STATE)
+    k = 0
+    while state[4] == 0:
+        controller.recentre(t0 + 0.1 * k, history, 0.0, state)
+        k += 1
+    assert k - 1 == 26 and state[5] == pytest.approx(0.2 * (2.6 - 1.2))
+
+    state = np.array(START_STATE)
+    assert controller.recentre(t0, np.full(10, math.radians(0.5)), 0.0, state) == 0.0
+    assert state[4] == 1 and state[5] == 0.125

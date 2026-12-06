@@ -1,6 +1,7 @@
 """The turning scene: a PropScene whose machines prop on the bucket, counter-rotate their tracks to
 a new heading while propped, set down and re-centre the upper structure; its six commands, sensed
-heading, drive-wheel travel, pass rule and early ends, and the scripted baseline."""
+heading, drive-wheel travel, pass rule and early ends, the scripted baseline, and a scripted base
+set for the middle of the machine draws."""
 
 from __future__ import annotations
 
@@ -9,6 +10,14 @@ import math
 import numpy as np
 
 from hma.hydraulics import BaseController
+from hma.hydraulics.circuit import valve_opening
+from hma.hydraulics.controller import (
+    CENTRED_DEADBAND,
+    CENTRED_LATENCY,
+    CENTRED_LEAD,
+    CONTROLLER_RAMP,
+    across_deadband,
+)
 from hma.hydraulics.layer import JOINTS, SWING
 from hma.machine.mass import GAUGE
 from hma.machine.tracks import WHEEL_RADIUS, drives
@@ -40,8 +49,36 @@ RECENTRE_FLOOR = 0.3
 RECENTRE_PUSH = math.radians(1.0)
 RECENTRE_DONE = math.radians(0.3)
 SWING_BLEND = 0.8
-PROP_ONLY = ("time to go, the end term, settle pay and the centred base are built for the propping "
-             "task only")
+SWING_LEAD = 0.8
+LEADS = np.array([SWING_LEAD, CENTRED_LEAD, CENTRED_LEAD, CENTRED_LEAD])
+FEEDBACK_TIME = 0.5
+QUIET = (1, 2, 3)
+BUCKET = 3
+LIFTING = 2.0e6
+LIFT_PRESSURE = 15.0e6
+HEADING_GAIN = 2.0
+HEADING_LATE = 0.2
+FILTER = 0.3
+AHEAD = SWING_LEAD + CENTRED_LATENCY + 0.2
+PULL = 0.9
+DAMP = 0.15
+PULL_CAP = min(0.45, 0.2 / AHEAD)
+SETTLED = math.radians(0.7)
+STILL = 0.03
+FLOOR = 0.05
+HISTORY_SIZE = 10
+FIND_RATE = 0.2
+FIND_MOVED = math.radians(1.2)
+FIND_SPEED = 0.04
+FIND_CAP = 0.5
+FIND_LATE = SWING_LEAD + CENTRED_LATENCY + 0.3
+FOUND_CAP = 0.3
+STUCK = SWING_LEAD + CENTRED_LATENCY + 0.6
+WIDEN = 0.07
+WIDEST = 0.4
+NARROW = 0.03
+START_STATE = (math.nan, 0.0, math.nan, math.nan, 0.0, CENTRED_DEADBAND, math.nan, 0.0)
+PROP_ONLY = "time to go, the end term and settle pay are built for the propping task only"
 RESIDUAL_ONLY = ("keeping the track corrections to the turn is built for residual mode only: it "
                  "zeroes the policy's correction to the track commands outside the turn")
 TURN_FIELDS = (
@@ -103,6 +140,114 @@ class TurnController:
         return np.clip(out, -1.0, 1.0)
 
 
+class EarlyPath:
+    def __init__(self, path: PropPath, ready: float, lead: float):
+        self.path, self.ready, self.squeeze = path, ready, ready / (ready - lead)
+
+    def __call__(self, t: float) -> tuple[np.ndarray, float]:
+        return self.path(max(t, min(t * self.squeeze, self.ready)))
+
+
+class CentredTurnController:
+    def __init__(self, task: TurnTask, pivot: tuple[float, float, float],
+                 control_hz: float = CONTROL_HZ):
+        self.task = task
+        self.period = 1.0 / control_hz
+        path = EarlyPath(PropPath(task, pivot), task.rest + task.ramp_up, CENTRED_LEAD)
+        self.arm = BaseController(path, control_hz)
+        self.gains = np.minimum(1.0, FEEDBACK_TIME / (LEADS + CENTRED_LATENCY + self.period))
+        rear = abs(pivot[0])
+        self.reach = rear * (1.0 + rear / task.prop_x)
+
+    def joints(self, t: float, positions: np.ndarray, pressures: np.ndarray) -> np.ndarray:
+        task, reference = self.task, self.arm.reference
+        start, end = task.turn_span
+        times = t + LEADS
+        ahead = np.r_[reference(times[SWING])[SWING], reference(times[1])[1:]]
+        late = times + self.period
+        beyond = np.r_[reference(late[SWING])[SWING], reference(late[1])[1:]]
+        feedforward = _wrap(beyond - ahead) / self.period
+        positions = np.asarray(positions, float)
+        pressures = np.array(pressures, float)
+        gains = self.gains.copy()
+        for j in QUIET:
+            if start - LEADS[j] <= t < end:
+                gains[j] = 0.0
+        if end <= t < end + task.ramp_down:
+            gains[BUCKET] = 0.0
+        if t < start and pressures[1, 1] > LIFTING:
+            pressures[1, 1] = max(pressures[1, 1], LIFT_PRESSURE)
+        speed = feedforward + gains * _wrap(reference(t - CENTRED_LATENCY) - positions)
+        opening = np.sign(speed) * valve_opening(positions, speed, pressures, CONTROLLER_RAMP)
+        return across_deadband(opening, CENTRED_DEADBAND, CONTROLLER_RAMP)
+
+    def recentre(self, t: float, history: np.ndarray, speed: float, state: np.ndarray) -> float:
+        smooth, calls, begun, first, found, deadband, stuck, side = state
+        smooth = FILTER * speed if math.isnan(smooth) else smooth + FILTER * (speed - smooth)
+        calls += 1
+        recent = _wrap(history[-int(min(calls, 5)):])
+        near, slow = float(np.mean(recent[-3:])), float(np.mean(recent))
+        ahead = near + AHEAD * smooth
+        area = float(np.clip(-PULL * ahead - DAMP * smooth, -PULL_CAP, PULL_CAP))
+        if area * near > 0.0:
+            area = 0.0
+        command = None
+        if not found:
+            if math.isnan(begun):
+                begun, first = t, float(np.mean(history))
+            level = FIND_RATE * (t - begun)
+            if abs(first) < SETTLED:
+                found = 1.0
+            elif ((calls >= 5 and abs(slow - first) > FIND_MOVED) or abs(smooth) > FIND_SPEED
+                  or level > FIND_CAP):
+                deadband = float(np.clip(FIND_RATE * (t - begun - FIND_LATE), 0.0, FOUND_CAP))
+                found = 1.0
+            else:
+                command = -math.copysign(level, first)
+        if command is None:
+            if abs(ahead) < SETTLED and abs(smooth) < STILL:
+                area, stuck = 0.0, math.nan
+            elif abs(slow) > SETTLED and abs(smooth) < STILL:
+                area = -math.copysign(max(abs(area), FLOOR), slow)
+                if math.isnan(stuck):
+                    stuck = t
+                if t - stuck > STUCK:
+                    deadband = min(deadband + WIDEN * self.period, WIDEST)
+            else:
+                stuck = math.nan
+            if abs(slow) > SETTLED:
+                now = math.copysign(1.0, slow)
+                if side and now != side:
+                    deadband = max(deadband - NARROW, 0.0)
+                side = now
+            command = float(across_deadband(area, deadband, CONTROLLER_RAMP)) if area else 0.0
+        state[:] = (smooth, calls, begun, first, found, deadband, stuck, side)
+        return command
+
+    def __call__(self, t: float, positions: np.ndarray, pressures: np.ndarray,
+                 history: np.ndarray, speed: float, heading: float,
+                 state: np.ndarray) -> np.ndarray:
+        task = self.task
+        out = np.zeros(ACTIONS)
+        out[:JOINTS] = self.joints(t, positions, pressures)
+        start, end = task.turn_span
+        centre = task.recentre_span[0]
+        if start - SWING_LEAD <= t < end - SWING_LEAD:
+            out[SWING] = -math.copysign(float(across_deadband(SWING_OPEN, CENTRED_DEADBAND,
+                                                              CONTROLLER_RAMP)), task.heading)
+        elif t < centre:
+            out[SWING] = 0.0
+        else:
+            out[SWING] = self.recentre(t, history, speed, state)
+        if start <= t < end:
+            rate = task.heading_rate(t) + HEADING_GAIN * (task.heading_at(t - HEADING_LATE)
+                                                          - heading)
+            forward = self.reach * abs(task.heading_at(t)) * abs(rate)
+            share = np.array([forward - rate * HALF_GAUGE, forward + rate * HALF_GAUGE])
+            out[JOINTS:] = track_command(np.clip(share / TRACK_SPEED, -1.0, 1.0))
+        return np.clip(out, -1.0, 1.0)
+
+
 class TurnScene(PropScene):
     actions = ACTIONS
     frame = TURN_FRAME
@@ -111,13 +256,14 @@ class TurnScene(PropScene):
     episode_arrays = (*EPISODE_ARRAYS, "heading0", "heading_est", "head_total", "turn_tip",
                       "turn_started", "turn_slide", "peak_roll", "belt_heading", "stray_travel",
                       "stray_distance", "track_band", "turn_heading", "gyro_heading",
-                      "swing_seen", "still_count", "still_sum", "still_moment")
+                      "swing_seen", "still_count", "still_sum", "still_moment", "heading_fused",
+                      "swing_history", "swing_speed", "centred_state")
     settings_type = TurnSettings
 
     @classmethod
     def bounds(cls, settings: TurnSettings | None = None) -> tuple[np.ndarray, np.ndarray]:
         if settings is not None and (settings.time_to_go or settings.end_term
-                                     or settings.settle_pay or settings.centred_base):
+                                     or settings.settle_pay):
             raise ValueError(PROP_ONLY)
         return cls.obs_low, cls.obs_high
 
@@ -149,12 +295,31 @@ class TurnScene(PropScene):
         self.still_count = np.zeros(n, np.intp)
         self.still_sum = np.zeros(n)
         self.still_moment = np.zeros(n)
+        self.heading_fused = np.zeros(n)
+        self.swing_history = np.zeros((n, HISTORY_SIZE))
+        self.swing_speed = np.zeros(n)
+        self.centred_state = np.tile(START_STATE, (n, 1))
 
     def _draw(self, seed: int, surface) -> TurnTask:
         return draw_turn_task(seed, self.settings, self.pivot, self.period)
 
-    def _controller(self, task: TurnTask) -> TurnController:
+    def _controller(self, task: TurnTask) -> TurnController | CentredTurnController:
+        if self.settings.centred_base:
+            return CentredTurnController(task, self.pivot)
         return TurnController(task, self.pivot)
+
+    def baseline(self) -> np.ndarray:
+        if not self.settings.centred_base:
+            return super().baseline()
+        sensed = self.layer.observe()
+        out = np.zeros((self.n, self.actions))
+        for i, controller in enumerate(self.controllers):
+            if controller is not None and self.active[i]:
+                out[i] = controller(self.k[i] * self.period, sensed.positions[i],
+                                    sensed.pressures[i], self.swing_history[i],
+                                    self.swing_speed[i], self.heading_fused[i],
+                                    self.centred_state[i])
+        return out
 
     def _base_rot(self) -> np.ndarray:
         return _matrices(self.data.qpos[self._base_q[:, None] + np.arange(3, 7)])
@@ -181,13 +346,24 @@ class TurnScene(PropScene):
         self.still_count[index] = 0
         self.still_sum[index] = 0.0
         self.still_moment[index] = 0.0
+        self.heading_fused[index] = 0.0
+        self.centred_state[index] = START_STATE
 
     def _sense(self, index: int, sensed, gyro: np.ndarray) -> None:
+        swing, speed = sensed.positions[index, SWING], sensed.velocities[index, SWING]
+        if self.settings.fused_heading or self.settings.centred_base:
+            self._fuse(index, swing, speed, gyro[2])
+        if self.settings.centred_base:
+            if self.k[index] == 0:
+                self.swing_history[index] = swing
+            else:
+                self.swing_history[index, :-1] = self.swing_history[index, 1:]
+                self.swing_history[index, -1] = swing
+            self.swing_speed[index] = speed
         if self.settings.fused_heading:
-            self._fuse(index, sensed.positions[index, SWING], sensed.velocities[index, SWING],
-                       gyro[2])
+            self.heading_est[index] = self.heading_fused[index]
         elif self.k[index] > 0:
-            self.heading_est[index] += self.period * (gyro[2] - sensed.velocities[index, SWING])
+            self.heading_est[index] += self.period * (gyro[2] - speed)
 
     def _fuse(self, index: int, swing: float, speed: float, yaw_rate: float) -> None:
         k = int(self.k[index])
@@ -209,8 +385,8 @@ class TurnScene(PropScene):
         drift = ((n * self.still_moment[index] - steps * self.still_sum[index]) / spread
                  if spread > 0 else 0.0)
         offset = (self.still_sum[index] - drift * steps) / n
-        self.heading_est[index] = (self.gyro_heading[index] - drift * k - offset
-                                   - self.swing_seen[index])
+        self.heading_fused[index] = (self.gyro_heading[index] - drift * k - offset
+                                     - self.swing_seen[index])
 
     def _frame(self, index: int, sensed, gyro, accel, tilt) -> np.ndarray:
         task = self.tasks[index]

@@ -77,10 +77,9 @@ def read_config(path: Path) -> dict:
               "centred_base": False, "fused_heading": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
     if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]
-                                                     or config["settle_pay"]
-                                                     or config["centred_base"]):
-        raise ValueError(f"{path} holds time to go, the end term, settle pay or the centred base "
-                         f"for the {config['task']} task; {PROP_ONLY}")
+                                                     or config["settle_pay"]):
+        raise ValueError(f"{path} holds time to go, the end term or settle pay for the "
+                         f"{config['task']} task; {PROP_ONLY}")
     if (config.get("task") or "prop") == "prop" and (config["hold_heading"]
                                                      or config["tracks_in_turn"]
                                                      or config["fused_heading"]):

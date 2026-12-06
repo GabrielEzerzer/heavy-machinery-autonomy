@@ -238,10 +238,9 @@ def train(args) -> None:
     args.settle_pay, args.hold_heading = bool(args.settle_pay), bool(args.hold_heading)
     args.tracks_in_turn, args.centred_base = bool(args.tracks_in_turn), bool(args.centred_base)
     args.fused_heading = bool(args.fused_heading)
-    if args.task != "prop" and (args.time_to_go or args.end_term or args.settle_pay
-                                or args.centred_base):
-        raise SystemExit("--time-to-go, --end-term, --settle-pay and --centred-base are built for "
-                         "the prop task only")
+    if args.task != "prop" and (args.time_to_go or args.end_term or args.settle_pay):
+        raise SystemExit("--time-to-go, --end-term and --settle-pay are built for the prop task "
+                         "only")
     if args.task == "prop" and args.hold_heading:
         raise SystemExit("--hold-heading is built for the turn task only")
     if args.task == "prop" and args.tracks_in_turn:
@@ -472,9 +471,11 @@ def main(argv: list[str] | None = None) -> None:
                                  "commands outside the scheduled turn, so there the tracks get "
                                  "the baseline's commands only")
     train_args.add_argument("--centred-base", action="store_true",
-                            help="prop, residual: add the policy's correction to a base "
-                                 "controller set for the middle of the machine draws (longer "
-                                 "lead, stronger feedback, a dead-zone jump) instead of the one "
+                            help="residual: add the policy's correction to a base controller "
+                                 "set for the middle of the machine draws (longer lead, stronger "
+                                 "feedback, a dead-zone jump; for turning also a quiet arm "
+                                 "through the turn, heading feedback on the tracks and a "
+                                 "re-centring that finds the swing dead zone) instead of the one "
                                  "tuned to the nominal machine; the scored baseline stays the "
                                  "nominal one")
     train_args.add_argument("--fused-heading", action="store_true",
