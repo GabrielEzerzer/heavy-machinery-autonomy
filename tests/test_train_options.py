@@ -26,7 +26,7 @@ from hma.train.scene import (
     reward,
 )
 from hma.train.task import DEV_BASE, Settings, TurnSettings
-from hma.train.turn import ACTIONS, TurnScene, _heading
+from hma.train.turn import ACTIONS, TURN_EVENTS, TurnScene, _heading, turn_conditions
 
 SEED = DEV_BASE + 3
 VALVES = 4
@@ -40,6 +40,10 @@ HOLD = replace(TurnSettings(), hold_heading=True)
 FUSED = replace(TurnSettings(), fused_heading=True)
 HEADING_TO_GO = [frame * TurnScene.frame + FRAME + 3 for frame in range(HISTORY)]
 DRAWN_SEED = DEV_BASE + 2
+TURN_TO_GO = replace(TurnSettings(), time_to_go=True)
+TURN_END = replace(TURN_TO_GO, end_term=True)
+TURN_STACKED = HISTORY * TurnScene.frame
+TURN_REFUSED = ("settle_pay", "pay_at_loss", "gentle_lowering")
 
 
 def expected_to_go(task, k):
@@ -107,38 +111,41 @@ def test_a_restored_environment_hands_back_the_time_to_go_it_was_saved_with():
         assert np.allclose(restored[i, STACKED:], expected_to_go(env.scene.tasks[i], 12))
 
 
-def test_the_turning_task_refuses_the_options(tmp_path):
-    every = {"time_to_go": True, "end_term": True, "settle_pay": True, "pay_at_loss": True,
-             "gentle_lowering": True}
-    for options in ({"time_to_go": True}, {"end_term": True}, {"settle_pay": True},
-                    {"pay_at_loss": True}, {"gentle_lowering": True}, every):
+def test_the_turning_task_refuses_the_propping_only_options(tmp_path):
+    for options in [{name: True} for name in TURN_REFUSED] + [dict.fromkeys(TURN_REFUSED, True)]:
+        settings = replace(TURN_END, **options)
         with pytest.raises(ValueError, match="propping task only"):
-            TurnScene(1, "nominal", settings=replace(TurnSettings(), **options))
+            TurnScene(1, "nominal", settings=settings)
         with pytest.raises(ValueError, match="propping task only"):
-            TurnScene.bounds(replace(TurnSettings(), **options))
-        config = {"task": "turn", "scale": 0.3, "mode": "residual", **options}
-        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
-        with pytest.raises(ValueError, match="propping task only"):
-            read_config(tmp_path)
+            TurnScene.bounds(settings)
+        for timed in ({}, {"time_to_go": True, "end_term": True}):
+            config = {"task": "turn", "scale": 0.3, "mode": "residual", **timed, **options}
+            (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            with pytest.raises(ValueError, match="propping task only"):
+                read_config(tmp_path)
 
 
 @pytest.mark.train_extra
-def test_no_observation_space_is_described_for_the_turning_task_with_time_to_go():
+def test_the_turning_observation_space_with_time_to_go_holds_its_eight_events():
     from hma.train.vec import spaces_for
 
+    obs, _ = spaces_for("turn", TURN_TO_GO)
+    assert obs.shape == (TURN_STACKED + TURN_EVENTS,) == (623,)
+    assert np.array_equal(obs.low[TURN_STACKED:], np.zeros(TURN_EVENTS))
+    assert np.allclose(obs.high[TURN_STACKED:], TurnSettings().longest / TO_GO_SCALE)
+    assert spaces_for("turn")[0].shape == (TURN_STACKED,)
     with pytest.raises(ValueError, match="propping task only"):
-        spaces_for("turn", replace(TurnSettings(), time_to_go=True))
+        spaces_for("turn", replace(TURN_END, settle_pay=True))
 
 
 @pytest.mark.train_extra
-@pytest.mark.parametrize("options", [["--time-to-go"], ["--time-to-go", "--end-term"],
-                                     ["--time-to-go", "--end-term", "--pay-at-loss"],
-                                     ["--time-to-go", "--end-term", "--gentle-lowering"]])
-def test_train_refuses_the_options_on_the_turning_task(tmp_path, options):
+@pytest.mark.parametrize("option", ["--settle-pay", "--pay-at-loss", "--gentle-lowering"])
+def test_train_refuses_the_propping_only_options_on_the_turning_task(tmp_path, option):
     from hma.train.__main__ import main
 
     with pytest.raises(SystemExit, match="prop task only"):
-        main(["train", "--out", str(tmp_path / "run"), "--task", "turn", *options, "--smoke"])
+        main(["train", "--out", str(tmp_path / "run"), "--task", "turn", "--time-to-go",
+              "--end-term", option, "--smoke"])
 
 
 def test_the_end_term_without_time_to_go_is_refused_by_the_scene_and_in_a_checkpoint(tmp_path):
@@ -1304,3 +1311,202 @@ def test_gentle_lowering_forgives_lag_on_the_lowering_and_charges_a_fast_fall_ne
     fired = extra > 1e-6
     assert fired.sum() >= 3 and np.all(near[fired]) and np.all(falls[fired] > limit[fired])
     assert scored_off["landing"] >= Settings().landing
+
+
+def test_turning_time_to_go_counts_down_to_each_event_of_its_schedule():
+    plain = TurnScene(1, "nominal", settings=replace(TurnSettings(), centred_base=True))
+    timed = TurnScene(1, "nominal", settings=replace(TURN_TO_GO, centred_base=True))
+    first = plain.reset(0, SEED), timed.reset(0, SEED)
+    task = timed.tasks[0]
+    start, end = task.turn_span
+    assert task.schedule == (task.rest, task.rest + task.ramp_up, start, end,
+                             end + task.ramp_down, *task.recentre_span, task.length)
+    assert task.schedule[4] == pytest.approx(task.length - task.final)
+    assert np.all(np.diff(task.schedule) > 0.0) and len(task.schedule) == TURN_EVENTS
+    assert task.length <= TurnSettings().longest == pytest.approx(
+        3.0 + 5.0 + 1.5 + 1.875 * 22.0 / 4.5 + 6.0 + 2.5 + 10.0 + 1.0)
+    assert np.array_equal(first[0], first[1][:TURN_STACKED])
+    assert np.array_equal(first[1][TURN_STACKED:], np.array(task.schedule) / TO_GO_SCALE)
+    high = timed.bounds(timed.settings)[1][TURN_STACKED:]
+    k, done = 0, False
+    while not done:
+        a, ra, da, ia = plain.step(np.zeros((1, ACTIONS)))
+        b, rb, db, ib = timed.step(np.zeros((1, ACTIONS)))
+        k, done = k + 1, bool(db[0])
+        assert np.array_equal(a[0], b[0, :TURN_STACKED]) and np.array_equal(ra, rb)
+        assert np.array_equal(da, db)
+        assert np.allclose(b[0, TURN_STACKED:], expected_to_go(task, k), atol=1e-12)
+        assert np.all(b[0, TURN_STACKED:] <= high)
+    assert np.array_equal(b[0, TURN_STACKED:], np.zeros(TURN_EVENTS))
+    assert ia[0] == ib[0] and ib[0]["truncated"] and "end_term" not in ib[0]
+
+
+def turn_info(**changes):
+    return {"cause": None, "hold_share": 1.0, "landing": 0.0, "bucket_down": False,
+            "front_down": True, "front_carried": 1.0, "front_speed": 0.0, "heading": 0.2,
+            "heading_error": 0.0, "belt_heading": 0.2, "turn_slide": 0.0, "peak_roll": 0.0,
+            "stray_travel": 0.0, "stray_distance": 0.0, "swing_left": 0.0, **changes}
+
+
+TURN_LOWEST_PASS = TURN_END.end_bonus + 2 * TURN_END.end_margin + 11 * TURN_END.end_margin / 2
+TURN_BOUNDS = {"heading_error": math.radians(1.5), "turn_slide": 0.15,
+               "peak_roll": math.radians(2.0), "belt_heading": math.radians(1.5),
+               "stray_travel": 0.05, "stray_distance": 0.25, "swing_left": math.radians(2.0)}
+
+
+def _turn_outcomes():
+    s = TurnSettings()
+    picks = {name: (0.0, bound, 2.5 * bound) for name, bound in TURN_BOUNDS.items()}
+    props = ({}, {"landing": 0.3}, {"hold_share": 0.79, "front_carried": 0.5},
+             {"bucket_down": True})
+    for prop, values in itertools.product(props, itertools.product(*picks.values())):
+        changes = dict(zip(picks, values, strict=True))
+        changes["belt_heading"] = 0.2 - changes["belt_heading"]
+        yield s, turn_info(**prop, **changes)
+
+
+def test_the_turning_conditions_are_the_pass_mark_with_a_margin_each():
+    s, kinds = TurnSettings(), set()
+    passing, failing = [], []
+    for _, info in _turn_outcomes():
+        checks = turn_conditions(s, info)
+        assert len(checks) == 14 and checks[:7] == conditions(s, info)
+        turn = [abs(info["heading_error"]) > s.heading_band, info["turn_slide"] > s.turn_slide,
+                info["peak_roll"] > s.peak_roll,
+                abs(info["heading"] - info["belt_heading"]) > s.belts,
+                info["stray_travel"] > s.stray_pass, info["stray_distance"] > s.distance_pass,
+                abs(info["swing_left"]) > s.centred]
+        assert [not ok for _, ok, _ in checks[7:]] == turn
+        assert all(-1.0 <= margin <= 1.0 for _, _, margin in checks)
+        assert all(margin >= 0.0 if ok else margin < 0.0 for _, ok, margin in checks[7:])
+        passed = all(ok for _, ok, _ in checks)
+        term = end_reward(TURN_END, info, listed=turn_conditions)
+        expected = (TURN_END.end_bonus * passed + TURN_END.end_margin
+                    * sum((1.0 + margin) / 2.0 for _, _, margin in checks[1:]))
+        assert term == pytest.approx(expected, abs=1e-12)
+        (passing if passed else failing).append(term)
+        kinds.add((passed, sum(turn)))
+    assert min(passing) > max(failing)
+    assert min(passing) >= TURN_LOWEST_PASS == 35.0 and max(failing) <= 25.0
+    assert {kind for _, kind in kinds} == set(range(8)) and (True, 0) in kinds
+
+
+def test_no_turning_condition_moves_the_end_term_by_more_than_its_margin_weight():
+    fail = {"landing": 1.0}
+    for name, bound in TURN_BOUNDS.items():
+        best, worst = (0.2, 0.2 + 10 * bound) if name == "belt_heading" else (0.0, 10 * bound)
+        spread = (end_reward(TURN_END, turn_info(**fail, **{name: best}), listed=turn_conditions)
+                  - end_reward(TURN_END, turn_info(**fail, **{name: worst}),
+                               listed=turn_conditions))
+        assert spread == pytest.approx(TURN_END.end_margin)
+    clean = turn_info()
+    assert end_reward(TURN_END, clean, listed=turn_conditions) == (
+        TURN_END.end_bonus + 13 * TURN_END.end_margin)
+    for ended in ({"cause": "stray"}, {"cut_short": True}):
+        assert end_reward(TURN_END, {**clean, **ended}, listed=turn_conditions) == 0.0
+
+
+TURN_SEEDS = {"passes": DEV_BASE, "landing": DEV_BASE + 5, "hold": DEV_BASE + 13,
+              "both": DEV_BASE + 23, "re-centring": DEV_BASE + 31}
+
+
+def test_the_turning_end_term_pays_the_pass_rules_conditions_once_at_the_scheduled_end():
+    seeds = list(TURN_SEEDS.values())
+    base = replace(TurnSettings(), centred_base=True)
+    plain = TurnScene(5, "machines", settings=replace(base, time_to_go=True))
+    paid = TurnScene(5, "machines", settings=replace(base, time_to_go=True, end_term=True))
+    for i, seed in enumerate(seeds):
+        assert np.array_equal(plain.reset(i, seed), paid.reset(i, seed))
+    finished = {}
+    while len(finished) < 5:
+        a, ra, da, ia = plain.step(np.zeros((5, ACTIONS)))
+        b, rb, db, ib = paid.step(np.zeros((5, ACTIONS)))
+        assert np.array_equal(a, b) and np.array_equal(da, db)
+        for i in set(range(5)) - set(finished):
+            if da[i]:
+                finished[i] = (ia[i], ib[i], rb[i] - ra[i], int(paid.k[i]))
+                plain.reset(i, seeds[i])
+                paid.reset(i, seeds[i])
+            else:
+                assert ra[i] == rb[i]
+    for i, name in enumerate(TURN_SEEDS):
+        scored, info, gap, k = finished[i]
+        assert paid.tasks[i].length - 1e-9 <= k * paid.period < paid.tasks[i].length + 0.1
+        assert scored["truncated"] and not info["truncated"] and info["cause"] is None
+        assert {key: v for key, v in info.items() if key not in ("truncated", "end_term")} == {
+            key: v for key, v in scored.items() if key != "truncated"}
+        checks = turn_conditions(paid.settings, info)[1:]
+        term = (END.end_bonus * info["passed"]
+                + END.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
+        assert info["end_term"] == pytest.approx(term, abs=1e-12)
+        assert info["end_term"] == end_reward(paid.settings, info, listed=turn_conditions)
+        assert gap == pytest.approx(term, abs=1e-4)
+        assert (term >= TURN_LOWEST_PASS) == info["passed"] == (name == "passes")
+        failed = {reason.split(" ")[0] for reason in paid.reasons(info)}
+        assert failed == {"passes": set(), "landing": {"a"}, "hold": {"hold"},
+                          "both": {"hold", "a", "heading", "upper"},
+                          "re-centring": {"upper"}}[name]
+
+
+def test_a_turning_early_end_and_a_cut_short_episode_earn_nothing_from_the_end_term():
+    early = TurnScene(1, "nominal", "direct", settings=TURN_END)
+    early.reset(0, SEED)
+    drive, done = np.zeros((1, ACTIONS)), [False]
+    drive[0, VALVES:] = 1.0
+    while not done[0]:
+        _, reward, done, info = early.step(drive)
+    assert info[0]["cause"] == "stray" and reward[0] == 0.0 and info[0]["end_term"] == 0.0
+    assert not info[0]["truncated"]
+
+    scene = TurnScene(3, "nominal", settings=TURN_END)
+    for i in range(3):
+        scene.reset(i, SEED + i)
+    for _ in range(2):
+        scene.step(np.zeros((3, ACTIONS)))
+    scene.data.xfrc_applied[scene.model.body(machine_prefix(1) + "bucket").id, 2] = 1e30
+    _, reward, done, info = scene.step(np.zeros((3, ACTIONS)))
+    assert done.all() and np.all(reward == 0.0)
+    assert info[1]["cause"] == "unstable" and not info[1]["truncated"]
+    for i in (0, 2):
+        assert info[i]["cut_short"] and info[i]["truncated"]
+    assert [i["end_term"] for i in info] == [0.0, 0.0, 0.0]
+
+
+def test_the_turning_end_term_is_refused_without_time_to_go_and_read_from_config(tmp_path):
+    with pytest.raises(ValueError, match="needs time to go"):
+        TurnScene(1, "nominal", settings=replace(TurnSettings(), end_term=True))
+    config = {"task": "turn", "scale": 0.3, "smoothing": 0.28, "mode": "residual",
+              "time_to_go": False, "end_term": True}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="end term without time to go"):
+        read_config(tmp_path)
+    for timed, settings in (({"time_to_go": True}, TURN_END),
+                            ({"time_to_go": True, "end_term": False}, TURN_TO_GO),
+                            ({"end_term": False}, TurnSettings())):
+        (tmp_path / "config.json").write_text(json.dumps({**config, **timed}), encoding="utf-8")
+        assert config_settings(read_config(tmp_path), "turn") == settings
+
+
+@pytest.mark.train_extra
+def test_train_refuses_the_turning_end_term_without_time_to_go(tmp_path):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="--end-term needs --time-to-go"):
+        main(["train", "--out", str(tmp_path / "run"), "--task", "turn", "--end-term", "--smoke"])
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("options, settings", [(["--time-to-go", "--end-term"], TURN_END)])
+def test_a_turning_checkpoint_with_the_end_term_keeps_it_through_a_resume(tmp_path, options,
+                                                                         settings):
+    from hma.train.__main__ import main
+
+    run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
+    main(["train", "--out", str(run), "--task", "turn", *options, "--steps", "400", "--batch",
+          "80", *rollout])
+    assert config_settings(read_config(run / "checkpoint"), "turn") == settings
+    main(["train", "--out", str(run), "--resume", "--steps", "800", *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["timesteps"] == 800 and config_settings(config, "turn") == settings
+    header, *lines = list(csv.reader(open(run / "curve.csv", encoding="utf-8")))
+    assert header[-1] == "mean_end_term"

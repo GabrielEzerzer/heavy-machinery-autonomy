@@ -31,8 +31,10 @@ from hma.train.scene import (
     HISTORY,
     PREVIEW,
     PropScene,
+    _margin,
     _matrices,
     _wrap,
+    conditions,
 )
 from hma.train.task import RUNGS, PropPath, TurnSettings, TurnTask, draw_turn_task
 
@@ -78,8 +80,8 @@ WIDEN = 0.07
 WIDEST = 0.4
 NARROW = 0.03
 START_STATE = (math.nan, 0.0, math.nan, math.nan, 0.0, CENTRED_DEADBAND, math.nan, 0.0)
-PROP_ONLY = ("time to go, the end term, settle pay, pay at loss and gentle lowering are built for "
-             "the propping task only")
+TURN_EVENTS = 8
+PROP_ONLY = "settle pay, pay at loss and gentle lowering are built for the propping task only"
 RESIDUAL_ONLY = ("keeping the track corrections to the turn is built for residual mode only: it "
                  "zeroes the policy's correction to the track commands outside the turn")
 TURN_FIELDS = (
@@ -95,6 +97,29 @@ TURN_LOW = np.tile(np.concatenate([FRAME_LOW, *[np.full(f[1], f[3]) for f in TUR
                    HISTORY)
 TURN_HIGH = np.tile(np.concatenate([FRAME_HIGH, *[np.full(f[1], f[4]) for f in TURN_FIELDS]]),
                     HISTORY)
+
+
+def _within(value: float, bound: float) -> tuple[bool, float]:
+    return not value > bound, _margin(bound - value, bound, bound)
+
+
+def turn_conditions(s: TurnSettings, info: dict) -> list[tuple[str, bool, float]]:
+    return conditions(s, info) + [
+        (f"final heading more than {math.degrees(s.heading_band):.1f} deg off the step",
+         *_within(abs(info["heading_error"]), s.heading_band)),
+        (f"bucket slid more than {s.turn_slide} m during the turn",
+         *_within(info["turn_slide"], s.turn_slide)),
+        (f"roll above {math.degrees(s.peak_roll):.0f} deg",
+         *_within(info["peak_roll"], s.peak_roll)),
+        (f"heading more than {math.degrees(s.belts):.1f} deg from what the drive wheels turned",
+         *_within(abs(info["heading"] - info["belt_heading"]), s.belts)),
+        (f"tracks travelled more than {s.stray_pass} m outside the propped turn",
+         *_within(info["stray_travel"], s.stray_pass)),
+        (f"tracks covered more than {s.distance_pass} m outside the propped turn",
+         *_within(info["stray_distance"], s.distance_pass)),
+        (f"upper structure more than {math.degrees(s.centred):.0f} deg off the tracks",
+         *_within(abs(info["swing_left"]), s.centred)),
+    ]
 
 
 def _heading(rot: np.ndarray) -> np.ndarray:
@@ -260,14 +285,15 @@ class TurnScene(PropScene):
                       "swing_seen", "still_count", "still_sum", "still_moment", "heading_fused",
                       "swing_history", "swing_speed", "centred_state")
     settings_type = TurnSettings
+    events = TURN_EVENTS
+    conditions = staticmethod(turn_conditions)
 
     @classmethod
     def bounds(cls, settings: TurnSettings | None = None) -> tuple[np.ndarray, np.ndarray]:
-        if settings is not None and (settings.time_to_go or settings.end_term
-                                     or settings.settle_pay or settings.pay_at_loss
-                                     or settings.gentle_lowering):
+        settings = settings or cls.settings_type()
+        if settings.settle_pay or settings.pay_at_loss or settings.gentle_lowering:
             raise ValueError(PROP_ONLY)
-        return cls.obs_low, cls.obs_high
+        return cls._timed(settings)
 
     def __init__(self, n: int, rung: str = "nominal", mode: str = "residual",
                  settings: TurnSettings | None = None):
@@ -465,28 +491,6 @@ class TurnScene(PropScene):
         return {"slide": self.turn_slide > s.slide_limit, "overshoot": self._over,
                 "stray": self._stray() > s.stray_end}
 
-    def _turn_reasons(self, info: dict) -> list[str]:
-        s = self.settings
-        checks = ((abs(info["heading_error"]) > s.heading_band,
-                   f"final heading more than {math.degrees(s.heading_band):.1f} deg off the step"),
-                  (info["turn_slide"] > s.turn_slide,
-                   f"bucket slid more than {s.turn_slide} m during the turn"),
-                  (info["peak_roll"] > s.peak_roll,
-                   f"roll above {math.degrees(s.peak_roll):.0f} deg"),
-                  (abs(info["heading"] - info["belt_heading"]) > s.belts,
-                   f"heading more than {math.degrees(s.belts):.1f} deg from what the drive wheels "
-                   "turned"),
-                  (info["stray_travel"] > s.stray_pass,
-                   f"tracks travelled more than {s.stray_pass} m outside the propped turn"),
-                  (info["stray_distance"] > s.distance_pass,
-                   f"tracks covered more than {s.distance_pass} m outside the propped turn"),
-                  (abs(info["swing_left"]) > s.centred,
-                   f"upper structure more than {math.degrees(s.centred):.0f} deg off the tracks"))
-        return [reason for failed, reason in checks if failed]
-
-    def reasons(self, info: dict) -> list[str]:
-        return super().reasons(info) + self._turn_reasons(info)
-
     def outcome(self, index: int, cause: str | None, final_tilt: float, carried: float,
                 speed: float, bucket_down: bool, front_down: bool) -> dict:
         info = super().outcome(index, cause, final_tilt, carried, speed, bucket_down, front_down)
@@ -501,7 +505,7 @@ class TurnScene(PropScene):
             "turn_slide": float(self.turn_slide[index]), "peak_roll": float(self.peak_roll[index]),
             "swing_left": float(_wrap(self.data.qpos[self._swing_q[index]])),
         })
-        info["passed"] = bool(info["passed"] and not self._turn_reasons(info))
+        info["passed"] = all(ok for _, ok, _ in turn_conditions(self.settings, info))
         return info
 
 

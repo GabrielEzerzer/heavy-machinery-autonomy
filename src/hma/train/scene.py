@@ -175,14 +175,14 @@ def conditions(s: Settings, info: dict) -> list[tuple[str, bool, float]]:
     ]
 
 
-def end_reward(s: Settings, info: dict, paid: float = 0.0) -> float:
+def end_reward(s: Settings, info: dict, paid: float = 0.0, listed=conditions) -> float:
     if info.get("cut_short", False):
         return 0.0
     if info["cause"] is not None:
         whole = -2.0 * s.end_bonus if s.pay_at_loss else 0.0
         moved = s.settle_pay or s.pay_at_loss
     else:
-        checks = conditions(s, info)[1:]
+        checks = listed(s, info)[1:]
         passed = all(ok for _, ok, _ in checks)
         whole = (s.end_bonus * passed
                  + s.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
@@ -215,16 +215,23 @@ class PropScene:
     causes = CAUSES
     episode_arrays = EPISODE_ARRAYS
     settings_type = Settings
+    events = EVENTS
+    conditions = staticmethod(conditions)
 
     @classmethod
     def bounds(cls, settings: Settings | None = None) -> tuple[np.ndarray, np.ndarray]:
         settings = settings or cls.settings_type()
         if settings.hold_heading or settings.tracks_in_turn or settings.fused_heading:
             raise ValueError(TURN_ONLY)
+        return cls._timed(settings)
+
+    @classmethod
+    def _timed(cls, settings: Settings) -> tuple[np.ndarray, np.ndarray]:
         if not settings.time_to_go:
             return cls.obs_low, cls.obs_high
-        return (np.concatenate([cls.obs_low, np.zeros(EVENTS)]),
-                np.concatenate([cls.obs_high, np.full(EVENTS, settings.longest / TO_GO_SCALE)]))
+        return (np.concatenate([cls.obs_low, np.zeros(cls.events)]),
+                np.concatenate([cls.obs_high,
+                                np.full(cls.events, settings.longest / TO_GO_SCALE)]))
 
     def __init__(self, n: int, rung: str = "nominal", mode: str = "residual",
                  settings: Settings | None = None):
@@ -764,7 +771,7 @@ class PropScene:
                 infos[i]["cut_short"] = bool(cut[i])
                 if s.end_term:
                     paid = float(self.settled[i])
-                    term = end_reward(s, infos[i], paid)
+                    term = end_reward(s, infos[i], paid, self.conditions)
                     infos[i]["end_term"] = term + paid if s.settle_pay or s.pay_at_loss else term
                     earned[i] += term
         return obs, earned, terminated, infos
@@ -808,7 +815,7 @@ class PropScene:
         return {}
 
     def reasons(self, info: dict) -> list[str]:
-        return [reason for reason, ok, _ in conditions(self.settings, info) if not ok]
+        return [reason for reason, ok, _ in self.conditions(self.settings, info) if not ok]
 
     def outcome(self, index: int, cause: str | None, final_tilt: float, carried: float,
                 speed: float, bucket_down: bool, front_down: bool) -> dict:

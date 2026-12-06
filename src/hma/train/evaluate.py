@@ -80,12 +80,11 @@ def read_config(path: Path) -> dict:
               "tracks_in_turn": False, "centred_base": False, "fused_heading": False,
               "gentle_lowering": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
-    if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]
-                                                     or config["settle_pay"]
+    if (config.get("task") or "prop") != "prop" and (config["settle_pay"]
                                                      or config["pay_at_loss"]
                                                      or config["gentle_lowering"]):
-        raise ValueError(f"{path} holds time to go, the end term, settle pay, pay at loss or "
-                         f"gentle lowering for the {config['task']} task; {PROP_ONLY}")
+        raise ValueError(f"{path} holds settle pay, pay at loss or gentle lowering for the "
+                         f"{config['task']} task; {PROP_ONLY}")
     if (config.get("task") or "prop") == "prop" and (config["hold_heading"]
                                                      or config["tracks_in_turn"]
                                                      or config["fused_heading"]):

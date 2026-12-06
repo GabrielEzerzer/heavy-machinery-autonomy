@@ -228,6 +228,12 @@ class TurnSettings(Settings):
     stray_end: float = 0.25
     distance_pass: float = 0.25
 
+    @property
+    def longest(self) -> float:
+        return (self.rest + self.ramp[1] + self.settle[1]
+                + TURN_SHAPE * self.heading[1] / self.rate[0] + self.ramp_down[1] + self.wait
+                + self.place + self.recentre[1] + self.final)
+
 
 @dataclass(frozen=True)
 class TurnTask(Task):
@@ -249,6 +255,12 @@ class TurnTask(Task):
     def recentre_span(self) -> tuple[float, float]:
         start = self.rest + self.ramp_up + self.hold + self.ramp_down + self.wait + self.place
         return start, start + self.recentre
+
+    @property
+    def schedule(self) -> tuple[float, ...]:
+        start, end = self.turn_span
+        return (self.rest, self.rest + self.ramp_up, start, end, end + self.ramp_down,
+                *self.recentre_span, self.length)
 
     def heading_at(self, t: float) -> float:
         return self.heading * _ease(t - self.turn_span[0], self.turn)

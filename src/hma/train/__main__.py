@@ -240,10 +240,9 @@ def train(args) -> None:
     args.tracks_in_turn, args.centred_base = bool(args.tracks_in_turn), bool(args.centred_base)
     args.fused_heading, args.pay_at_loss = bool(args.fused_heading), bool(args.pay_at_loss)
     args.gentle_lowering = bool(args.gentle_lowering)
-    if args.task != "prop" and (args.time_to_go or args.end_term or args.settle_pay
-                                or args.pay_at_loss or args.gentle_lowering):
-        raise SystemExit("--time-to-go, --end-term, --settle-pay, --pay-at-loss and "
-                         "--gentle-lowering are built for the prop task only")
+    if args.task != "prop" and (args.settle_pay or args.pay_at_loss or args.gentle_lowering):
+        raise SystemExit("--settle-pay, --pay-at-loss and --gentle-lowering are built for the "
+                         "prop task only")
     if args.task == "prop" and args.hold_heading:
         raise SystemExit("--hold-heading is built for the turn task only")
     if args.task == "prop" and args.tracks_in_turn:
@@ -466,11 +465,11 @@ def main(argv: list[str] | None = None) -> None:
                             help="learning rate of this run, also when resuming (default "
                                  f"{EGLI_HUTTER['learning_rate']})")
     train_args.add_argument("--time-to-go", action="store_true",
-                            help="prop: add the time left to each event of the task's schedule "
-                                 "to the observation")
+                            help="add the time left to each event of the task's schedule to "
+                                 "the observation")
     train_args.add_argument("--end-term", action="store_true",
-                            help="prop: pay a reward at the scheduled end from the pass rule's "
-                                 "conditions and make that end terminal")
+                            help="with --time-to-go: pay a reward at the scheduled end from the "
+                                 "pass rule's conditions and make that end terminal")
     train_args.add_argument("--settle-pay", action="store_true",
                             help="prop, with --end-term: pay the hold condition's share of the "
                                  "end term at the end of the hold instead of at the end")
