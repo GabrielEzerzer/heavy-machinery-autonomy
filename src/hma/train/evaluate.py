@@ -80,11 +80,8 @@ def read_config(path: Path) -> dict:
               "tracks_in_turn": False, "centred_base": False, "fused_heading": False,
               "gentle_lowering": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
-    if (config.get("task") or "prop") != "prop" and (config["settle_pay"]
-                                                     or config["pay_at_loss"]
-                                                     or config["gentle_lowering"]):
-        raise ValueError(f"{path} holds settle pay, pay at loss or gentle lowering for the "
-                         f"{config['task']} task; {PROP_ONLY}")
+    if (config.get("task") or "prop") != "prop" and config["settle_pay"]:
+        raise ValueError(f"{path} holds settle pay for the {config['task']} task; {PROP_ONLY}")
     if (config.get("task") or "prop") == "prop" and (config["hold_heading"]
                                                      or config["tracks_in_turn"]
                                                      or config["fused_heading"]):

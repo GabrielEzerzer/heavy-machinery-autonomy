@@ -43,7 +43,7 @@ DRAWN_SEED = DEV_BASE + 2
 TURN_TO_GO = replace(TurnSettings(), time_to_go=True)
 TURN_END = replace(TURN_TO_GO, end_term=True)
 TURN_STACKED = HISTORY * TurnScene.frame
-TURN_REFUSED = ("settle_pay", "pay_at_loss", "gentle_lowering")
+TURN_REFUSED = ("settle_pay",)
 
 
 def expected_to_go(task, k):
@@ -111,7 +111,7 @@ def test_a_restored_environment_hands_back_the_time_to_go_it_was_saved_with():
         assert np.allclose(restored[i, STACKED:], expected_to_go(env.scene.tasks[i], 12))
 
 
-def test_the_turning_task_refuses_the_propping_only_options(tmp_path):
+def test_the_turning_task_refuses_settle_pay(tmp_path):
     for options in [{name: True} for name in TURN_REFUSED] + [dict.fromkeys(TURN_REFUSED, True)]:
         settings = replace(TURN_END, **options)
         with pytest.raises(ValueError, match="propping task only"):
@@ -139,13 +139,12 @@ def test_the_turning_observation_space_with_time_to_go_holds_its_eight_events():
 
 
 @pytest.mark.train_extra
-@pytest.mark.parametrize("option", ["--settle-pay", "--pay-at-loss", "--gentle-lowering"])
-def test_train_refuses_the_propping_only_options_on_the_turning_task(tmp_path, option):
+def test_train_refuses_settle_pay_on_the_turning_task(tmp_path):
     from hma.train.__main__ import main
 
     with pytest.raises(SystemExit, match="prop task only"):
         main(["train", "--out", str(tmp_path / "run"), "--task", "turn", "--time-to-go",
-              "--end-term", option, "--smoke"])
+              "--end-term", "--settle-pay", "--smoke"])
 
 
 def test_the_end_term_without_time_to_go_is_refused_by_the_scene_and_in_a_checkpoint(tmp_path):
@@ -1270,7 +1269,7 @@ def test_the_fast_lowering_charge_fires_only_near_the_ground_and_faster_than_all
     assert worst >= s.floor - sum(s.weights.values()) - 1e-12
 
 
-def lowered(monkeypatch, settings, seed):
+def lowered(monkeypatch, settings, seed, kind=PropScene):
     import hma.train.scene as scene_module
 
     charged, real = [], scene_module.reward
@@ -1280,10 +1279,10 @@ def lowered(monkeypatch, settings, seed):
         return real(s, error, *rest)
 
     monkeypatch.setattr(scene_module, "reward", capture)
-    scene = PropScene(1, "machines", settings=settings)
+    scene = kind(1, "machines", settings=settings)
     observed, tilts, done = [scene.reset(0, seed)], [scene.tilt(0)], [False]
     while not done[0]:
-        obs, _, done, info = scene.step(np.zeros((1, 4)))
+        obs, _, done, info = scene.step(np.zeros((1, scene.actions)))
         observed.append(obs[0])
         tilts.append(scene.tilt(0))
     return np.array(charged), np.array(observed), np.array(tilts), info[0], scene
@@ -1496,9 +1495,13 @@ def test_train_refuses_the_turning_end_term_without_time_to_go(tmp_path):
 
 
 @pytest.mark.train_extra
-@pytest.mark.parametrize("options, settings", [(["--time-to-go", "--end-term"], TURN_END)])
-def test_a_turning_checkpoint_with_the_end_term_keeps_it_through_a_resume(tmp_path, options,
-                                                                         settings):
+@pytest.mark.parametrize("options, settings", [(
+    ["--time-to-go", "--end-term", "--pay-at-loss", "--gentle-lowering", "--hold-heading",
+     "--tracks-in-turn", "--fused-heading", "--centred-base"],
+    replace(TURN_END, pay_at_loss=True, gentle_lowering=True, hold_heading=True,
+            tracks_in_turn=True, fused_heading=True, centred_base=True))])
+def test_a_turning_checkpoint_with_every_option_keeps_them_through_a_resume(tmp_path, options,
+                                                                           settings):
     from hma.train.__main__ import main
 
     run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
@@ -1510,3 +1513,135 @@ def test_a_turning_checkpoint_with_the_end_term_keeps_it_through_a_resume(tmp_pa
     assert config["timesteps"] == 800 and config_settings(config, "turn") == settings
     header, *lines = list(csv.reader(open(run / "curve.csv", encoding="utf-8")))
     assert header[-1] == "mean_end_term"
+
+
+TURN_ALL = replace(TurnSettings(), hold_heading=True, tracks_in_turn=True, fused_heading=True,
+                   centred_base=True)
+TURN_LOSS = replace(TURN_END, pay_at_loss=True)
+
+
+def test_turning_pay_at_loss_pays_each_loss_when_it_becomes_certain_and_the_end_terms_total():
+    seeds = list(TURN_SEEDS.values())
+    timed = replace(TURN_ALL, time_to_go=True, end_term=True)
+    plain = TurnScene(5, "machines", settings=timed)
+    moved = TurnScene(5, "machines", settings=replace(timed, pay_at_loss=True))
+    for i, seed in enumerate(seeds):
+        assert np.array_equal(plain.reset(i, seed), moved.reset(i, seed))
+    lost = {i: {} for i in range(5)}
+    gaps, totals, finished = [], np.zeros((2, 5)), {}
+    while len(finished) < 5:
+        a, ra, da, ia = plain.step(np.zeros((5, ACTIONS)))
+        b, rb, db, ib = moved.step(np.zeros((5, ACTIONS)))
+        assert np.array_equal(a, b) and np.array_equal(da, db)
+        for i in set(range(5)) - set(finished):
+            k = int(moved.k[i])
+            totals[:, i] += ra[i], rb[i]
+            for name, now in (("landing", moved.landing[i] >= TurnSettings().landing),
+                              ("hold", hold_lost(moved, i))):
+                if now:
+                    lost[i].setdefault(name, k)
+            fresh = sum(at == k for at in lost[i].values())
+            if da[i]:
+                assert rb[i] - ra[i] == pytest.approx(END.end_bonus * (len(lost[i]) - fresh),
+                                                      abs=1e-9)
+                assert moved.hold_steps[i] == hold_count(moved.tasks[i], moved.dt)
+                finished[i] = (ia[i], ib[i])
+                plain.reset(i, seeds[i])
+                moved.reset(i, seeds[i])
+            elif fresh:
+                assert rb[i] - ra[i] == pytest.approx(-END.end_bonus * fresh, abs=1e-9)
+                gaps.append((i, k))
+            else:
+                assert ra[i] == rb[i]
+    assert np.allclose(totals[0], totals[1], rtol=0.0, atol=1e-9)
+    for i, name in enumerate(TURN_SEEDS):
+        before, after = finished[i]
+        assert before["cause"] is None and after["end_term"] == pytest.approx(
+            before["end_term"], abs=1e-12)
+        assert before["end_term"] == end_reward(plain.settings, before, listed=turn_conditions)
+        assert set(lost[i]) == {"landing": {"landing"}, "hold": {"hold"},
+                                "both": {"landing", "hold"}}.get(name, set())
+    assert len(gaps) == 4
+
+
+def test_turning_pay_at_loss_charges_an_early_end_every_unpaid_loss_and_keeps_one_through_a_cut():
+    seeds = (DEV_BASE + 13, DEV_BASE + 16)
+    scene = TurnScene(2, "machines", settings=replace(TURN_LOSS, centred_base=True))
+    for i, seed in enumerate(seeds):
+        scene.reset(i, seed)
+    while (scene.settled == 0.0).any():
+        _, _, done, _ = scene.step(np.zeros((2, ACTIONS)))
+        assert not done.any()
+    assert all(hold_lost(scene, i) and scene.landing[i] < TURN_LOSS.landing for i in range(2))
+    scene.data.xfrc_applied[scene.model.body(machine_prefix(0) + "bucket").id, 2] = 1e30
+    _, reward, done, info = scene.step(np.zeros((2, ACTIONS)))
+    assert done.all() and info[0]["cause"] == "unstable" and info[1]["cut_short"]
+    assert np.array_equal(reward, [-TURN_LOSS.end_bonus, 0.0])
+    assert [i["end_term"] for i in info] == [-2 * TURN_LOSS.end_bonus, -TURN_LOSS.end_bonus]
+
+    scene.data.xfrc_applied[:] = 0.0
+    for i, seed in enumerate(seeds):
+        scene.reset(i, seed)
+    for _ in range(2):
+        scene.step(np.zeros((2, ACTIONS)))
+    scene.data.xfrc_applied[scene.model.body(machine_prefix(1) + "bucket").id, 2] = 1e30
+    _, reward, done, info = scene.step(np.zeros((2, ACTIONS)))
+    assert done.all() and info[1]["cause"] == "unstable" and info[0]["cut_short"]
+    assert np.array_equal(reward, [0.0, -2 * TURN_LOSS.end_bonus])
+    assert [i["end_term"] for i in info] == [0.0, -2 * TURN_LOSS.end_bonus]
+
+
+class StoppedTurn(TurnScene):
+    causes = (*TurnScene.causes, "stop")
+    stop_at = -1
+
+    def _ends(self):
+        return {**super()._ends(), "stop": self.k == self.stop_at}
+
+
+def test_turning_pay_at_loss_charges_a_loss_that_becomes_certain_at_an_early_end():
+    seed, settings = DEV_BASE + 13, replace(TURN_LOSS, centred_base=True)
+    scene = TurnScene(1, "machines", settings=settings)
+    scene.reset(0, seed)
+    while scene.settled[0] == 0.0:
+        scene.step(np.zeros((1, ACTIONS)))
+    lost_at = int(scene.k[0])
+    stopped = StoppedTurn(1, "machines", settings=settings)
+    stopped.stop_at = lost_at
+    stopped.reset(0, seed)
+    for _ in range(lost_at - 1):
+        _, _, done, _ = stopped.step(np.zeros((1, ACTIONS)))
+        assert not done[0]
+    assert stopped.settled[0] == 0.0 and not stopped.losses()[0].any()
+    _, reward, done, info = stopped.step(np.zeros((1, ACTIONS)))
+    assert done[0] and info[0]["cause"] == "stop" and not info[0]["truncated"]
+    assert stopped.losses()[0][1]
+    assert reward[0] == -2 * settings.end_bonus and info[0]["end_term"] == -2 * settings.end_bonus
+
+
+def test_turning_gentle_lowering_forgives_lag_on_the_lowering_and_charges_a_fast_fall(
+        monkeypatch):
+    base = replace(TURN_END, centred_base=True)
+    off, seen_off, tilts, scored_off, scene = lowered(monkeypatch, base, TURN_SEEDS["landing"],
+                                                      TurnScene)
+    on, seen_on, _, scored_on, _ = lowered(monkeypatch, replace(base, gentle_lowering=True),
+                                           TURN_SEEDS["landing"], TurnScene)
+    assert np.array_equal(seen_off, seen_on) and scored_off == scored_on
+    task = scene.tasks[0]
+    start, end = task.lowering_span
+    assert (start, end) == pytest.approx(task.schedule[3:5])
+    reference, pitch = tilts[:, 0], tilts[:, 1]
+    falls, allowed = (pitch[:-1] - pitch[1:]) / 0.1, (reference[:-1] - reference[1:]) / 0.1
+    near = pitch[1:] < math.radians(5.0)
+    limit = np.maximum(allowed, math.radians(3.5))
+    extra = np.where(near, GENTLE.sigma * np.maximum(falls - limit, 0.0) / math.radians(2.5), 0.0)
+    k = np.arange(len(off))
+    inside = (k * 0.1 >= start) & ((k + 1) * 0.1 < end)
+    outside = ((k + 1) * 0.1 < start) | (k * 0.1 >= end)
+    assert np.allclose(on[outside], off[outside] + extra[outside], rtol=0.0, atol=1e-9)
+    assert np.array_equal(on[outside & (extra == 0.0)], off[outside & (extra == 0.0)])
+    assert np.all(on[inside] <= off[inside] + extra[inside] + 1e-12)
+    assert np.sum(inside & (off - on > math.radians(1.0))) >= 15
+    fired = extra > 1e-6
+    assert fired.sum() >= 3 and np.all(near[fired]) and np.all(falls[fired] > limit[fired])
+    assert scored_off["landing"] >= TurnSettings().landing

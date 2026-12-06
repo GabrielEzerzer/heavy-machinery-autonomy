@@ -81,7 +81,7 @@ WIDEST = 0.4
 NARROW = 0.03
 START_STATE = (math.nan, 0.0, math.nan, math.nan, 0.0, CENTRED_DEADBAND, math.nan, 0.0)
 TURN_EVENTS = 8
-PROP_ONLY = "settle pay, pay at loss and gentle lowering are built for the propping task only"
+PROP_ONLY = "settle pay is built for the propping task only"
 RESIDUAL_ONLY = ("keeping the track corrections to the turn is built for residual mode only: it "
                  "zeroes the policy's correction to the track commands outside the turn")
 TURN_FIELDS = (
@@ -291,7 +291,7 @@ class TurnScene(PropScene):
     @classmethod
     def bounds(cls, settings: TurnSettings | None = None) -> tuple[np.ndarray, np.ndarray]:
         settings = settings or cls.settings_type()
-        if settings.settle_pay or settings.pay_at_loss or settings.gentle_lowering:
+        if settings.settle_pay:
             raise ValueError(PROP_ONLY)
         return cls._timed(settings)
 

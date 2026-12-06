@@ -623,7 +623,7 @@ class PropScene:
         motion = self._part_velocity(rot)
         lost_before = self.losses() if s.pay_at_loss else None
         if s.gentle_lowering:
-            spans = np.array([task.schedule[2:4] for task in self.tasks])
+            spans = np.array([task.lowering_span for task in self.tasks])
             lowering = (times >= spans[:, :1]) & (times < spans[:, 1:])
             charged, start = np.zeros(n), pitch.copy()
             start_reference = np.array([task.tilt(k * self.steps * dt)

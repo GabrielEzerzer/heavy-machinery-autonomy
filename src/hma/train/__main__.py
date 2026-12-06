@@ -240,9 +240,8 @@ def train(args) -> None:
     args.tracks_in_turn, args.centred_base = bool(args.tracks_in_turn), bool(args.centred_base)
     args.fused_heading, args.pay_at_loss = bool(args.fused_heading), bool(args.pay_at_loss)
     args.gentle_lowering = bool(args.gentle_lowering)
-    if args.task != "prop" and (args.settle_pay or args.pay_at_loss or args.gentle_lowering):
-        raise SystemExit("--settle-pay, --pay-at-loss and --gentle-lowering are built for the "
-                         "prop task only")
+    if args.task != "prop" and args.settle_pay:
+        raise SystemExit("--settle-pay is built for the prop task only")
     if args.task == "prop" and args.hold_heading:
         raise SystemExit("--hold-heading is built for the turn task only")
     if args.task == "prop" and args.tracks_in_turn:
@@ -474,12 +473,12 @@ def main(argv: list[str] | None = None) -> None:
                             help="prop, with --end-term: pay the hold condition's share of the "
                                  "end term at the end of the hold instead of at the end")
     train_args.add_argument("--pay-at-loss", action="store_true",
-                            help="prop, with --end-term: take the end term's pass bonus away at "
+                            help="with --end-term: take the end term's pass bonus away at "
                                  "the decision where a front part lands at the landing bound or "
                                  "faster, and again where the hold can no longer pass, and pay "
                                  "it back at the scheduled end")
     train_args.add_argument("--gentle-lowering", action="store_true",
-                            help="prop, with --end-term: on the ramp down charge tilt error only "
+                            help="with --end-term: on the ramp down charge tilt error only "
                                  "below the reference, and charge a fall of the tilt faster than "
                                  "3.5 deg/s and the reference's own under 5 deg of tilt")
     train_args.add_argument("--hold-heading", action="store_true",

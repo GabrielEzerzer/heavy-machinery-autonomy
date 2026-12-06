@@ -118,6 +118,11 @@ class Task:
         return (self.rest, start, end, end + self.ramp_down, self.length - self.final,
                 self.length)
 
+    @property
+    def lowering_span(self) -> tuple[float, float]:
+        end = self.hold_span[1]
+        return end, end + self.ramp_down
+
     def tilt(self, t: float) -> float:
         up = t - self.rest
         down = up - self.ramp_up - self.hold
