@@ -19,6 +19,7 @@ from hma.train.scene import (
     _wrap,
     conditions,
     end_reward,
+    hold_count,
     hold_reward,
 )
 from hma.train.task import DEV_BASE, Settings, TurnSettings
@@ -30,6 +31,7 @@ STACKED = HISTORY * PropScene.frame
 TO_GO = replace(Settings(), time_to_go=True)
 END = replace(Settings(), time_to_go=True, end_term=True)
 SETTLE = replace(END, settle_pay=True)
+LOSS = replace(END, pay_at_loss=True)
 HOLD = replace(TurnSettings(), hold_heading=True)
 FUSED = replace(TurnSettings(), fused_heading=True)
 HEADING_TO_GO = [frame * TurnScene.frame + FRAME + 3 for frame in range(HISTORY)]
@@ -102,8 +104,9 @@ def test_a_restored_environment_hands_back_the_time_to_go_it_was_saved_with():
 
 
 def test_the_turning_task_refuses_the_options(tmp_path):
-    every = {"time_to_go": True, "end_term": True, "settle_pay": True}
-    for options in ({"time_to_go": True}, {"end_term": True}, {"settle_pay": True}, every):
+    every = {"time_to_go": True, "end_term": True, "settle_pay": True, "pay_at_loss": True}
+    for options in ({"time_to_go": True}, {"end_term": True}, {"settle_pay": True},
+                    {"pay_at_loss": True}, every):
         with pytest.raises(ValueError, match="propping task only"):
             TurnScene(1, "nominal", settings=replace(TurnSettings(), **options))
         with pytest.raises(ValueError, match="propping task only"):
@@ -123,7 +126,8 @@ def test_no_observation_space_is_described_for_the_turning_task_with_time_to_go(
 
 
 @pytest.mark.train_extra
-@pytest.mark.parametrize("options", [["--time-to-go"], ["--time-to-go", "--end-term"]])
+@pytest.mark.parametrize("options", [["--time-to-go"], ["--time-to-go", "--end-term"],
+                                     ["--time-to-go", "--end-term", "--pay-at-loss"]])
 def test_train_refuses_the_options_on_the_turning_task(tmp_path, options):
     from hma.train.__main__ import main
 
@@ -1009,3 +1013,180 @@ def test_the_re_centring_ramps_the_swing_command_until_the_swing_moves():
     state = np.array(START_STATE)
     assert controller.recentre(t0, np.full(10, math.radians(0.5)), 0.0, state) == 0.0
     assert state[4] == 1 and state[5] == 0.125
+
+
+def test_pay_at_loss_is_refused_without_the_end_term_and_with_settle_pay(tmp_path):
+    with pytest.raises(ValueError, match="needs the end term"):
+        PropScene(1, "nominal", settings=replace(TO_GO, pay_at_loss=True))
+    with pytest.raises(ValueError, match="only one of them"):
+        PropScene(1, "nominal", settings=replace(LOSS, settle_pay=True))
+    config = {"scale": 0.3, "smoothing": 0.28, "mode": "residual", "time_to_go": True,
+              "end_term": False, "pay_at_loss": True}
+    for changed, message in (({}, "pay at loss without the end term"),
+                             ({"end_term": True, "settle_pay": True},
+                              "both pay at loss and settle pay")):
+        (tmp_path / "config.json").write_text(json.dumps({**config, **changed}),
+                                              encoding="utf-8")
+        with pytest.raises(ValueError, match=message):
+            read_config(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({**config, "end_term": True}),
+                                          encoding="utf-8")
+    assert config_settings(read_config(tmp_path)) == LOSS
+    del config["pay_at_loss"]
+    (tmp_path / "config.json").write_text(json.dumps({**config, "end_term": True}),
+                                          encoding="utf-8")
+    assert config_settings(read_config(tmp_path)) == END
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("options, message", [
+    (["--time-to-go", "--pay-at-loss"], "--pay-at-loss needs --end-term"),
+    (["--time-to-go", "--end-term", "--settle-pay", "--pay-at-loss"], "only one of them")])
+def test_train_refuses_pay_at_loss_without_the_end_term_and_with_settle_pay(tmp_path, options,
+                                                                            message):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match=message):
+        main(["train", "--out", str(tmp_path / "run"), *options, "--smoke"])
+
+
+def test_pay_at_loss_gives_every_outcome_the_end_terms_total():
+    kinds = set()
+    for s, info in _outcomes():
+        lost = (info["landing"] >= s.landing) + (info["hold_share"] < s.hold_share)
+        paid = -LOSS.end_bonus * lost
+        assert paid + end_reward(LOSS, info, paid) == pytest.approx(end_reward(END, info),
+                                                                    abs=1e-12)
+        assert end_reward(LOSS, info) == end_reward(END, info)
+        early = end_reward(LOSS, {**info, "cause": "tilt"}, paid)
+        assert early == -2 * LOSS.end_bonus - paid and early + paid == -2 * LOSS.end_bonus
+        assert end_reward(LOSS, {**info, "cut_short": True}, paid) == 0.0
+        kinds.add((info["passed"], lost))
+    assert kinds == {(True, 0), (False, 0), (False, 1), (False, 2)}
+
+
+def hold_lost(scene, i):
+    total = hold_count(scene.tasks[i], scene.dt)
+    missed = int(scene.hold_steps[i] - scene.in_band[i])
+    return (total - missed) / total < scene.settings.hold_share
+
+
+LOSS_SEEDS = {"passes": DEV_BASE + 8, "landing": DEV_BASE + 18, "hold": DEV_BASE + 4,
+              "both": DEV_BASE + 1}
+
+
+def test_pay_at_loss_pays_each_loss_when_it_becomes_certain_and_the_end_terms_total():
+    seeds = list(LOSS_SEEDS.values())
+    plain = PropScene(4, "machines", settings=END)
+    moved = PropScene(4, "machines", settings=LOSS)
+    for i, seed in enumerate(seeds):
+        assert np.array_equal(plain.reset(i, seed), moved.reset(i, seed))
+    lost = {i: {} for i in range(4)}
+    gaps, totals, finished = [], np.zeros((2, 4)), {}
+    while len(finished) < 4:
+        a, ra, da, ia = plain.step(np.zeros((4, 4)))
+        b, rb, db, ib = moved.step(np.zeros((4, 4)))
+        assert np.array_equal(a, b) and np.array_equal(da, db)
+        for i in set(range(4)) - set(finished):
+            k = int(moved.k[i])
+            totals[:, i] += ra[i], rb[i]
+            for name, now in (("landing", moved.landing[i] >= Settings().landing),
+                              ("hold", hold_lost(moved, i))):
+                if now:
+                    lost[i].setdefault(name, k)
+            fresh = sum(at == k for at in lost[i].values())
+            if da[i]:
+                assert rb[i] - ra[i] == pytest.approx(END.end_bonus * (len(lost[i]) - fresh),
+                                                      abs=1e-9)
+                assert moved.hold_steps[i] == hold_count(moved.tasks[i], moved.dt)
+                finished[i] = (ia[i], ib[i])
+                plain.reset(i, seeds[i])
+                moved.reset(i, seeds[i])
+            elif fresh:
+                assert rb[i] - ra[i] == pytest.approx(-END.end_bonus * fresh, abs=1e-9)
+                gaps.append((i, k))
+            else:
+                assert ra[i] == rb[i]
+    assert np.allclose(totals[0], totals[1], rtol=0.0, atol=1e-9)
+    for i, name in enumerate(LOSS_SEEDS):
+        before, after = finished[i]
+        assert before["cause"] is None and after["end_term"] == pytest.approx(
+            before["end_term"], abs=1e-12)
+        failed = {"landing": not before["landing"] < Settings().landing,
+                  "hold": not before["hold_share"] >= Settings().hold_share}
+        assert {key for key, value in failed.items() if value} == set(lost[i])
+        assert before["passed"] == (name == "passes")
+        assert set(lost[i]) == ({"landing", "hold"} if name == "both"
+                                else set() if name == "passes" else {name})
+    assert len(gaps) == 4
+
+
+def test_pay_at_loss_charges_an_early_end_both_losses_and_keeps_a_loss_through_a_cut():
+    seeds = (DEV_BASE + 4, DEV_BASE)
+    scene = PropScene(2, "machines", settings=LOSS)
+    for i, seed in enumerate(seeds):
+        scene.reset(i, seed)
+    while (scene.settled == 0.0).any():
+        _, reward, done, _ = scene.step(np.zeros((2, 4)))
+        assert not done.any()
+    assert all(hold_lost(scene, i) and scene.landing[i] < LOSS.landing for i in range(2))
+    scene.data.xfrc_applied[scene.model.body(machine_prefix(0) + "bucket").id, 2] = 1e30
+    _, reward, done, info = scene.step(np.zeros((2, 4)))
+    assert done.all() and info[0]["cause"] == "unstable" and info[1]["cut_short"]
+    assert np.array_equal(reward, [-LOSS.end_bonus, 0.0])
+    assert [i["end_term"] for i in info] == [-2 * LOSS.end_bonus, -LOSS.end_bonus]
+
+    scene.data.xfrc_applied[:] = 0.0
+    for i, seed in enumerate(seeds):
+        scene.reset(i, seed)
+    for _ in range(2):
+        scene.step(np.zeros((2, 4)))
+    scene.data.xfrc_applied[scene.model.body(machine_prefix(1) + "bucket").id, 2] = 1e30
+    _, reward, done, info = scene.step(np.zeros((2, 4)))
+    assert done.all() and info[1]["cause"] == "unstable" and info[0]["cut_short"]
+    assert np.array_equal(reward, [0.0, -2 * LOSS.end_bonus])
+    assert [i["end_term"] for i in info] == [0.0, -2 * LOSS.end_bonus]
+
+
+class Stopped(PropScene):
+    causes = (*PropScene.causes, "stop")
+    stop_at = -1
+
+    def _ends(self):
+        return {"stop": self.k == self.stop_at}
+
+
+def test_pay_at_loss_charges_a_loss_that_becomes_certain_at_the_decision_of_an_early_end():
+    seed = DEV_BASE + 4
+    scene = PropScene(1, "machines", settings=LOSS)
+    scene.reset(0, seed)
+    while scene.settled[0] == 0.0:
+        scene.step(np.zeros((1, 4)))
+    lost_at = int(scene.k[0])
+    for stop, paid in ((10, 0.0), (lost_at, 0.0), (lost_at + 1, -LOSS.end_bonus)):
+        stopped = Stopped(1, "machines", settings=LOSS)
+        stopped.stop_at = stop
+        stopped.reset(0, seed)
+        for _ in range(stop - 1):
+            _, reward, done, _ = stopped.step(np.zeros((1, 4)))
+            assert not done[0]
+        assert stopped.settled[0] == paid
+        certain = stopped.losses()[0].copy()
+        _, reward, done, info = stopped.step(np.zeros((1, 4)))
+        assert done[0] and info[0]["cause"] == "stop" and not info[0]["truncated"]
+        assert stopped.losses()[0][1] == (stop >= lost_at) and certain[1] == (stop > lost_at)
+        assert reward[0] == -2 * LOSS.end_bonus - paid
+        assert info[0]["end_term"] == -2 * LOSS.end_bonus
+
+
+@pytest.mark.train_extra
+def test_a_checkpoint_with_pay_at_loss_keeps_it_through_a_resume(tmp_path):
+    from hma.train.__main__ import main
+
+    run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
+    main(["train", "--out", str(run), "--time-to-go", "--end-term", "--pay-at-loss", "--steps",
+          "350", "--batch", "70", *rollout])
+    assert config_settings(read_config(run / "checkpoint")) == LOSS
+    main(["train", "--out", str(run), "--resume", "--steps", "700", *rollout])
+    config = read_config(run / "checkpoint")
+    assert config["timesteps"] == 700 and config_settings(config) == LOSS

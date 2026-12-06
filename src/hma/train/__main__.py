@@ -29,13 +29,13 @@ COMMAND_NOISE = 0.02
 SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
           "task", "time_to_go", "end_term", "settle_pay", "hold_heading", "tracks_in_turn",
-          "fused_heading", "gamma", "centred_base")
+          "fused_heading", "gamma", "centred_base", "pay_at_loss")
 ROLLOUT = {"prop": 350, "turn": 400}
 OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term",
            "settle_pay": "settle pay", "hold_heading": "the heading held after the turn",
            "tracks_in_turn": "track corrections inside the turn only",
            "centred_base": "the centred base",
-           "fused_heading": "the fused heading estimate"}
+           "fused_heading": "the fused heading estimate", "pay_at_loss": "pay at loss"}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
 
@@ -237,10 +237,11 @@ def train(args) -> None:
     args.time_to_go, args.end_term = bool(args.time_to_go), bool(args.end_term)
     args.settle_pay, args.hold_heading = bool(args.settle_pay), bool(args.hold_heading)
     args.tracks_in_turn, args.centred_base = bool(args.tracks_in_turn), bool(args.centred_base)
-    args.fused_heading = bool(args.fused_heading)
-    if args.task != "prop" and (args.time_to_go or args.end_term or args.settle_pay):
-        raise SystemExit("--time-to-go, --end-term and --settle-pay are built for the prop task "
-                         "only")
+    args.fused_heading, args.pay_at_loss = bool(args.fused_heading), bool(args.pay_at_loss)
+    if args.task != "prop" and (args.time_to_go or args.end_term or args.settle_pay
+                                or args.pay_at_loss):
+        raise SystemExit("--time-to-go, --end-term, --settle-pay and --pay-at-loss are built for "
+                         "the prop task only")
     if args.task == "prop" and args.hold_heading:
         raise SystemExit("--hold-heading is built for the turn task only")
     if args.task == "prop" and args.tracks_in_turn:
@@ -259,6 +260,12 @@ def train(args) -> None:
     if args.settle_pay and not args.end_term:
         raise SystemExit("--settle-pay needs --end-term: it moves part of the end term to the "
                          "end of the hold")
+    if args.pay_at_loss and not args.end_term:
+        raise SystemExit("--pay-at-loss needs --end-term: it moves the end term's pass bonus to "
+                         "the decisions where the landing or the hold fails")
+    if args.pay_at_loss and args.settle_pay:
+        raise SystemExit("--pay-at-loss and --settle-pay both move the hold condition's share of "
+                         "the end term, so only one of them can be on")
     if args.gamma is None:
         args.gamma = EGLI_HUTTER["gamma"]
     if not 0.0 < args.gamma < 1.0:
@@ -461,6 +468,11 @@ def main(argv: list[str] | None = None) -> None:
     train_args.add_argument("--settle-pay", action="store_true",
                             help="prop, with --end-term: pay the hold condition's share of the "
                                  "end term at the end of the hold instead of at the end")
+    train_args.add_argument("--pay-at-loss", action="store_true",
+                            help="prop, with --end-term: take the end term's pass bonus away at "
+                                 "the decision where a front part lands at the landing bound or "
+                                 "faster, and again where the hold can no longer pass, and pay "
+                                 "it back at the scheduled end")
     train_args.add_argument("--hold-heading", action="store_true",
                             help="turn: after the turn's scheduled end, charge the heading "
                                  "shortfall the turn left plus any heading change since, so "

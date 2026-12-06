@@ -126,6 +126,10 @@ SETTLE_ALONE = ("settle pay moves part of the end term to the end of the hold, s
                 "term")
 CENTRED_RESIDUAL = ("the centred base is built for residual mode only: in direct mode no base "
                     "controller adds to the policy's action")
+LOSS_ALONE = ("pay at loss moves the pass bonus of the end term to the decisions where the landing "
+              "or the hold fails, so it needs the end term")
+LOSS_SETTLE = ("pay at loss and settle pay both move the hold condition's share of the end term, "
+               "so only one of them can be on")
 
 
 def _margin(inside: float, scale_in: float, scale_out: float) -> float:
@@ -163,13 +167,21 @@ def end_reward(s: Settings, info: dict, paid: float = 0.0) -> float:
     if info.get("cut_short", False):
         return 0.0
     if info["cause"] is not None:
-        whole = 0.0
+        whole = -2.0 * s.end_bonus if s.pay_at_loss else 0.0
+        moved = s.settle_pay or s.pay_at_loss
     else:
         checks = conditions(s, info)[1:]
         passed = all(ok for _, ok, _ in checks)
         whole = (s.end_bonus * passed
                  + s.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
-    return whole - paid if s.settle_pay else whole
+        moved = s.settle_pay or s.pay_at_loss
+    return whole - paid if moved else whole
+
+
+def hold_count(task: Task, dt: float) -> int:
+    start, end = task.hold_span
+    times = np.arange(1, math.ceil(end / dt) + 2) * dt
+    return int(np.count_nonzero((times >= start) & (times < end)))
 
 
 def hold_reward(s: Settings, share: float) -> float:
@@ -217,6 +229,10 @@ class PropScene:
             raise ValueError(END_ALONE)
         if self.settings.settle_pay and not self.settings.end_term:
             raise ValueError(SETTLE_ALONE)
+        if self.settings.pay_at_loss and not self.settings.end_term:
+            raise ValueError(LOSS_ALONE)
+        if self.settings.pay_at_loss and self.settings.settle_pay:
+            raise ValueError(LOSS_SETTLE)
         if self.settings.centred_base and mode != "residual":
             raise ValueError(CENTRED_RESIDUAL)
         self.obs_size = len(self.bounds(self.settings)[0])
@@ -584,6 +600,7 @@ class PropScene:
         pitch = _tilts(np.einsum("nk,nkj->nj", self.stance, rot))[0]
         bucket, front = self.apart == 0, self.front_prev.copy()
         motion = self._part_velocity(rot)
+        lost_before = self.losses() if s.pay_at_loss else None
         self._prepare(times, commands)
         done_steps = self.steps
         for step in range(self.steps):
@@ -682,6 +699,7 @@ class PropScene:
                      "tilt": worst_tilt[i] > s.tilt_limit, "roll": worst_roll[i] > s.roll_limit,
                      **{name: flag[i] for name, flag in extra.items()}}
             causes.append(None if cut[i] else next((c for c in self.causes if flags[c]), None))
+        lost = self.losses() if s.pay_at_loss else None
         obs = np.zeros((n, self.obs_size))
         terminated = np.zeros(n, bool)
         infos: list[dict] = [{} for _ in range(n)]
@@ -704,6 +722,9 @@ class PropScene:
                   and not self.hold_over(i, self.k[i] - 1)):
                 self.settled[i] = hold_reward(s, self.hold_share(i))
                 earned[i] += self.settled[i]
+            elif s.pay_at_loss and (fresh := int((lost[i] & ~lost_before[i]).sum())):
+                self.settled[i] -= s.end_bonus * fresh
+                earned[i] -= s.end_bonus * fresh
             if causes[i] is not None or cut[i] or end:
                 terminated[i] = True
                 self.done[i] = True
@@ -717,12 +738,20 @@ class PropScene:
                 if s.end_term:
                     paid = float(self.settled[i])
                     term = end_reward(s, infos[i], paid)
-                    infos[i]["end_term"] = term + paid if s.settle_pay else term
+                    infos[i]["end_term"] = term + paid if s.settle_pay or s.pay_at_loss else term
                     earned[i] += term
         return obs, earned, terminated, infos
 
     def hold_share(self, index: int) -> float:
         return float(self.in_band[index] / max(int(self.hold_steps[index]), 1))
+
+    def losses(self) -> np.ndarray:
+        s, out = self.settings, np.zeros((self.n, 2), bool)
+        for i, task in enumerate(self.tasks):
+            total = hold_count(task, self.dt)
+            best = (total - int(self.hold_steps[i] - self.in_band[i])) / max(total, 1)
+            out[i] = self.landing[i] >= s.landing, not _hold(s, best)[0]
+        return out
 
     def hold_over(self, index: int, k: int) -> bool:
         return bool((k * self.steps + 1) * self.dt >= self.tasks[index].hold_span[1])

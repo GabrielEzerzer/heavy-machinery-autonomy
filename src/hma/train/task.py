@@ -66,6 +66,7 @@ class Settings:
     time_to_go: bool = False
     end_term: bool = False
     settle_pay: bool = False
+    pay_at_loss: bool = False
     hold_heading: bool = False
     tracks_in_turn: bool = False
     centred_base: bool = False
