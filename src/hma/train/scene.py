@@ -130,6 +130,18 @@ LOSS_ALONE = ("pay at loss moves the pass bonus of the end term to the decisions
               "or the hold fails, so it needs the end term")
 LOSS_SETTLE = ("pay at loss and settle pay both move the hold condition's share of the end term, "
                "so only one of them can be on")
+GENTLE_ALONE = ("gentle lowering stops paying for closing a lag on the lowering, and only the end "
+                "term pays the landing's share of a pass, so it needs the end term")
+
+
+def gentle_error(pitch, reference, lowering) -> np.ndarray:
+    return np.where(lowering, np.maximum(reference - pitch, 0.0), np.abs(pitch - reference))
+
+
+def fast_lowering(s: Settings, fall, allowed, tilt) -> np.ndarray:
+    excess = np.maximum(np.asarray(fall) - np.maximum(allowed, s.lowering_rate), 0.0)
+    return np.where(np.asarray(tilt) < s.lowering_near,
+                    s.sigma * excess / (s.lowering_landing - s.lowering_rate), 0.0)
 
 
 def _margin(inside: float, scale_in: float, scale_out: float) -> float:
@@ -233,6 +245,8 @@ class PropScene:
             raise ValueError(LOSS_ALONE)
         if self.settings.pay_at_loss and self.settings.settle_pay:
             raise ValueError(LOSS_SETTLE)
+        if self.settings.gentle_lowering and not self.settings.end_term:
+            raise ValueError(GENTLE_ALONE)
         if self.settings.centred_base and mode != "residual":
             raise ValueError(CENTRED_RESIDUAL)
         self.obs_size = len(self.bounds(self.settings)[0])
@@ -601,6 +615,12 @@ class PropScene:
         bucket, front = self.apart == 0, self.front_prev.copy()
         motion = self._part_velocity(rot)
         lost_before = self.losses() if s.pay_at_loss else None
+        if s.gentle_lowering:
+            spans = np.array([task.schedule[2:4] for task in self.tasks])
+            lowering = (times >= spans[:, :1]) & (times < spans[:, 1:])
+            charged, start = np.zeros(n), pitch.copy()
+            start_reference = np.array([task.tilt(k * self.steps * dt)
+                                        for task, k in zip(self.tasks, self.k, strict=True)])
         self._prepare(times, commands)
         done_steps = self.steps
         for step in range(self.steps):
@@ -614,6 +634,8 @@ class PropScene:
             pitch, roll = _tilts(np.einsum("nk,nkj->nj", self.stance, rot))
             err = np.abs(pitch - reference[:, step])
             err_sum += err
+            if s.gentle_lowering:
+                charged += gentle_error(pitch, reference[:, step], lowering[:, step])
             roll_sum += np.abs(roll)
             worst_tilt = np.maximum(worst_tilt, np.abs(pitch))
             worst_roll = np.maximum(worst_roll, np.abs(roll))
@@ -682,6 +704,11 @@ class PropScene:
         self.err_total += err_sum
         sensed = self.layer.observe_mean()
         mean_err = err_sum / max(done_steps, 1)
+        if s.gentle_lowering:
+            span = max(done_steps, 1) * dt
+            mean_err = charged / max(done_steps, 1) + fast_lowering(
+                s, (start - pitch) / span,
+                (start_reference - reference[:, max(done_steps, 1) - 1]) / span, pitch)
         change = np.abs(commands - self.sent).mean(1) / 2.0
         self.sent = commands
         earned = reward(s, self._error(mean_err, done_steps), change,

@@ -19,6 +19,7 @@ import numpy as np
 from hma.train.scene import (
     CENTRED_RESIDUAL,
     END_ALONE,
+    GENTLE_ALONE,
     LOSS_ALONE,
     LOSS_SETTLE,
     SETTLE_ALONE,
@@ -77,12 +78,14 @@ def read_config(path: Path) -> dict:
     config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
               "settle_pay": False, "pay_at_loss": False, "hold_heading": False,
               "tracks_in_turn": False, "centred_base": False, "fused_heading": False,
+              "gentle_lowering": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
     if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]
                                                      or config["settle_pay"]
-                                                     or config["pay_at_loss"]):
-        raise ValueError(f"{path} holds time to go, the end term, settle pay or pay at loss for "
-                         f"the {config['task']} task; {PROP_ONLY}")
+                                                     or config["pay_at_loss"]
+                                                     or config["gentle_lowering"]):
+        raise ValueError(f"{path} holds time to go, the end term, settle pay, pay at loss or "
+                         f"gentle lowering for the {config['task']} task; {PROP_ONLY}")
     if (config.get("task") or "prop") == "prop" and (config["hold_heading"]
                                                      or config["tracks_in_turn"]
                                                      or config["fused_heading"]):
@@ -101,6 +104,8 @@ def read_config(path: Path) -> dict:
         raise ValueError(f"{path} holds pay at loss without the end term; {LOSS_ALONE}")
     if config["pay_at_loss"] and config["settle_pay"]:
         raise ValueError(f"{path} holds both pay at loss and settle pay; {LOSS_SETTLE}")
+    if config["gentle_lowering"] and not config["end_term"]:
+        raise ValueError(f"{path} holds gentle lowering without the end term; {GENTLE_ALONE}")
     return config
 
 
@@ -110,6 +115,7 @@ def config_settings(config: dict, task: str = "prop") -> Settings:
                                      end_term=bool(config.get("end_term")),
                                      settle_pay=bool(config.get("settle_pay")),
                                      pay_at_loss=bool(config.get("pay_at_loss")),
+                                     gentle_lowering=bool(config.get("gentle_lowering")),
                                      hold_heading=bool(config.get("hold_heading")),
                                      tracks_in_turn=bool(config.get("tracks_in_turn")),
                                      centred_base=bool(config.get("centred_base")),

@@ -19,8 +19,11 @@ from hma.train.scene import (
     _wrap,
     conditions,
     end_reward,
+    fast_lowering,
+    gentle_error,
     hold_count,
     hold_reward,
+    reward,
 )
 from hma.train.task import DEV_BASE, Settings, TurnSettings
 from hma.train.turn import ACTIONS, TurnScene, _heading
@@ -32,6 +35,7 @@ TO_GO = replace(Settings(), time_to_go=True)
 END = replace(Settings(), time_to_go=True, end_term=True)
 SETTLE = replace(END, settle_pay=True)
 LOSS = replace(END, pay_at_loss=True)
+GENTLE = replace(END, gentle_lowering=True)
 HOLD = replace(TurnSettings(), hold_heading=True)
 FUSED = replace(TurnSettings(), fused_heading=True)
 HEADING_TO_GO = [frame * TurnScene.frame + FRAME + 3 for frame in range(HISTORY)]
@@ -104,9 +108,10 @@ def test_a_restored_environment_hands_back_the_time_to_go_it_was_saved_with():
 
 
 def test_the_turning_task_refuses_the_options(tmp_path):
-    every = {"time_to_go": True, "end_term": True, "settle_pay": True, "pay_at_loss": True}
+    every = {"time_to_go": True, "end_term": True, "settle_pay": True, "pay_at_loss": True,
+             "gentle_lowering": True}
     for options in ({"time_to_go": True}, {"end_term": True}, {"settle_pay": True},
-                    {"pay_at_loss": True}, every):
+                    {"pay_at_loss": True}, {"gentle_lowering": True}, every):
         with pytest.raises(ValueError, match="propping task only"):
             TurnScene(1, "nominal", settings=replace(TurnSettings(), **options))
         with pytest.raises(ValueError, match="propping task only"):
@@ -127,7 +132,8 @@ def test_no_observation_space_is_described_for_the_turning_task_with_time_to_go(
 
 @pytest.mark.train_extra
 @pytest.mark.parametrize("options", [["--time-to-go"], ["--time-to-go", "--end-term"],
-                                     ["--time-to-go", "--end-term", "--pay-at-loss"]])
+                                     ["--time-to-go", "--end-term", "--pay-at-loss"],
+                                     ["--time-to-go", "--end-term", "--gentle-lowering"]])
 def test_train_refuses_the_options_on_the_turning_task(tmp_path, options):
     from hma.train.__main__ import main
 
@@ -1180,13 +1186,121 @@ def test_pay_at_loss_charges_a_loss_that_becomes_certain_at_the_decision_of_an_e
 
 
 @pytest.mark.train_extra
-def test_a_checkpoint_with_pay_at_loss_keeps_it_through_a_resume(tmp_path):
+@pytest.mark.parametrize("options, settings", [
+    (["--pay-at-loss"], LOSS), (["--gentle-lowering"], GENTLE),
+    (["--pay-at-loss", "--gentle-lowering"], replace(LOSS, gentle_lowering=True))])
+def test_a_checkpoint_with_pay_at_loss_or_gentle_lowering_keeps_it_through_a_resume(tmp_path,
+                                                                                   options,
+                                                                                   settings):
     from hma.train.__main__ import main
 
     run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1"]
-    main(["train", "--out", str(run), "--time-to-go", "--end-term", "--pay-at-loss", "--steps",
-          "350", "--batch", "70", *rollout])
-    assert config_settings(read_config(run / "checkpoint")) == LOSS
+    main(["train", "--out", str(run), "--time-to-go", "--end-term", *options, "--steps", "350",
+          "--batch", "70", *rollout])
+    assert config_settings(read_config(run / "checkpoint")) == settings
     main(["train", "--out", str(run), "--resume", "--steps", "700", *rollout])
     config = read_config(run / "checkpoint")
-    assert config["timesteps"] == 700 and config_settings(config) == LOSS
+    assert config["timesteps"] == 700 and config_settings(config) == settings
+
+
+def test_gentle_lowering_is_refused_without_the_end_term_and_read_from_config(tmp_path):
+    with pytest.raises(ValueError, match="needs the end term"):
+        PropScene(1, "nominal", settings=replace(TO_GO, gentle_lowering=True))
+    config = {"scale": 0.3, "smoothing": 0.28, "mode": "residual", "time_to_go": True,
+              "end_term": False, "gentle_lowering": True}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="gentle lowering without the end term"):
+        read_config(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({**config, "end_term": True}),
+                                          encoding="utf-8")
+    assert config_settings(read_config(tmp_path)) == GENTLE
+    del config["gentle_lowering"]
+    (tmp_path / "config.json").write_text(json.dumps({**config, "end_term": True}),
+                                          encoding="utf-8")
+    assert config_settings(read_config(tmp_path)) == END
+
+
+@pytest.mark.train_extra
+def test_train_refuses_gentle_lowering_without_the_end_term(tmp_path):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="--gentle-lowering needs --end-term"):
+        main(["train", "--out", str(tmp_path / "run"), "--time-to-go", "--gentle-lowering",
+              "--smoke"])
+
+
+def test_gentle_lowering_charges_only_tilt_below_the_reference_on_the_lowering():
+    pitch = np.radians(np.linspace(-2.0, 12.0, 57))
+    reference = math.radians(5.0)
+    plain = np.abs(pitch - reference)
+    below = pitch <= reference
+    assert np.array_equal(gentle_error(pitch, reference, np.zeros(57, bool)), plain)
+    lowering = gentle_error(pitch, reference, np.ones(57, bool))
+    assert np.array_equal(lowering[below], plain[below])
+    assert np.all(lowering[~below] == 0.0) and below.any() and not below.all()
+
+
+def test_the_fast_lowering_charge_fires_only_near_the_ground_and_faster_than_allowed():
+    s = GENTLE
+    falls = np.radians(np.linspace(-10.0, 20.0, 121))
+    for tilt in np.radians([-1.0, 0.0, 4.9, 5.0, 10.0]):
+        for allowed in np.radians([0.0, 2.0, 3.5, 5.0]):
+            extra = fast_lowering(s, falls, allowed, tilt)
+            limit = max(math.radians(3.5), allowed)
+            assert np.all(extra[falls <= limit] == 0.0)
+            if tilt < math.radians(5.0):
+                assert np.allclose(extra[falls > limit],
+                                   s.sigma * (falls[falls > limit] - limit) / math.radians(2.5),
+                                   rtol=1e-12, atol=0.0)
+            else:
+                assert np.all(extra == 0.0)
+    landing = fast_lowering(s, math.radians(6.0), 0.0, 0.0)
+    assert landing == pytest.approx(s.sigma, rel=1e-12)
+    still = reward(s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert still - reward(s, landing, 0.0, 0.0, 0.0, 0.0, 0.0) == pytest.approx(
+        still - reward(s, math.radians(3.0), 0.0, 0.0, 0.0, 0.0, 0.0), rel=1e-12)
+    worst = reward(s, fast_lowering(s, 100.0, 0.0, 0.0), 1.0, 1.0, 1.0, 1.0, 1.0)
+    assert worst >= s.floor - sum(s.weights.values()) - 1e-12
+
+
+def lowered(monkeypatch, settings, seed):
+    import hma.train.scene as scene_module
+
+    charged, real = [], scene_module.reward
+
+    def capture(s, error, *rest):
+        charged.append(float(np.asarray(error)[0]))
+        return real(s, error, *rest)
+
+    monkeypatch.setattr(scene_module, "reward", capture)
+    scene = PropScene(1, "machines", settings=settings)
+    observed, tilts, done = [scene.reset(0, seed)], [scene.tilt(0)], [False]
+    while not done[0]:
+        obs, _, done, info = scene.step(np.zeros((1, 4)))
+        observed.append(obs[0])
+        tilts.append(scene.tilt(0))
+    return np.array(charged), np.array(observed), np.array(tilts), info[0], scene
+
+
+def test_gentle_lowering_forgives_lag_on_the_lowering_and_charges_a_fast_fall_near_the_ground(
+        monkeypatch):
+    seed = DEV_BASE + 18
+    off, seen_off, tilts, scored_off, scene = lowered(monkeypatch, END, seed)
+    on, seen_on, _, scored_on, _ = lowered(monkeypatch, GENTLE, seed)
+    assert np.array_equal(seen_off, seen_on) and scored_off == scored_on
+    start, end = scene.tasks[0].schedule[2:4]
+    reference, pitch = tilts[:, 0], tilts[:, 1]
+    falls, allowed = (pitch[:-1] - pitch[1:]) / 0.1, (reference[:-1] - reference[1:]) / 0.1
+    near = pitch[1:] < math.radians(5.0)
+    limit = np.maximum(allowed, math.radians(3.5))
+    extra = np.where(near, GENTLE.sigma * np.maximum(falls - limit, 0.0) / math.radians(2.5), 0.0)
+    k = np.arange(len(off))
+    inside = (k * 0.1 >= start) & ((k + 1) * 0.1 < end)
+    outside = ((k + 1) * 0.1 < start) | (k * 0.1 >= end)
+    assert np.allclose(on[outside], off[outside] + extra[outside], rtol=0.0, atol=1e-9)
+    assert np.array_equal(on[outside & (extra == 0.0)], off[outside & (extra == 0.0)])
+    assert np.all(on[inside] <= off[inside] + extra[inside] + 1e-12)
+    assert np.sum(inside & (on == 0.0) & (off > math.radians(2.0))) >= 50
+    fired = extra > 1e-6
+    assert fired.sum() >= 3 and np.all(near[fired]) and np.all(falls[fired] > limit[fired])
+    assert scored_off["landing"] >= Settings().landing

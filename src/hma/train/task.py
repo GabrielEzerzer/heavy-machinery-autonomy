@@ -67,12 +67,16 @@ class Settings:
     end_term: bool = False
     settle_pay: bool = False
     pay_at_loss: bool = False
+    gentle_lowering: bool = False
     hold_heading: bool = False
     tracks_in_turn: bool = False
     centred_base: bool = False
     fused_heading: bool = False
     end_bonus: float = 20.0
     end_margin: float = 2.0
+    lowering_rate: float = math.radians(3.5)
+    lowering_near: float = math.radians(5.0)
+    lowering_landing: float = math.radians(6.0)
 
     @property
     def longest(self) -> float:
