@@ -724,48 +724,48 @@ This base reads the simulator's true machine parameters, which a controller on a
 
 **Training option: calibrated base.** Off by default; `train --calibrated-base` turns it on, for either task in `residual` mode only. `train --mode direct`, either scene in `direct` mode and a `direct` checkpoint that holds it all refuse it, and the same three refuse it together with the told base or the centred base. It is saved in `config.json` as `calibrated_base` and read back by `score`, `play` and `train --resume`; with it off no calibration runs and everything above is unchanged, bit for bit. It runs the told base (`ToldController`, or `ToldTurnController` for turning) told the parameters a calibration routine estimates for the episode's machine instead of the drawn ones. `score --calibrated-base` and `play --calibrated-base` run a checkpoint trained on the told base on the calibrated base instead, and refuse a checkpoint trained on neither. Training on the told base and running on the calibrated base is privileged training: the policy learns beside a base told the truth and is deployed beside one told estimates. The baseline column of `score` stays `BaseController` or `TurnController`.
 
-Before the task, the routine runs scripted test moves on the drawn machine in a scene of its own: a level steel pad, the same machine seed. Each move starts from rest in its pose with the valves centred and the lines relieved, which a real machine reaches by moving there and waiting. The task then starts from its normal initial state; the task, the scorer and the pass rule are unchanged, and the routine's time is not counted. The moves, 25 in all and 123.4 s of commands (time to reach each start pose not counted):
+Before the task, the routine runs scripted test moves on the drawn machine in a scene of its own: a level steel pad, the same machine seed. Each move starts from rest in its pose with the valves centred and the lines relieved, which a real machine reaches by moving there and waiting. The task then starts from its normal initial state; the task, the scorer and the pass rule are unchanged, and the routine's time is not counted. The moves, 28 in all and 227.6 s of commands, each padded with rest to a whole number of 0.1 s decisions (time to reach each start pose not counted):
 
 - the swing alone, from the pose 0, −1.15, 1.6 and 0.8 rad (tip 3.4 m up): three ramps from 0 to 0.32 at 0.06, 0.12 and 0.24 per second, each held 1.2 s; and a stair of 0.5 and 0.65, 3 s each, then down to 0 over 2 s;
-- the boom, arm and bucket alone, from the same pose: three triangles each in the lowering direction (boom to 0.45, 0.6 and 0.8; arm and bucket to 0.5, 0.7 and 1.0), with ramps of 2.5, 1.0 and 0.6 s each way; and three in the raising direction to 0.7, 0.9 and 1.0, with ramps of 2.5, 1.2 and 0.7 s, the boom's from −0.7 rad. Every move is cut to zero once its joint has travelled 0.35 rad (boom), 0.6 (arm) or 0.8 (bucket), which keeps the bucket off the pad and every joint inside its limits;
+- the boom, arm and bucket alone, from the same pose: three triangles each in the lowering direction (boom to 0.45, 0.6 and 0.8; arm and bucket to 0.5, 0.7 and 1.0), with ramps of 2.5, 1.0 and 0.6 s each way; and three in the raising direction to 0.7, 0.9 and 1.0, with ramps of 2.5, 1.2 and 0.7 s, the boom's from −0.7 rad, and for the boom a fourth to 1.0 with ramps of 2.5 s, without which a slow boom's spool never opens past about 0.7 of its travel. Every move is cut to zero once its joint has travelled 0.35 rad (boom), 0.6 (arm) or 0.8 (bucket), which keeps the bucket off the pad and every joint inside its limits;
 - 1 s at rest folded, at 0, −0.75, 2.6 and 1.6 rad, where the arm and bucket rod sides fall to tank;
-- each track alone from 0 to 0.3 at 0.1 per second.
+- each track alone from 0 to 0.25 at 0.01 per second, forward and then in reverse.
 
-The routine logs every 5 ms physics step's controller readings, which carry the same noise, offsets and latency as the readings the controllers get at 10 Hz, and the IMU gyro with the scene's bias and noise. The estimator, `hma.hydraulics.estimate`, is given those readings and nothing else, and imports only the circuit's fixed constants. It finds:
+The routine logs every 5 ms physics step's controller readings, which carry the same noise, offsets and latency as the readings the controllers get at 10 Hz, and the IMU gyro as the scene reads it: once per 0.1 s decision, the mean rate over the decision plus the scene's bias and one draw of its noise. Each move draws its sensor noise from a stream of its own, not the one the task episode uses. The estimator, `hma.hydraulics.estimate`, is given those readings and nothing else, and imports only the circuit's fixed constants. It finds:
 
 - the sensor latency, as the shift that best lines the integrated gyro up with the swing angle reading;
 - the pressure offsets, from the rest levels of the chambers that fall to tank. The boom's head side is never at tank without the bucket on the ground, so its offset is left at 0;
 - the swing's dead zone, delay and lag, from when the inlet pressure first rises in the three ramps;
 - each cylinder's dead zone, delay, lag and command-to-flow product (valve area times spool flow), from a least-squares fit of the outlet flow model through the lowering triangles; its valve area, from the raising triangles through the told base's own valve inverse; and its spool flow, as the ratio of the two. A drawn valve curve's first segment is never flatter than a third of its second, and the fit is held to that;
-- each track's dead band, as the command at which the yaw it drives first stays clear of the gyro's noise.
+- each track's dead band, from a least-squares fit of the gyro's yaw rate over both of the track's ramps to a hinge: zero up to the dead band and growing in proportion to the command past it, allowing up to 40 ms of lag. One track alone on the pad turns the machine in proportion to its command only for about 0.05 past the dead band, at up to about 0.1° per second, before the stance starts to slip and the yaw rate turns irregular; the gyro noise is up to 0.1° per second in each reading. The ramp is slow so that about ten readings in each direction fall in that range: at 0.05 per second, the fit missed by up to 0.034 even with the gyro noise switched off.
 
-The parameters a told base does not use (friction, mass, oil, reliefs, the boom-raise return curve) are left nominal. On the 1024 development seeds from 10,000,000 of `machines`, estimate minus truth:
+The parameters a told base does not use (friction, mass, oil, reliefs) are left nominal, and so is the boom-raise return curve, which the told base uses only when a raising boom is overrun. On the 1024 development seeds from 10,000,000 of `machines`, estimate minus truth:
 
 | parameter | median \|error\| | 90th percentile | 99th percentile | median error |
 |---|---|---|---|---|
 | dead zone, swing | 0.002 | 0.005 | 0.008 | +0.002 |
-| dead zone, boom | 0.012 | 0.022 | 0.037 | +0.012 |
-| dead zone, arm | 0.008 | 0.023 | 0.047 | −0.003 |
-| dead zone, bucket | 0.003 | 0.008 | 0.014 | +0.000 |
-| delay plus lag, swing | 0.029 s | 0.092 s | 0.224 s | +0.027 s |
-| delay plus lag, boom | 0.022 s | 0.050 s | 0.077 s | −0.002 s |
-| delay plus lag, arm | 0.049 s | 0.081 s | 0.112 s | −0.049 s |
-| delay plus lag, bucket | 0.013 s | 0.029 s | 0.047 s | −0.012 s |
-| valve area at 1/4, 1/2 and 3/4 travel, swing | 7.7% | 20% | 43% | +5.1% |
-| the same, boom | 3.4% | 11% | 25% | −0.7% |
-| the same, arm | 3.7% | 19% | 36% | −2.3% |
-| the same, bucket | 2.0% | 7.0% | 16% | +0.2% |
-| gain (area fully open), cylinders | 8.2% | 19% | 32% | −5.1% |
-| command-to-flow product at 1/4 to 3/4 travel, cylinders | 3.7% | 14% | 31% | +0.2% |
-| spool flow, swing / boom / arm / bucket | 3.7 / 4.6 / 5.1 / 2.0% | 10 / 15 / 14 / 6.5% | 16 / 37 / 27 / 13% | −1.7 / +1.7 / +4.5 / −1.2% |
-| sensor latency | 0.001 s | 0.002 s | 0.006 s | +0.000 s |
-| pressure offsets, chambers at tank | 0.010 MPa | 0.028 MPa | 0.047 MPa | +0.000 MPa |
+| dead zone, boom | 0.012 | 0.022 | 0.032 | +0.012 |
+| dead zone, arm | 0.008 | 0.023 | 0.049 | −0.003 |
+| dead zone, bucket | 0.003 | 0.008 | 0.015 | +0.000 |
+| delay plus lag, swing | 0.029 s | 0.092 s | 0.230 s | +0.027 s |
+| delay plus lag, boom | 0.022 s | 0.050 s | 0.073 s | −0.002 s |
+| delay plus lag, arm | 0.047 s | 0.080 s | 0.114 s | −0.047 s |
+| delay plus lag, bucket | 0.012 s | 0.029 s | 0.046 s | −0.012 s |
+| valve area at 1/4, 1/2 and 3/4 travel, swing | 7.9% | 20% | 46% | +5.0% |
+| the same, boom | 3.2% | 11% | 24% | −0.3% |
+| the same, arm | 3.7% | 18% | 34% | −2.3% |
+| the same, bucket | 2.0% | 7.0% | 15% | +0.2% |
+| gain (area fully open), cylinders | 5.8% | 16% | 30% | −3.3% |
+| command-to-flow product at 1/4 to 3/4 travel, cylinders | 3.9% | 14% | 32% | +0.5% |
+| spool flow, swing / boom / arm / bucket | 3.7 / 5.4 / 5.5 / 2.1% | 10 / 16 / 15 / 6.8% | 15 / 35 / 28 / 14% | −1.6 / +3.5 / +4.8 / −1.2% |
+| sensor latency | 0.001 s | 0.002 s | 0.007 s | +0.000 s |
+| pressure offsets, chambers at tank | 0.004 MPa | 0.017 MPa | 0.038 MPa | +0.000 MPa |
 | pressure offset, boom head side | 0.126 MPa | 0.224 MPa | 0.247 MPa | −0.008 MPa |
-| track dead band | 0.003 | 0.008 | 0.015 | +0.001 |
+| track dead band | 0.004 | 0.009 | 0.016 | +0.001 |
 
-The swing's valve area is the least certain because the swing never reaches a steady speed in the stair, but the told turning base asks the swing for openings of 0.45 or less, and a told base given the swing's product as its area with a spool flow of 1 loses 1 of 256 seeds. The arm's lowering does not follow the outlet flow model even with its true parameters (with the true parameters its speed runs 5 to 30% under the model below a third of travel and 5 to 20% over it past half), so its area and spool flow are fitted to the model rather than to the truth, which is also what the valve inverse divides by. The boom's dead zone reads 0.012 high on the median; raising every estimated dead zone by 0.01 or 0.02 made no difference on 128 training seeds. Calibration takes a median 33 s of wall time per machine in one process with 8 running (simulating the routine, then estimating), about three times a propping episode's, so training keeps the told base and the calibrated base is used to score and play.
+The swing's valve area is the least certain because the swing never reaches a steady speed in the stair, but the told turning base asks the swing for openings of 0.45 or less, and a told base given the swing's product as its area with a spool flow of 1 loses 1 of 256 seeds. The arm's lowering does not follow the outlet flow model even with its true parameters (with the true parameters its speed runs 5 to 30% under the model below a third of travel and 5 to 20% over it past half), so its area and spool flow are fitted to the model rather than to the truth, which is also what the valve inverse divides by. The boom's dead zone reads 0.012 high on the median; raising every estimated dead zone by 0.01 or 0.02 made no difference on 128 training seeds. Calibration takes a median 47 s of wall time per machine in one process with 8 running (simulating the routine, then estimating), about four times a propping episode's, so training keeps the told base and the calibrated base is used to score and play.
 
-Alone, with zero commands, on the same 1024 seeds, scene size 8, the calibrated propping base passes 914 (89.3%, against 956 told): the hold band fails 80 and a landing at 0.3 m/s or faster 39; one episode ends early on roll. The calibrated turning base passes 957 (93.5%, against 994 told): 27 landings at 0.3 m/s or faster, 23 with the upper structure more than 2° off the tracks, 16 hold bands, 4 headings away from what the drive wheels turned and 1 final heading off the step; none ends early. Two propping controllers trained on the told base on `machines` for 3,348,000 steps with time to go and the end term (seeds 0 and 1, γ 0.97), which pass 95.8% and 96.2% of the same seeds on the told base, pass on the calibrated base 987 (96.4%; 28 fast landings, 9 hold bands, 1 bucket on the ground at the end) and 982 (95.9%; 31, 12 and 2). The suite checks the estimator against two fixed machines (`mock/calibration/`), that a machine's readings do not depend on what was calibrated before, that the estimator imports nothing that could read the machine, and that the scenes tell the told controllers the estimates.
+Alone, with zero commands, on the same 1024 seeds, scene size 8, the calibrated propping base passes 925 (90.3%, against 956 told): the hold band fails 80 and a landing at 0.3 m/s or faster 28; none ends early. The calibrated turning base passes 974 (95.1%, against 994 told): 23 landings at 0.3 m/s or faster, 20 with the upper structure more than 2° off the tracks, 7 hold bands, 2 final headings off the step and 2 headings away from what the drive wheels turned; none ends early. Its final heading follows the track dead band estimate: before the slower track ramps, with the band's 90th percentile error at 0.021, 32 episodes failed the final heading, none of them on a seed with both band errors under 0.01. Two propping controllers trained on the told base on `machines` for 3,348,000 steps with time to go and the end term (seeds 0 and 1, γ 0.97), which pass 95.8% and 96.2% of the same seeds on the told base, pass on the calibrated base 989 (96.6%; 26 fast landings, 11 hold bands) and 988 (96.5%; 29 and 7). The suite checks the estimator against two fixed machines (`mock/calibration/`), that a machine's readings do not depend on what was calibrated before, that the estimator imports nothing that could read the machine, and that the scenes tell the told controllers the estimates.
 
 **Early ends.** These are checked at every physics step and applied at the decision, and the cause is recorded. In order of precedence:
 
