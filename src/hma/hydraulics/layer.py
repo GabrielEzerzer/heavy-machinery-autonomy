@@ -290,7 +290,8 @@ class Hydraulics:
             self.reset(i, machine)
 
     def reset(self, index: int, machine: Machine, pose: Sequence[float] | None = None,
-              at: Sequence[float] = (0.0, 0.0, 0.0), ground: int | None = None) -> None:
+              at: Sequence[float] = (0.0, 0.0, 0.0), ground: int | None = None,
+              noise: Sequence[int] | None = None) -> None:
         at = tuple(float(v) for v in np.asarray(at, float).ravel())
         if len(at) != 3 or not all(np.isfinite(at)):
             raise ValueError("at must be a finite x, y and heading")
@@ -381,8 +382,9 @@ class Hydraulics:
         self._noise[:, index, 0] = (machine.position_noise, machine.velocity_noise,
                                     machine.pressure_noise, machine.pressure_noise)
         self._offset[index] = machine.pressure_offset
-        self._rngs[index] = np.random.default_rng((machine.seed, 1))
-        self._mean_rngs[index] = np.random.default_rng((machine.seed, 5))
+        stream = (machine.seed,) if noise is None else tuple(int(k) for k in noise)
+        self._rngs[index] = np.random.default_rng((*stream, 1))
+        self._mean_rngs[index] = np.random.default_rng((*stream, 5))
         self._mean_noise[index] = self._mean_rngs[index].uniform(-1.0, 1.0, (4, JOINTS))
         self._noise_cursor[index] = 0
 

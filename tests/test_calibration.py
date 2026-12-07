@@ -233,9 +233,24 @@ def test_the_gyro_is_read_like_the_scene_reads_it():
 
     kind, joint, pose, plan = next(m for m in routine() if m[0] == "rest")
     bias = np.array([0.001, -0.002, 0.003])
-    move = Pad().run(draw_machine(SEED), np.full(2, 0.1), kind, joint, pose, plan, bias,
-                          np.random.default_rng(0))
+    move = Pad().run(draw_machine(SEED), np.full(2, 0.1), kind, joint, pose, plan, bias, 0)
     assert move.gyro.shape == (len(plan) // DECISION, 3)
     spread = np.abs(move.gyro - bias)
     assert spread.max() <= 1.5 * GYRO_NOISE
     assert spread.max() >= 0.5 * GYRO_NOISE
+
+
+def test_each_move_draws_its_own_sensor_noise():
+    from hma.train.calibrate import NOISE_STREAM, Pad, routine
+
+    pad, machine = Pad(), draw_machine(SEED)
+    kind, joint, pose, plan = next(m for m in routine() if m[0] == "rest")
+    first, again, other = (pad.run(machine, np.full(2, 0.1), kind, joint, pose, plan,
+                                   np.zeros(3), move) for move in (0, 0, 1))
+    assert np.array_equal(first.pressures, again.pressures)
+    assert not np.array_equal(first.pressures, other.pressures)
+    rows = []
+    for noise in (None, (machine.seed, NOISE_STREAM, 0), None):
+        pad.layer.reset(0, machine, np.asarray(pose, float), noise=noise)
+        rows.append(pad.layer.observe().pressures[0].copy())
+    assert np.array_equal(rows[0], rows[2]) and not np.array_equal(rows[0], rows[1])

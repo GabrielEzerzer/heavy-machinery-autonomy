@@ -40,7 +40,7 @@ TRIANGLE_AFTER = 1.5
 GUARD = (np.inf, 0.35, 0.6, 0.8)
 FOLDED_REST = 1.0
 TRACK_TOP, TRACK_RATE, TRACK_AFTER = 0.3, 0.05, 1.0
-GYRO_STREAM = 21
+NOISE_STREAM = 21
 ACTIONS = 6
 DECISION = round(1.0 / (CONTROL_HZ * TIMESTEP))
 
@@ -99,9 +99,10 @@ class Pad:
         self.scene._apply(0, LEVEL, STEEL_FRICTION[0])
 
     def run(self, machine: Machine, band: np.ndarray, kind: str, joint: int, pose: tuple,
-            plan: np.ndarray, bias: np.ndarray, rng: np.random.Generator) -> Move:
+            plan: np.ndarray, bias: np.ndarray, move: int) -> Move:
         scene, layer, data = self.scene, self.layer, self.scene.data
-        layer.reset(0, machine, np.asarray(pose, float))
+        layer.reset(0, machine, np.asarray(pose, float), noise=(machine.seed, NOISE_STREAM, move))
+        rng = np.random.default_rng((machine.seed, NOISE_STREAM, move))
         mujoco.mj_forward(scene.model, data)
         base_v, swing_v, swing_q = scene._base_v[0], scene._swing_v[0], scene._swing_q[0]
         travel = layer._travel[0]
@@ -141,9 +142,9 @@ def record(machine: Machine, band: np.ndarray) -> Readings:
         _PAD.append(Pad())
     pad = _PAD[0]
     bias = np.random.default_rng((machine.seed, 11)).uniform(-1.0, 1.0, 3) * GYRO_BIAS
-    rng = np.random.default_rng((machine.seed, GYRO_STREAM))
     return Readings(tuple(pad.run(machine, np.asarray(band, float), kind, joint, pose, plan,
-                                  bias, rng) for kind, joint, pose, plan in routine()))
+                                  bias, move)
+                          for move, (kind, joint, pose, plan) in enumerate(routine())))
 
 
 def told_machine(seed: int, found: Estimate) -> Machine:
