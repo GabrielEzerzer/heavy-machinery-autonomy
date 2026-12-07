@@ -4,6 +4,7 @@ is then told the estimates in place of the drawn machine."""
 
 from __future__ import annotations
 
+import pickle
 from dataclasses import replace
 
 import mujoco
@@ -160,7 +161,7 @@ def calibrated(machine: Machine, drawn: bool, filler: bool = False
     if filler:
         return replace(NOMINAL, seed=machine.seed), track_band(machine.seed, False)
     band = track_band(machine.seed, drawn)
-    key = (machine.seed, drawn, machine.deadband.tobytes(), machine.delay.tobytes())
+    key = (pickle.dumps(machine), band.tobytes())
     if key not in _CACHE:
         found = estimate(record(machine, band))
         _CACHE[key] = (told_machine(machine.seed, found), found.band)
