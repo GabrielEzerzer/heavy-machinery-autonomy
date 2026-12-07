@@ -1,12 +1,12 @@
 [
   {"seed": 4001, "set": {"deadband": [0.02, 0.22, 0.06, 0.15]}, "band": [0.06, 0.14],
    "within": {"swing_deadband": 0.015, "deadband": 0.025, "lead": 0.1, "latency": 0.005,
-              "band": 0.04, "product": 0.15, "product_knots": [[1, 2], [1, 3], [3, 1], [3, 2]],
+              "band": 0.02, "product": 0.15, "product_knots": [[1, 2], [1, 3], [3, 1], [3, 2]],
               "offset": 50000.0,
               "tank_chambers": [[0, 0], [0, 1], [1, 1], [2, 0], [2, 1], [3, 0], [3, 1]]}},
   {"seed": 4002, "set": {}, "band": [0.12, 0.08],
    "within": {"swing_deadband": 0.015, "deadband": 0.025, "lead": 0.1, "latency": 0.005,
-              "band": 0.04, "product": 0.15, "product_knots": [[1, 2], [1, 3], [3, 1], [3, 2]],
+              "band": 0.02, "product": 0.15, "product_knots": [[1, 2], [1, 3], [3, 1], [3, 2]],
               "offset": 50000.0,
               "tank_chambers": [[0, 0], [0, 1], [1, 1], [2, 0], [2, 1], [3, 0], [3, 1]]}}
 ]
