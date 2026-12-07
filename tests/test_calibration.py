@@ -188,11 +188,9 @@ def test_a_told_base_checkpoint_runs_on_the_calibrated_base_only_by_request(tmp_
         on_calibrated_base({**read, "told_base": False})
 
 
-def test_score_and_play_refuse_the_calibrated_base_without_a_told_base_checkpoint(tmp_path):
+def test_play_and_score_refuse_the_calibrated_base_for_a_checkpoint_not_on_the_told_base(tmp_path):
     from hma.train.__main__ import main
 
-    with pytest.raises(SystemExit, match="needs --checkpoint"):
-        main(["score", "--out", str(tmp_path / "out"), "--calibrated-base", "--smoke"])
     with pytest.raises(SystemExit, match="needs --checkpoint"):
         main(["play", "--calibrated-base"])
     (tmp_path / "config.json").write_text(json.dumps({"scale": 0.3, "mode": "residual"}),
@@ -200,6 +198,54 @@ def test_score_and_play_refuse_the_calibrated_base_without_a_told_base_checkpoin
     with pytest.raises(SystemExit, match="trained on the told base"):
         main(["score", "--out", str(tmp_path / "out"), "--checkpoint", str(tmp_path),
               "--calibrated-base", "--smoke"])
+
+
+@pytest.mark.parametrize("task", ["prop", "turn"])
+def test_score_runs_the_calibrated_base_alone_beside_the_baseline(tmp_path, monkeypatch, task):
+    from hma.train import __main__ as cli
+    from hma.train import evaluate
+
+    runs, notes = [], []
+
+    def run(rung, mode, seeds, machines, procs, checkpoint, settings=None, task="prop",
+            held_out=False):
+        runs.append((mode, checkpoint, settings, task, held_out))
+        return [{"controller": "x"}]
+
+    def write(rows, out, name, note=""):
+        notes.append(note)
+        (out / f"{name}.md").write_text(note, encoding="utf-8")
+        return out / f"{name}.md"
+
+    monkeypatch.setattr(evaluate, "score", run)
+    monkeypatch.setattr(evaluate, "write", write)
+    out = str(tmp_path / "out")
+    cli.main(["score", "--out", out, "--task", task, "--calibrated-base", "--smoke"])
+    told = CALIBRATED if task == "prop" else CALIBRATED_TURN
+    assert runs == [("residual", None, None, task, False), ("residual", None, told, task, False)]
+    assert notes == [cli.CALIBRATED_BASE_NOTE]
+    runs.clear()
+    cli.main(["score", "--out", out, "--task", task, "--calibrated-base", "--held-out", "2"])
+    assert [r[2] for r in runs] == [None, told] and all(r[4] for r in runs)
+    assert notes[-1].startswith(cli.CALIBRATED_BASE_NOTE + "Held-out set: seeds 20,000,000")
+    with pytest.raises(SystemExit, match="already holds a held-out table"):
+        cli.main(["score", "--out", out, "--task", task, "--calibrated-base", "--held-out", "2"])
+
+
+def test_the_calibrated_base_told_the_truth_scores_as_the_told_base(monkeypatch):
+    from hma.train import calibrate
+    from hma.train.evaluate import run_group
+    from hma.train.turn import track_band
+
+    monkeypatch.setattr(calibrate, "calibrated",
+                        lambda machine, drawn, filler=False: (machine,
+                                                              track_band(machine.seed, drawn)))
+    told = run_group("machines", "residual", [SEED], 1, None,
+                     replace(TurnSettings(), told_base=True), "turn")
+    calibrated = run_group("machines", "residual", [SEED], 1, None, CALIBRATED_TURN, "turn")
+    assert told[0]["controller"] == "baseline"
+    assert calibrated[0]["controller"] == "calibrated base"
+    assert {**calibrated[0], "controller": "baseline"} == told[0]
 
 
 @pytest.mark.train_extra

@@ -185,7 +185,8 @@ def run_group(rung: str, mode: str, seeds: list[int], machines: int, checkpoint:
 
         torch.set_num_threads(1)
         policy = load_policy(Path(checkpoint))
-    controller = "policy" if checkpoint else "baseline"
+    controller = ("policy" if checkpoint else "calibrated base"
+                  if settings is not None and settings.calibrated_base else "baseline")
     scene = {"prop": PropScene, "turn": TurnScene}[task](machines, rung, mode, settings)
     pending, rows = dict(enumerate(seeds)), []
     for round_ in range(ROUNDS):

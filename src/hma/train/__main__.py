@@ -12,13 +12,14 @@ import math
 import pickle
 import shutil
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
 from hma.train.evaluate import config_settings, on_calibrated_base, read_config
 from hma.train.scene import SNAPSHOT_VERSION
-from hma.train.task import RUNGS, Settings, dev_seeds, held_out_seeds
+from hma.train.task import RUNGS, Settings, TurnSettings, dev_seeds, held_out_seeds
 from hma.train.turn import TASKS
 
 REPO = Path(__file__).resolve().parents[3]
@@ -371,6 +372,10 @@ def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) ->
 CALIBRATED_NOTE = ("Base: calibrated. The checkpoint was trained on the told base and ran here "
                    "on the calibrated base, told the estimates of the calibration routine in "
                    "place of the drawn machine.\n\n")
+CALIBRATED_BASE_NOTE = ("Base: calibrated. The row calibrated base is the told base run alone "
+                        "with a zero correction and no checkpoint, told the estimates of the "
+                        "calibration routine in place of the drawn machine. The baseline row "
+                        "is the default base.\n\n")
 
 
 def calibrated_config(config: dict | None) -> dict:
@@ -391,7 +396,7 @@ def score(args) -> None:
     held = args.held_out is not None
     prints = fingerprint(checkpoint) if checkpoint and held else None
     config = read_config(checkpoint) if checkpoint else None
-    if args.calibrated_base:
+    if args.calibrated_base and config is not None:
         config = calibrated_config(config)
     task = pick_task(args, config)
     out = output_dir(args.out)
@@ -406,11 +411,15 @@ def score(args) -> None:
         if checkpoint:
             rows += run(args.rung, config["mode"], seeds, args.machines, args.procs,
                         str(checkpoint), config_settings(config, task), task, held)
+        elif args.calibrated_base:
+            settings = Settings() if task == "prop" else TurnSettings()
+            rows += run(args.rung, "residual", seeds, args.machines, args.procs, None,
+                        replace(settings, calibrated_base=True), task, held)
         if prints is not None and fingerprint(checkpoint) != prints:
             raise SystemExit("the checkpoint changed while it was being scored; score it again")
         note = held_out_note(seeds, config, prints) if held else ""
         if args.calibrated_base:
-            note = CALIBRATED_NOTE + note
+            note = (CALIBRATED_NOTE if checkpoint else CALIBRATED_BASE_NOTE) + note
         path = write(rows, out, name, note)
     except BaseException:
         for file in reserved:
@@ -568,7 +577,8 @@ def main(argv: list[str] | None = None) -> None:
                                  "so the seeds are 20,000,000 + START onwards")
     score_args.add_argument("--calibrated-base", action="store_true",
                             help="run a checkpoint trained on the told base on the calibrated "
-                                 "base instead")
+                                 "base instead; with no checkpoint, score the calibrated base "
+                                 "alone beside the baseline")
     speed_args = commands.choices["throughput"]
     speed_args.add_argument("--seconds", type=float, default=30.0, help="time to step for")
     play_args = commands.add_parser("play", help="watch the baseline and a checkpoint on one seed")
