@@ -37,6 +37,7 @@ OVERRUN = {1: ((0.45, 2.5), (0.6, 1.0), (0.8, 0.6)),
            2: ((0.5, 2.5), (0.7, 1.0), (1.0, 0.6)),
            3: ((0.5, 2.5), (0.7, 1.0), (1.0, 0.6))}
 PUSH = ((0.7, 2.5), (0.9, 1.2), (1.0, 0.7))
+BOOM_PUSH = (*PUSH, (1.0, 2.5))
 TRIANGLE_AFTER = 1.5
 GUARD = (np.inf, 0.35, 0.6, 0.8)
 FOLDED_REST = 1.0
@@ -77,7 +78,7 @@ def routine() -> list[tuple[str, int, tuple, np.ndarray]]:
         for top, ramp in triangles:
             moves.append(("overrun", joint, POSE, _plan(joint, _triangle(top, ramp))))
     for joint in OVERRUN:
-        for top, ramp in PUSH:
+        for top, ramp in BOOM_PUSH if joint == 1 else PUSH:
             pose = RAISE_POSE if joint == 1 else POSE
             moves.append(("push", joint, pose, _plan(joint, -_triangle(top, ramp))))
     moves.append(("rest", 0, FOLDED_POSE, _plan(0, np.zeros(int(round(FOLDED_REST / TIMESTEP))))))
