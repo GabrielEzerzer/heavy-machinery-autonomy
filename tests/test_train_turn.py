@@ -639,6 +639,6 @@ def test_score_and_play_run_a_checkpoint_without_a_filter_constant_unfiltered(tm
     monkeypatch.setattr(play, "watch", fake_watch)
     score(Namespace(checkpoint=str(checkpoint), task=None, rung="nominal",
                     out=str(tmp_path / "out"), dev_size=1, held_out=None, held_out_from=None,
-                    machines=1, procs=1))
+                    machines=1, procs=1, calibrated_base=False))
     play.watch_checkpoint("nominal", SEED, str(checkpoint))
     assert [s.smoothing for s in seen if s is not None] == [UNFILTERED, UNFILTERED]
