@@ -40,7 +40,6 @@ PUSH = ((0.7, 2.5), (0.9, 1.2), (1.0, 0.7))
 BOOM_PUSH = (*PUSH, (1.0, 2.5))
 TRIANGLE_AFTER = 1.5
 GUARD = (np.inf, 0.35, 0.6, 0.8)
-RAISE_GUARD = 0.25
 FOLDED_REST = 1.0
 TRACK_TOP, TRACK_RATE, TRACK_AFTER = 0.25, 0.01, 1.0
 NOISE_STREAM = 21
@@ -114,7 +113,7 @@ class Pad:
         positions, velocities = np.zeros((n, 4)), np.zeros((n, 4))
         pressures, gyro, spin_sum = np.zeros((n, 4, 2)), np.zeros((n // DECISION, 3)), 0.0
         start, stopped = None, False
-        guard = RAISE_GUARD if (kind, joint) == ("push", 1) else GUARD[joint]
+        guard = GUARD[joint]
         for i in range(n):
             if stopped:
                 sent[i] = 0.0
