@@ -421,7 +421,7 @@ class TurnScene(PropScene):
     def _draw(self, seed: int, surface) -> TurnTask:
         return draw_turn_task(seed, self.settings, self.pivot, self.period)
 
-    def _controller(self, task: TurnTask, machine: Machine
+    def _controller(self, task: TurnTask, machine: Machine, filler: bool = False
                     ) -> TurnController | CentredTurnController | ToldTurnController:
         if self.settings.told_base:
             return ToldTurnController(task, self.pivot, machine,
@@ -430,7 +430,7 @@ class TurnScene(PropScene):
             from hma.train.calibrate import calibrated
 
             return ToldTurnController(task, self.pivot,
-                                      *calibrated(machine, RUNGS[self.rung].machines))
+                                      *calibrated(machine, RUNGS[self.rung].machines, filler))
         if self.settings.centred_base:
             return CentredTurnController(task, self.pivot)
         return TurnController(task, self.pivot)

@@ -157,7 +157,8 @@ def _filler(round_: int, slot: int, restart: int) -> int:
 def _run_round(scene: PropScene, pending: dict[int, int], round_: int, policy,
                controller: str) -> list[dict]:
     restarts = [0] * scene.n
-    obs = np.stack([scene.reset(slot, pending.get(slot, _filler(round_, slot, 0)))
+    obs = np.stack([scene.reset(slot, pending[slot]) if slot in pending
+                    else scene.reset(slot, _filler(round_, slot, 0), filler=True)
                     for slot in range(scene.n)])
     live, rows = set(pending), []
     while live:
@@ -172,7 +173,7 @@ def _run_round(scene: PropScene, pending: dict[int, int], round_: int, policy,
                     rows.append(episode_row(scene, slot, infos[slot], controller))
                     del pending[slot]
             restarts[slot] += 1
-            obs[slot] = scene.reset(slot, _filler(round_, slot, restarts[slot]))
+            obs[slot] = scene.reset(slot, _filler(round_, slot, restarts[slot]), filler=True)
     return rows
 
 

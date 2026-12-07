@@ -458,7 +458,8 @@ class PropScene:
                 return ground, task, height
         raise RuntimeError(f"no ground drawn from seed {seed} gives a propping task")
 
-    def _write(self, index: int, seed: int, task: Task | None = None) -> None:
+    def _write(self, index: int, seed: int, task: Task | None = None,
+               filler: bool = False) -> None:
         machine = self.machine_for(index, seed)
         if RUNGS[self.rung].ground:
             if task is not None:
@@ -474,12 +475,12 @@ class PropScene:
             self.layer.reset(index, machine, self._start(task))
         self.seeds[index], self.tasks[index], self.machines[index] = seed, task, machine
         self.grounds[index], self.frictions[index], self.heights[index] = ground, friction, height
-        self.controllers[index] = self._controller(task, machine)
+        self.controllers[index] = self._controller(task, machine, filler)
 
     def _draw(self, seed: int, surface) -> Task:
         return draw_task(seed, self.settings, self.pivot, surface, self.period)
 
-    def _controller(self, task: Task, machine: Machine):
+    def _controller(self, task: Task, machine: Machine, filler: bool = False):
         path = PropPath(task, self.pivot)
         if self.settings.told_base:
             return ToldController(path, CONTROL_HZ, machine)
@@ -487,15 +488,13 @@ class PropScene:
             from hma.train.calibrate import calibrated
 
             return ToldController(path, CONTROL_HZ,
-                                  calibrated(machine, RUNGS[self.rung].machines)[0])
+                                  calibrated(machine, RUNGS[self.rung].machines, filler)[0])
         base = CentredController if self.settings.centred_base else BaseController
         return base(path, CONTROL_HZ)
 
-    def reset(self, index: int, seed: int, task: Task | None = None) -> np.ndarray:
-        if task is None:
-            self._write(index, seed)
-        else:
-            self._write(index, seed, task)
+    def reset(self, index: int, seed: int, task: Task | None = None,
+              filler: bool = False) -> np.ndarray:
+        self._write(index, seed, task, filler)
         mujoco.mj_forward(self.model, self.data)
         rng = self._imu_rngs[index] = np.random.default_rng((seed, 11))
         on = self.imu_on[index] = float(RUNGS[self.rung].machines)

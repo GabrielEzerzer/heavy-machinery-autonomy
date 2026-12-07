@@ -155,7 +155,10 @@ def told_machine(seed: int, found: Estimate) -> Machine:
                    pressure_offset=found.pressure_offset)
 
 
-def calibrated(machine: Machine, drawn: bool) -> tuple[Machine, np.ndarray]:
+def calibrated(machine: Machine, drawn: bool, filler: bool = False
+               ) -> tuple[Machine, np.ndarray]:
+    if filler:
+        return replace(NOMINAL, seed=machine.seed), track_band(machine.seed, False)
     band = track_band(machine.seed, drawn)
     key = (machine.seed, drawn, machine.deadband.tobytes(), machine.delay.tobytes())
     if key not in _CACHE:

@@ -98,14 +98,14 @@ def test_the_calibrated_base_tells_the_told_controller_the_estimates(monkeypatch
 
     calls = []
 
-    def stub(machine, drawn):
-        calls.append((machine.seed, drawn))
+    def stub(machine, drawn, filler=False):
+        calls.append((machine.seed, drawn, filler))
         return told_by(machine), np.array([0.07, 0.12])
 
     monkeypatch.setattr(calibrate, "calibrated", stub)
     scene = PropScene(1, "machines", settings=CALIBRATED)
     scene.reset(0, SEED)
-    assert calls == [(SEED, True)]
+    assert calls == [(SEED, True, False)]
     assert type(scene.controllers[0]) is ToldController
     told = scene.controllers[0].machine
     assert np.array_equal(told.deadband, np.full(4, 0.05))
@@ -122,7 +122,7 @@ def test_the_calibrated_turn_base_tells_the_told_turn_controller_the_estimates(m
     from hma.train.turn import ToldTurnController
 
     band = np.array([0.07, 0.12])
-    monkeypatch.setattr(calibrate, "calibrated", lambda machine, drawn: (told_by(machine), band))
+    monkeypatch.setattr(calibrate, "calibrated", lambda machine, drawn, filler=False: (told_by(machine), band))
     scene = TurnScene(1, "machines", settings=CALIBRATED_TURN)
     scene.reset(0, SEED)
     controller = scene.controllers[0]
@@ -254,3 +254,33 @@ def test_each_move_draws_its_own_sensor_noise():
         pad.layer.reset(0, machine, np.asarray(pose, float), noise=noise)
         rows.append(pad.layer.observe().pressures[0].copy())
     assert np.array_equal(rows[0], rows[2]) and not np.array_equal(rows[0], rows[1])
+
+
+def test_scoring_does_not_calibrate_filler_slots(monkeypatch):
+    from hma.train import calibrate, evaluate
+
+    def refuse(*_):
+        raise AssertionError("a filler slot was calibrated")
+
+    monkeypatch.setattr(calibrate, "record", refuse)
+    told, band = calibrate.calibrated(draw_machine(SEED), True, filler=True)
+    assert told.seed == SEED and band.shape == (2,)
+
+    class Scene:
+        n, actions = 3, VALVES
+
+        def __init__(self):
+            self.resets = []
+
+        def reset(self, slot, seed, filler=False):
+            self.resets.append((slot, filler))
+            return np.zeros(2)
+
+        def step(self, actions):
+            return np.zeros((self.n, 2)), None, np.ones(self.n, bool), [{"cut_short": False}] * 3
+
+    monkeypatch.setattr(evaluate, "episode_row", lambda scene, slot, info, controller: {})
+    scene = Scene()
+    evaluate._run_round(scene, {1: SEED}, 0, None, "base")
+    assert scene.resets[:3] == [(0, True), (1, False), (2, True)]
+    assert all(filler for _, filler in scene.resets[3:])
