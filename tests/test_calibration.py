@@ -227,6 +227,24 @@ def test_the_estimate_tells_a_machine_the_told_base_can_run(recovered):
     assert np.allclose(told.gain[:, None] * told.curve, found.area)
 
 
+def test_a_move_records_exactly_what_the_sensors_report():
+    from hma.train.calibrate import Pad, routine
+
+    pad = Pad()
+    observe, seen = pad.layer.observe, []
+
+    def logged():
+        seen.append(observe())
+        return seen[-1]
+
+    pad.layer.observe = logged
+    kind, joint, pose, plan = next(m for m in routine() if m[0] == "overrun")
+    move = pad.run(draw_machine(SEED), np.full(2, 0.1), kind, joint, pose, plan, np.zeros(3), 0)
+    assert len(seen) == len(plan)
+    for name in ("positions", "velocities", "pressures"):
+        assert np.array_equal(getattr(move, name), np.stack([getattr(s, name)[0] for s in seen]))
+
+
 def test_the_gyro_is_read_like_the_scene_reads_it():
     from hma.train.calibrate import DECISION, Pad, routine
     from hma.train.scene import GYRO_NOISE
