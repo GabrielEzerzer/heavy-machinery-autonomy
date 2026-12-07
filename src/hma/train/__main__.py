@@ -368,6 +368,11 @@ def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) ->
     return "\n".join(lines) + "\n"
 
 
+CALIBRATED_NOTE = ("Base: calibrated. The checkpoint was trained on the told base and ran here "
+                   "on the calibrated base, told the estimates of the calibration routine in "
+                   "place of the drawn machine.\n\n")
+
+
 def calibrated_config(config: dict | None) -> dict:
     if config is None:
         raise SystemExit("--calibrated-base needs --checkpoint: it runs a told-base checkpoint "
@@ -403,7 +408,10 @@ def score(args) -> None:
                         str(checkpoint), config_settings(config, task), task, held)
         if prints is not None and fingerprint(checkpoint) != prints:
             raise SystemExit("the checkpoint changed while it was being scored; score it again")
-        path = write(rows, out, name, held_out_note(seeds, config, prints) if held else "")
+        note = held_out_note(seeds, config, prints) if held else ""
+        if args.calibrated_base:
+            note = CALIBRATED_NOTE + note
+        path = write(rows, out, name, note)
     except BaseException:
         for file in reserved:
             file.unlink(missing_ok=True)
