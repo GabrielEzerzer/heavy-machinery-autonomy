@@ -12,7 +12,15 @@ import numpy as np
 from hma.hydraulics.estimate import Estimate, Move, Readings, estimate
 from hma.hydraulics.params import NOMINAL, Machine
 from hma.machine.model import TIMESTEP
-from hma.train.scene import GYRO_BIAS, GYRO_NOISE, LEVEL, STEEL_FRICTION, PropScene, _turn
+from hma.train.scene import (
+    CONTROL_HZ,
+    GYRO_BIAS,
+    GYRO_NOISE,
+    LEVEL,
+    STEEL_FRICTION,
+    PropScene,
+    _turn,
+)
 from hma.train.turn import TRACK_SPEED, belt_share, track_band
 
 POSE = (0.0, -1.15, 1.6, 0.8)
@@ -31,9 +39,10 @@ PUSH = ((0.7, 2.5), (0.9, 1.2), (1.0, 0.7))
 TRIANGLE_AFTER = 1.5
 GUARD = (np.inf, 0.35, 0.6, 0.8)
 FOLDED_REST = 1.0
-TRACK_TOP, TRACK_RATE, TRACK_AFTER = 0.3, 0.1, 1.0
+TRACK_TOP, TRACK_RATE, TRACK_AFTER = 0.3, 0.05, 1.0
 GYRO_STREAM = 21
 ACTIONS = 6
+DECISION = round(1.0 / (CONTROL_HZ * TIMESTEP))
 
 
 def _segments(spec) -> np.ndarray:
@@ -45,8 +54,8 @@ def _segments(spec) -> np.ndarray:
 
 
 def _plan(channel: int, profile: np.ndarray) -> np.ndarray:
-    commands = np.zeros((len(profile), ACTIONS))
-    commands[:, channel] = profile
+    commands = np.zeros((-(-len(profile) // DECISION) * DECISION, ACTIONS))
+    commands[:len(profile), channel] = profile
     return commands
 
 
@@ -70,12 +79,12 @@ def routine() -> list[tuple[str, int, tuple, np.ndarray]]:
         for top, ramp in PUSH:
             pose = RAISE_POSE if joint == 1 else POSE
             moves.append(("push", joint, pose, _plan(joint, -_triangle(top, ramp))))
-    moves.append(("rest", 0, FOLDED_POSE, np.zeros((int(round(FOLDED_REST / TIMESTEP)),
-                                                     ACTIONS))))
+    moves.append(("rest", 0, FOLDED_POSE, _plan(0, np.zeros(int(round(FOLDED_REST / TIMESTEP))))))
+    profile = _segments([(0, 0, REST), (0, TRACK_TOP, TRACK_TOP / TRACK_RATE),
+                         (0, 0, TRACK_AFTER)])
     for track in (0, 1):
-        profile = _segments([(0, 0, REST), (0, TRACK_TOP, TRACK_TOP / TRACK_RATE),
-                             (0, 0, TRACK_AFTER)])
-        moves.append(("track", track, POSE, _plan(4 + track, profile)))
+        for sign in (1.0, -1.0):
+            moves.append(("track", track, POSE, _plan(4 + track, sign * profile)))
     return moves
 
 
@@ -99,7 +108,7 @@ class Pad:
         sent = plan.copy()
         n = len(plan)
         positions, velocities = np.zeros((n, 4)), np.zeros((n, 4))
-        pressures, gyro = np.zeros((n, 4, 2)), np.zeros((n, 3))
+        pressures, gyro, spin_sum = np.zeros((n, 4, 2)), np.zeros((n // DECISION, 3)), 0.0
         start, stopped = None, False
         for i in range(n):
             if stopped:
@@ -112,8 +121,11 @@ class Pad:
             pressures[i] = seen.pressures[0]
             spin = data.qvel[base_v + 3:base_v + 6].copy()
             spin[2] += data.qvel[swing_v]
-            gyro[i] = (_turn(spin[None], np.array([-data.qpos[swing_q]]))[0] + bias
-                       + rng.uniform(-1.0, 1.0, 3) * GYRO_NOISE)
+            spin_sum = spin_sum + _turn(spin[None], np.array([-data.qpos[swing_q]]))[0]
+            if (i + 1) % DECISION == 0:
+                gyro[i // DECISION] = (spin_sum / DECISION + bias
+                                       + rng.uniform(-1.0, 1.0, 3) * GYRO_NOISE)
+                spin_sum = 0.0
             if kind in ("overrun", "push"):
                 start = positions[i, joint] if start is None else start
                 stopped |= abs(positions[i, joint] - start) > GUARD[joint]

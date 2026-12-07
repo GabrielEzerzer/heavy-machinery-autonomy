@@ -225,3 +225,17 @@ def test_the_estimate_tells_a_machine_the_told_base_can_run(recovered):
     assert np.all(np.diff(told.curve, axis=1) >= 0.0)
     assert np.allclose(told.curve[:, -1], 1.0) and np.all(told.curve[:, 0] == 0.0)
     assert np.allclose(told.gain[:, None] * told.curve, found.area)
+
+
+def test_the_gyro_is_read_like_the_scene_reads_it():
+    from hma.train.calibrate import DECISION, Pad, routine
+    from hma.train.scene import GYRO_NOISE
+
+    kind, joint, pose, plan = next(m for m in routine() if m[0] == "rest")
+    bias = np.array([0.001, -0.002, 0.003])
+    move = Pad().run(draw_machine(SEED), np.full(2, 0.1), kind, joint, pose, plan, bias,
+                          np.random.default_rng(0))
+    assert move.gyro.shape == (len(plan) // DECISION, 3)
+    spread = np.abs(move.gyro - bias)
+    assert spread.max() <= 1.5 * GYRO_NOISE
+    assert spread.max() >= 0.5 * GYRO_NOISE

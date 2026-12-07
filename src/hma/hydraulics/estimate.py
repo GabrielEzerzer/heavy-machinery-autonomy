@@ -32,7 +32,8 @@ ONSET_RUN = 3
 LAGS = np.arange(0.08, 0.45, 0.005)
 DEADBANDS = np.arange(0.0, 0.3, 0.0005)
 LATENCIES = np.arange(0.0, 0.3, TIMESTEP)
-YAW_WINDOW, YAW_SIGMAS, YAW_RUN = 80, 4.0, 40
+BANDS = np.arange(0.0, 0.3, 0.0005)
+BELT_STEPS = (0, 4, 8)
 TAUS = (0.004, 0.008, 0.015, 0.03)
 PUSH_TAUS = (0.015, 0.03, 0.06, 0.12)
 REACH = 0.1
@@ -89,12 +90,16 @@ def offsets(readings: Readings) -> np.ndarray:
     return found
 
 
+def _yaw(move: Move) -> np.ndarray:
+    return np.repeat(move.gyro[:, 2], len(move.commands) // len(move.gyro))
+
+
 def gyro_bias(readings: Readings) -> float:
-    return float(np.median(np.concatenate([m.gyro[_quiet(m), 2] for m in readings.moves])))
+    return float(np.median(np.concatenate([_yaw(m)[_quiet(m)] for m in readings.moves])))
 
 
 def latency(move: Move, bias: float) -> float:
-    angle = np.cumsum(move.gyro[:, 2] - bias) * TIMESTEP
+    angle = np.cumsum(_yaw(move) - bias) * TIMESTEP
     seen = move.positions[:, SWING]
     best, found = np.inf, 0.0
     for late in LATENCIES:
@@ -233,7 +238,7 @@ def _series(moves: list[Move], joint: int, late: float, offset: np.ndarray,
         n = len(u) - k
         q, p = m.positions[k:], m.pressures[k:] - offset
         sign = np.sign(u[np.argmax(np.abs(u))])
-        speed = m.velocities[k:, joint] if bias is None else m.gyro[:n, 2] - bias
+        speed = m.velocities[k:, joint] if bias is None else _yaw(m)[:n] - bias
         top = np.array([full_speed(row, np.full(len(row), sign))[joint] for row in q])
         extend = sign * JOINT_SIGN[joint] > 0
         d, inlet = (0, 0) if extend else (1, 1)
@@ -319,17 +324,26 @@ def curve(product: tuple, pushed: tuple) -> tuple[np.ndarray, float]:
     return values, spool_flow
 
 
-def band(move: Move, bias: float) -> float:
+def _belt_misfit(move: Move, bias: float, steps: int) -> np.ndarray:
     c = np.abs(move.commands[:, 4 + move.joint])
     yaw = move.gyro[:, 2] - bias
     yaw = yaw * np.sign(yaw.sum())
-    still = yaw[:int(REST / TIMESTEP)]
-    smooth = np.convolve(yaw, np.ones(YAW_WINDOW) / YAW_WINDOW, "same")
-    over = (smooth > YAW_SIGMAS * still.std() / np.sqrt(YAW_WINDOW)) & (c > 0.0)
-    run = np.ones(len(over) - YAW_RUN + 1, bool)
-    for k in range(YAW_RUN):
-        run &= over[k:len(over) - YAW_RUN + 1 + k]
-    return float(c[np.argmax(run)]) if run.any() else float(c.max())
+    per = len(c) // len(yaw)
+    keep = np.arange(len(yaw)) <= np.flatnonzero(c)[-1] // per
+    late = np.r_[np.zeros(steps), c[:len(c) - steps]]
+    opened = np.maximum(late[None, :] - BANDS[:, None], 0.0)
+    opened = opened.reshape(len(BANDS), len(yaw), per).mean(axis=2)[:, keep]
+    yaw = yaw[keep]
+    gain = opened @ yaw / np.maximum((opened * opened).sum(axis=1), 1e-12)
+    misfit = ((yaw[None] - gain[:, None] * opened) ** 2).sum(axis=1)
+    misfit[gain <= 0.0] = np.inf
+    return misfit
+
+
+def band(moves: list[Move], bias: float) -> float:
+    misfit = np.min([sum(_belt_misfit(m, bias, steps) for m in moves) for steps in BELT_STEPS],
+                    axis=0)
+    return float(BANDS[np.argmin(misfit)])
 
 
 def estimate(readings: Readings) -> Estimate:
@@ -353,6 +367,6 @@ def estimate(readings: Readings) -> Estimate:
             pushed = fit_curve(_series(readings.of("push", j), j, late, offset, None, "push",
                                        spool_flow[j]), delay[j], lag[j], deadband[j], PUSH_TAUS)
             area[j], spool_flow[j] = curve((coef, reach), (pushed[5], pushed[6]))
-    tracks = np.array([band(m, bias) for m in readings.of("track")])
+    tracks = np.array([band(readings.of("track", k), bias) for k in (0, 1)])
     return Estimate(delay=delay, lag=lag, deadband=deadband, area=area, spool_flow=spool_flow,
                     sensor_latency=late, pressure_offset=offset, band=tracks)
