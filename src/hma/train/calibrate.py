@@ -1,0 +1,151 @@
+"""The calibration routine: scripted test moves on a level pad, each from rest, run on the drawn
+machine in a scene of its own, whose sensed readings alone go to the estimator; the told base
+is then told the estimates in place of the drawn machine."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import mujoco
+import numpy as np
+
+from hma.hydraulics.estimate import Estimate, Move, Readings, estimate
+from hma.hydraulics.params import NOMINAL, Machine
+from hma.machine.model import TIMESTEP
+from hma.train.scene import GYRO_BIAS, GYRO_NOISE, LEVEL, STEEL_FRICTION, PropScene, _turn
+from hma.train.turn import TRACK_SPEED, belt_share, track_band
+
+POSE = (0.0, -1.15, 1.6, 0.8)
+RAISE_POSE = (0.0, -0.7, 1.6, 0.8)
+FOLDED_POSE = (0.0, -0.75, 2.6, 1.6)
+REST = 0.5
+ONSET_RATES = (0.06, 0.12, 0.24)
+ONSET_TOP = 0.32
+ONSET_HOLD = 1.2
+STAIRS = (0.5, 0.65)
+STAIR, STAIRS_DOWN, STAIRS_AFTER = 3.0, 2.0, 2.0
+OVERRUN = {1: ((0.45, 2.5), (0.6, 1.0), (0.8, 0.6)),
+           2: ((0.5, 2.5), (0.7, 1.0), (1.0, 0.6)),
+           3: ((0.5, 2.5), (0.7, 1.0), (1.0, 0.6))}
+PUSH = ((0.7, 2.5), (0.9, 1.2), (1.0, 0.7))
+TRIANGLE_AFTER = 1.5
+GUARD = (np.inf, 0.35, 0.6, 0.8)
+FOLDED_REST = 1.0
+TRACK_TOP, TRACK_RATE, TRACK_AFTER = 0.3, 0.1, 1.0
+GYRO_STREAM = 21
+ACTIONS = 6
+
+
+def _segments(spec) -> np.ndarray:
+    out = []
+    for start, end, seconds in spec:
+        n = int(round(seconds / TIMESTEP))
+        out.append(np.linspace(start, end, n, endpoint=False))
+    return np.concatenate(out)
+
+
+def _plan(channel: int, profile: np.ndarray) -> np.ndarray:
+    commands = np.zeros((len(profile), ACTIONS))
+    commands[:, channel] = profile
+    return commands
+
+
+def _triangle(top: float, ramp: float) -> np.ndarray:
+    return _segments([(0, 0, REST), (0, top, ramp), (top, 0, ramp), (0, 0, TRIANGLE_AFTER)])
+
+
+def routine() -> list[tuple[str, int, tuple, np.ndarray]]:
+    moves = []
+    for rate in ONSET_RATES:
+        profile = _segments([(0, 0, REST), (0, ONSET_TOP, ONSET_TOP / rate),
+                             (ONSET_TOP, ONSET_TOP, ONSET_HOLD), (0, 0, REST)])
+        moves.append(("onset", 0, POSE, _plan(0, profile)))
+    profile = _segments([(0, 0, REST), *((c, c, STAIR) for c in STAIRS),
+                         (STAIRS[-1], 0, STAIRS_DOWN), (0, 0, STAIRS_AFTER)])
+    moves.append(("stairs", 0, POSE, _plan(0, profile)))
+    for joint, triangles in OVERRUN.items():
+        for top, ramp in triangles:
+            moves.append(("overrun", joint, POSE, _plan(joint, _triangle(top, ramp))))
+    for joint in OVERRUN:
+        for top, ramp in PUSH:
+            pose = RAISE_POSE if joint == 1 else POSE
+            moves.append(("push", joint, pose, _plan(joint, -_triangle(top, ramp))))
+    moves.append(("rest", 0, FOLDED_POSE, np.zeros((int(round(FOLDED_REST / TIMESTEP)),
+                                                     ACTIONS))))
+    for track in (0, 1):
+        profile = _segments([(0, 0, REST), (0, TRACK_TOP, TRACK_TOP / TRACK_RATE),
+                             (0, 0, TRACK_AFTER)])
+        moves.append(("track", track, POSE, _plan(4 + track, profile)))
+    return moves
+
+
+def duration() -> float:
+    return sum(len(plan) for *_, plan in routine()) * TIMESTEP
+
+
+class Pad:
+    def __init__(self):
+        self.scene = PropScene(1, "machines", "direct")
+        self.layer = self.scene.layer
+        self.scene._apply(0, LEVEL, STEEL_FRICTION[0])
+
+    def run(self, machine: Machine, band: np.ndarray, kind: str, joint: int, pose: tuple,
+            plan: np.ndarray, bias: np.ndarray, rng: np.random.Generator) -> Move:
+        scene, layer, data = self.scene, self.layer, self.scene.data
+        layer.reset(0, machine, np.asarray(pose, float))
+        mujoco.mj_forward(scene.model, data)
+        base_v, swing_v, swing_q = scene._base_v[0], scene._swing_v[0], scene._swing_q[0]
+        travel = layer._travel[0]
+        sent = plan.copy()
+        n = len(plan)
+        positions, velocities = np.zeros((n, 4)), np.zeros((n, 4))
+        pressures, gyro = np.zeros((n, 4, 2)), np.zeros((n, 3))
+        start, stopped = None, False
+        for i in range(n):
+            if stopped:
+                sent[i] = 0.0
+            layer.act(sent[i, :4][None])
+            data.ctrl[travel] = belt_share(sent[i, 4:], band) * TRACK_SPEED
+            layer.step()
+            seen = layer.observe()
+            positions[i], velocities[i] = seen.positions[0], seen.velocities[0]
+            pressures[i] = seen.pressures[0]
+            spin = data.qvel[base_v + 3:base_v + 6].copy()
+            spin[2] += data.qvel[swing_v]
+            gyro[i] = (_turn(spin[None], np.array([-data.qpos[swing_q]]))[0] + bias
+                       + rng.uniform(-1.0, 1.0, 3) * GYRO_NOISE)
+            if kind in ("overrun", "push"):
+                start = positions[i, joint] if start is None else start
+                stopped |= abs(positions[i, joint] - start) > GUARD[joint]
+        return Move(kind, joint, sent, positions, velocities, pressures, gyro)
+
+
+_PAD: list[Pad] = []
+_CACHE: dict = {}
+
+
+def record(machine: Machine, band: np.ndarray) -> Readings:
+    if not _PAD:
+        _PAD.append(Pad())
+    pad = _PAD[0]
+    bias = np.random.default_rng((machine.seed, 11)).uniform(-1.0, 1.0, 3) * GYRO_BIAS
+    rng = np.random.default_rng((machine.seed, GYRO_STREAM))
+    return Readings(tuple(pad.run(machine, np.asarray(band, float), kind, joint, pose, plan,
+                                  bias, rng) for kind, joint, pose, plan in routine()))
+
+
+def told_machine(seed: int, found: Estimate) -> Machine:
+    gain = found.area[:, -1]
+    return replace(NOMINAL, seed=seed, delay=found.delay, lag=found.lag,
+                   deadband=found.deadband, gain=gain, curve=found.area / gain[:, None],
+                   spool_flow=found.spool_flow, sensor_latency=found.sensor_latency,
+                   pressure_offset=found.pressure_offset)
+
+
+def calibrated(machine: Machine, drawn: bool) -> tuple[Machine, np.ndarray]:
+    band = track_band(machine.seed, drawn)
+    key = (machine.seed, drawn, machine.deadband.tobytes(), machine.delay.tobytes())
+    if key not in _CACHE:
+        found = estimate(record(machine, band))
+        _CACHE[key] = (told_machine(machine.seed, found), found.band)
+    return _CACHE[key]
