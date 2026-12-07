@@ -122,7 +122,8 @@ def test_the_calibrated_turn_base_tells_the_told_turn_controller_the_estimates(m
     from hma.train.turn import ToldTurnController
 
     band = np.array([0.07, 0.12])
-    monkeypatch.setattr(calibrate, "calibrated", lambda machine, drawn, filler=False: (told_by(machine), band))
+    monkeypatch.setattr(calibrate, "calibrated",
+                        lambda machine, drawn, filler=False: (told_by(machine), band))
     scene = TurnScene(1, "machines", settings=CALIBRATED_TURN)
     scene.reset(0, SEED)
     controller = scene.controllers[0]
