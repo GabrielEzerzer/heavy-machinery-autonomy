@@ -72,6 +72,7 @@ class Settings:
     tracks_in_turn: bool = False
     centred_base: bool = False
     told_base: bool = False
+    calibrated_base: bool = False
     fused_heading: bool = False
     end_bonus: float = 20.0
     end_margin: float = 2.0

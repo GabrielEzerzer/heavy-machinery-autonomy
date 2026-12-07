@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from hma.train.evaluate import config_settings, read_config
+from hma.train.evaluate import config_settings, on_calibrated_base, read_config
 from hma.train.scene import SNAPSHOT_VERSION
 from hma.train.task import RUNGS, Settings, dev_seeds, held_out_seeds
 from hma.train.turn import TASKS
@@ -30,14 +30,14 @@ SPREAD = {"residual": COMMAND_NOISE / Settings().scale, "direct": 1.0}
 CONFIG = ("rung", "mode", "procs", "machines", "seed", "spread", "scale", "smoothing", "hold",
           "task", "time_to_go", "end_term", "settle_pay", "hold_heading", "tracks_in_turn",
           "fused_heading", "gamma", "centred_base", "told_base", "pay_at_loss",
-          "gentle_lowering")
+          "gentle_lowering", "calibrated_base")
 ROLLOUT = {"prop": 350, "turn": 400}
 OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end term",
            "settle_pay": "settle pay", "hold_heading": "the heading held after the turn",
            "tracks_in_turn": "track corrections inside the turn only",
            "centred_base": "the centred base", "told_base": "the told base",
            "fused_heading": "the fused heading estimate", "pay_at_loss": "pay at loss",
-           "gentle_lowering": "gentle lowering"}
+           "gentle_lowering": "gentle lowering", "calibrated_base": "the calibrated base"}
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
 
@@ -241,6 +241,7 @@ def train(args) -> None:
     args.tracks_in_turn, args.centred_base = bool(args.tracks_in_turn), bool(args.centred_base)
     args.fused_heading, args.pay_at_loss = bool(args.fused_heading), bool(args.pay_at_loss)
     args.gentle_lowering, args.told_base = bool(args.gentle_lowering), bool(args.told_base)
+    args.calibrated_base = bool(args.calibrated_base)
     if args.task != "prop" and args.settle_pay:
         raise SystemExit("--settle-pay is built for the prop task only")
     if args.task == "prop" and args.hold_heading:
@@ -261,6 +262,12 @@ def train(args) -> None:
     if args.told_base and args.centred_base:
         raise SystemExit("--told-base and --centred-base each replace the base controller, so "
                          "only one of them can be on")
+    if args.calibrated_base and args.mode != "residual":
+        raise SystemExit("--calibrated-base is built for residual mode only: in direct mode no "
+                         "base controller adds to the policy's action")
+    if args.calibrated_base and (args.told_base or args.centred_base):
+        raise SystemExit("--calibrated-base, --told-base and --centred-base each replace the base "
+                         "controller, so only one of them can be on")
     if args.end_term and not args.time_to_go:
         raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
                          "the controller cannot see how far off the end it pays at is")
@@ -361,6 +368,16 @@ def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) ->
     return "\n".join(lines) + "\n"
 
 
+def calibrated_config(config: dict | None) -> dict:
+    if config is None:
+        raise SystemExit("--calibrated-base needs --checkpoint: it runs a told-base checkpoint "
+                         "on the calibrated base")
+    try:
+        return on_calibrated_base(config)
+    except ValueError as error:
+        raise SystemExit(f"--calibrated-base: {error}") from None
+
+
 def score(args) -> None:
     from hma.train.evaluate import score as run
     from hma.train.evaluate import write
@@ -369,6 +386,8 @@ def score(args) -> None:
     held = args.held_out is not None
     prints = fingerprint(checkpoint) if checkpoint and held else None
     config = read_config(checkpoint) if checkpoint else None
+    if args.calibrated_base:
+        config = calibrated_config(config)
     task = pick_task(args, config)
     out = output_dir(args.out)
     start = args.held_out_from or 0
@@ -395,8 +414,12 @@ def score(args) -> None:
 def play(args) -> None:
     from hma.train.play import watch_checkpoint
 
-    task = pick_task(args, read_config(Path(args.checkpoint)) if args.checkpoint else None)
-    watch_checkpoint(args.rung, args.seed, args.checkpoint, kind=task)
+    config = read_config(Path(args.checkpoint)) if args.checkpoint else None
+    if args.calibrated_base:
+        calibrated_config(config)
+    task = pick_task(args, config)
+    watch_checkpoint(args.rung, args.seed, args.checkpoint, kind=task,
+                     calibrated=args.calibrated_base)
 
 
 def throughput(args) -> None:
@@ -513,6 +536,12 @@ def main(argv: list[str] | None = None) -> None:
                                  "instead of the one tuned to the nominal machine; it reads the "
                                  "simulator's truth, so it measures a ceiling for a calibrated "
                                  "controller; the scored baseline stays the nominal one")
+    train_args.add_argument("--calibrated-base", action="store_true",
+                            help="residual: add the policy's correction to the told base, told "
+                                 "instead the parameters a calibration routine estimates from "
+                                 "the sensed readings of scripted test moves run on the drawn "
+                                 "machine before the task; the scored baseline stays the nominal "
+                                 "one")
     train_args.add_argument("--fused-heading", action="store_true",
                             help="turn: build the heading estimate from the gyro, less its bias "
                                  "taken before the turn, and the swing angle sensor, instead of "
@@ -529,6 +558,9 @@ def main(argv: list[str] | None = None) -> None:
     score_args.add_argument("--held-out-from", type=int, metavar="START",
                             help="with --held-out: start at held-out seed START (default 0), "
                                  "so the seeds are 20,000,000 + START onwards")
+    score_args.add_argument("--calibrated-base", action="store_true",
+                            help="run a checkpoint trained on the told base on the calibrated "
+                                 "base instead")
     speed_args = commands.choices["throughput"]
     speed_args.add_argument("--seconds", type=float, default=30.0, help="time to step for")
     play_args = commands.add_parser("play", help="watch the baseline and a checkpoint on one seed")
@@ -538,6 +570,9 @@ def main(argv: list[str] | None = None) -> None:
                            help="prop (the default) or turn; a checkpoint keeps its own")
     play_args.add_argument("--seed", type=int, default=dev_seeds(1)[0],
                            help="a development seed; held-out seeds are refused")
+    play_args.add_argument("--calibrated-base", action="store_true",
+                           help="run a checkpoint trained on the told base on the calibrated "
+                                "base instead")
     chart_args = commands.add_parser("chart", help="draw held-out score tables as one SVG of "
                                                    "pass rates with 95% intervals")
     chart_args.add_argument("tables", nargs="+", metavar="TABLE",

@@ -426,12 +426,18 @@ class TurnScene(PropScene):
         if self.settings.told_base:
             return ToldTurnController(task, self.pivot, machine,
                                       track_band(task.seed, RUNGS[self.rung].machines))
+        if self.settings.calibrated_base:
+            from hma.train.calibrate import calibrated
+
+            return ToldTurnController(task, self.pivot,
+                                      *calibrated(machine, RUNGS[self.rung].machines))
         if self.settings.centred_base:
             return CentredTurnController(task, self.pivot)
         return TurnController(task, self.pivot)
 
     def baseline(self) -> np.ndarray:
-        centred, told = self.settings.centred_base, self.settings.told_base
+        centred = self.settings.centred_base
+        told = self.settings.told_base or self.settings.calibrated_base
         if not (centred or told):
             return super().baseline()
         sensed = self.layer.observe()
@@ -473,7 +479,8 @@ class TurnScene(PropScene):
         swing, speed = sensed.positions[index, SWING], sensed.velocities[index, SWING]
         if self.settings.fused_heading or self.settings.centred_base:
             self._fuse(index, swing, speed, gyro[2])
-        if self.settings.centred_base or self.settings.told_base:
+        if (self.settings.centred_base or self.settings.told_base
+                or self.settings.calibrated_base):
             if self.k[index] == 0:
                 self.swing_history[index] = swing
             else:

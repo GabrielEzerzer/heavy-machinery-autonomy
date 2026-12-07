@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 
 from hma.train.scene import (
+    CALIBRATED_OTHER,
+    CALIBRATED_RESIDUAL,
     CENTRED_RESIDUAL,
     END_ALONE,
     GENTLE_ALONE,
@@ -39,6 +41,8 @@ from hma.train.task import (
 )
 from hma.train.turn import PROP_ONLY, RESIDUAL_ONLY, TASKS, TurnScene
 
+CALIBRATED_SWAP = ("the calibrated base takes the place of a told base, so it runs only a "
+                   "checkpoint trained on the told base or on the calibrated base")
 DRAWN = ("target", "ramp_up", "hold", "ramp_down", "prop_x", "pitch", "friction", "slope",
          "grade_along", "grade_across", "features", "press_height", "delay", "lag", "deadband",
          "sensor_latency", "counterweight", "link_mass", "seal_friction", "step", "settle",
@@ -80,7 +84,7 @@ def read_config(path: Path) -> dict:
     config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
               "settle_pay": False, "pay_at_loss": False, "hold_heading": False,
               "tracks_in_turn": False, "centred_base": False, "told_base": False,
-              "fused_heading": False, "gentle_lowering": False,
+              "fused_heading": False, "gentle_lowering": False, "calibrated_base": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
     if (config.get("task") or "prop") != "prop" and config["settle_pay"]:
         raise ValueError(f"{path} holds settle pay for the {config['task']} task; {PROP_ONLY}")
@@ -98,6 +102,10 @@ def read_config(path: Path) -> dict:
         raise ValueError(f"{path} holds the told base in direct mode; {TOLD_RESIDUAL}")
     if config["told_base"] and config["centred_base"]:
         raise ValueError(f"{path} holds both the told base and the centred base; {TOLD_CENTRED}")
+    if config["calibrated_base"] and config.get("mode") == "direct":
+        raise ValueError(f"{path} holds the calibrated base in direct mode; {CALIBRATED_RESIDUAL}")
+    if config["calibrated_base"] and (config["told_base"] or config["centred_base"]):
+        raise ValueError(f"{path} holds the calibrated base with another base; {CALIBRATED_OTHER}")
     if config["end_term"] and not config["time_to_go"]:
         raise ValueError(f"{path} holds the end term without time to go; {END_ALONE}")
     if config["settle_pay"] and not config["end_term"]:
@@ -122,7 +130,14 @@ def config_settings(config: dict, task: str = "prop") -> Settings:
                                      tracks_in_turn=bool(config.get("tracks_in_turn")),
                                      centred_base=bool(config.get("centred_base")),
                                      told_base=bool(config.get("told_base")),
+                                     calibrated_base=bool(config.get("calibrated_base")),
                                      fused_heading=bool(config.get("fused_heading")))
+
+
+def on_calibrated_base(config: dict) -> dict:
+    if not (config.get("told_base") or config.get("calibrated_base")):
+        raise ValueError(CALIBRATED_SWAP)
+    return {**config, "told_base": False, "calibrated_base": True}
 
 
 def load_policy(checkpoint: Path):

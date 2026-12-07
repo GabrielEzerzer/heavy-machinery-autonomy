@@ -138,6 +138,10 @@ TOLD_RESIDUAL = ("the told base is built for residual mode only: in direct mode 
                  "controller adds to the policy's action")
 TOLD_CENTRED = ("the told base and the centred base each replace the base controller, so only one "
                 "of them can be on")
+CALIBRATED_RESIDUAL = ("the calibrated base is built for residual mode only: in direct mode no "
+                       "base controller adds to the policy's action")
+CALIBRATED_OTHER = ("the calibrated base, the told base and the centred base each replace the base "
+                    "controller, so only one of them can be on")
 LOSS_ALONE = ("pay at loss moves the pass bonus of the end term to the decisions where the landing "
               "or the hold fails, so it needs the end term")
 LOSS_SETTLE = ("pay at loss and settle pay both move the hold condition's share of the end term, "
@@ -272,6 +276,11 @@ class PropScene:
             raise ValueError(TOLD_RESIDUAL)
         if self.settings.told_base and self.settings.centred_base:
             raise ValueError(TOLD_CENTRED)
+        if self.settings.calibrated_base and mode != "residual":
+            raise ValueError(CALIBRATED_RESIDUAL)
+        if self.settings.calibrated_base and (self.settings.told_base
+                                              or self.settings.centred_base):
+            raise ValueError(CALIBRATED_OTHER)
         self.obs_size = len(self.bounds(self.settings)[0])
         model = load_scene(n)
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_WARMSTART)
@@ -474,6 +483,11 @@ class PropScene:
         path = PropPath(task, self.pivot)
         if self.settings.told_base:
             return ToldController(path, CONTROL_HZ, machine)
+        if self.settings.calibrated_base:
+            from hma.train.calibrate import calibrated
+
+            return ToldController(path, CONTROL_HZ,
+                                  calibrated(machine, RUNGS[self.rung].machines)[0])
         base = CentredController if self.settings.centred_base else BaseController
         return base(path, CONTROL_HZ)
 

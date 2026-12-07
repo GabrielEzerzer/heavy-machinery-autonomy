@@ -1,0 +1,227 @@
+import ast
+import json
+import sys
+import types
+from dataclasses import fields, replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from hma.hydraulics import draw_machine
+from hma.hydraulics.estimate import Estimate, Move, Readings, estimate
+from hma.machine.model import TIMESTEP
+from hma.train.evaluate import config_settings, on_calibrated_base, read_config
+from hma.train.scene import PropScene
+from hma.train.task import DEV_BASE, Settings, TurnSettings
+from hma.train.turn import ACTIONS, TurnScene
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "mock" / "calibration" / "machines.json"
+SEED = DEV_BASE + 3
+VALVES = 4
+CALIBRATED = replace(Settings(), calibrated_base=True)
+CALIBRATED_TURN = replace(TurnSettings(), calibrated_base=True)
+ESTIMATOR_IMPORTS = {"__future__", "dataclasses", "numpy", "numba", "hma.hydraulics.circuit",
+                     "hma.machine.model"}
+
+
+def fixture_machines():
+    for row in json.loads(FIXTURE.read_text(encoding="utf-8")):
+        machine = replace(draw_machine(row["seed"]),
+                          **{k: np.array(v, float) for k, v in row["set"].items()})
+        yield machine, np.array(row["band"], float), row["within"]
+
+
+def lead(delay, lag):
+    return np.round(delay / TIMESTEP) * TIMESTEP + lag
+
+
+@pytest.fixture(scope="module")
+def recovered():
+    from hma.train.calibrate import record
+
+    return [(machine, band, within, record(machine, band))
+            for machine, band, within in fixture_machines()]
+
+
+def test_the_estimator_recovers_the_parameters_of_the_fixed_machines(recovered):
+    for machine, band, within, readings in recovered:
+        found = estimate(readings)
+        dead = found.deadband - machine.deadband
+        assert 0.0 <= dead[0] <= within["swing_deadband"]
+        assert np.all(np.abs(dead[1:]) <= within["deadband"])
+        assert np.all(np.abs(lead(found.delay, found.lag) - lead(machine.delay, machine.lag))
+                      <= within["lead"])
+        assert abs(found.sensor_latency - machine.sensor_latency) <= within["latency"]
+        assert np.all(np.abs(found.band - band) <= within["band"])
+        product = found.area * found.spool_flow[:, None]
+        truth = machine.gain[:, None] * machine.curve * machine.spool_flow[:, None]
+        for j, k in within["product_knots"]:
+            assert abs(product[j, k] / truth[j, k] - 1.0) <= within["product"]
+        tank = np.array(within["tank_chambers"])
+        error = found.pressure_offset - machine.pressure_offset
+        assert np.all(np.abs(error[tank[:, 0], tank[:, 1]]) <= within["offset"])
+
+
+def test_calibration_is_the_same_for_a_seed_whatever_ran_before(recovered):
+    from hma.train.calibrate import record
+
+    machine, band, _, first = recovered[0]
+    again = record(machine, band)
+    for a, b in zip(first.moves, again.moves, strict=True):
+        for name in ("commands", "positions", "velocities", "pressures", "gyro"):
+            assert np.array_equal(getattr(a, name), getattr(b, name))
+
+
+def test_the_estimator_reads_nothing_but_the_sensed_readings():
+    tree = ast.parse((ROOT / "src" / "hma" / "hydraulics" / "estimate.py").read_text("utf-8"))
+    imported = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    imported |= {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+                 for alias in node.names}
+    assert imported <= ESTIMATOR_IMPORTS
+    assert {f.name for f in fields(Move)} == {"kind", "joint", "commands", "positions",
+                                               "velocities", "pressures", "gyro"}
+    assert [f.name for f in fields(Readings)] == ["moves"]
+    assert list(estimate.__annotations__) == ["readings", "return"]
+
+
+def told_by(machine):
+    return replace(machine, deadband=np.full(4, 0.05))
+
+
+def test_the_calibrated_base_tells_the_told_controller_the_estimates(monkeypatch):
+    from hma.hydraulics import ToldController
+    from hma.train import calibrate
+    from hma.train.scene import CONTROL_HZ
+    from hma.train.task import PropPath
+
+    calls = []
+
+    def stub(machine, drawn):
+        calls.append((machine.seed, drawn))
+        return told_by(machine), np.array([0.07, 0.12])
+
+    monkeypatch.setattr(calibrate, "calibrated", stub)
+    scene = PropScene(1, "machines", settings=CALIBRATED)
+    scene.reset(0, SEED)
+    assert calls == [(SEED, True)]
+    assert type(scene.controllers[0]) is ToldController
+    told = scene.controllers[0].machine
+    assert np.array_equal(told.deadband, np.full(4, 0.05))
+    scripted = ToldController(PropPath(scene.tasks[0], scene.pivot), CONTROL_HZ, told)
+    for _ in range(40):
+        sensed = scene.layer.observe()
+        expected = scripted(scene.k[0] * scene.period, sensed.positions[0], sensed.pressures[0])
+        scene.step(np.zeros((1, VALVES)))
+        assert np.array_equal(scene.sent[0], expected)
+
+
+def test_the_calibrated_turn_base_tells_the_told_turn_controller_the_estimates(monkeypatch):
+    from hma.train import calibrate
+    from hma.train.turn import ToldTurnController
+
+    band = np.array([0.07, 0.12])
+    monkeypatch.setattr(calibrate, "calibrated", lambda machine, drawn: (told_by(machine), band))
+    scene = TurnScene(1, "machines", settings=CALIBRATED_TURN)
+    scene.reset(0, SEED)
+    controller = scene.controllers[0]
+    assert type(controller) is ToldTurnController
+    assert np.array_equal(controller.machine.deadband, np.full(4, 0.05))
+    assert np.array_equal(controller.band, band)
+    assert not np.array_equal(controller.band, scene.track_band[0])
+    scene.step(np.zeros((1, ACTIONS)))
+
+
+def test_with_the_calibrated_base_off_no_calibration_runs(monkeypatch):
+    stub = types.ModuleType("hma.train.calibrate")
+    monkeypatch.setitem(sys.modules, "hma.train.calibrate", stub)
+    for scene_type, settings in ((PropScene, Settings()), (TurnScene, TurnSettings())):
+        plain = scene_type(1, "machines")
+        off = scene_type(1, "machines", settings=replace(settings, calibrated_base=False))
+        plain.reset(0, SEED)
+        off.reset(0, SEED)
+        actions = np.random.default_rng(3).uniform(-0.05, 0.05, (30, 1, plain.actions))
+        for action in actions:
+            a, b = plain.step(action), off.step(action)
+            assert all(np.array_equal(x, y) for x, y in zip(a[:3], b[:3], strict=True))
+            assert np.array_equal(plain.sent, off.sent)
+
+
+def test_the_calibrated_base_is_refused_in_direct_mode_or_with_another_base(tmp_path):
+    for scene, settings in ((PropScene, CALIBRATED), (TurnScene, CALIBRATED_TURN)):
+        with pytest.raises(ValueError, match="residual mode only"):
+            scene(1, "nominal", "direct", settings=settings)
+        for other in ("told_base", "centred_base"):
+            with pytest.raises(ValueError, match="only one"):
+                scene(1, "nominal", settings=replace(settings, **{other: True}))
+        assert scene(1, "nominal", settings=settings).obs_size == scene(1, "nominal").obs_size
+    for task in ({}, {"task": "turn"}):
+        kind = task.get("task", "prop")
+        config = {"scale": 0.3, "mode": "direct", "calibrated_base": True, **task}
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(ValueError, match="residual mode only"):
+            read_config(tmp_path)
+        for other in ("told_base", "centred_base"):
+            (tmp_path / "config.json").write_text(
+                json.dumps({**config, "mode": "residual", other: True}), encoding="utf-8")
+            with pytest.raises(ValueError, match="only one"):
+                read_config(tmp_path)
+        config["mode"] = "residual"
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        settings = config_settings(read_config(tmp_path), kind)
+        assert settings.calibrated_base and not settings.told_base
+        del config["calibrated_base"]
+        (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        assert not config_settings(read_config(tmp_path), kind).calibrated_base
+
+
+def test_a_told_base_checkpoint_runs_on_the_calibrated_base_only_by_request(tmp_path):
+    config = {"scale": 0.3, "mode": "residual", "told_base": True}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    read = read_config(tmp_path)
+    assert config_settings(read).told_base and not config_settings(read).calibrated_base
+    swapped = config_settings(on_calibrated_base(read))
+    assert swapped.calibrated_base and not swapped.told_base
+    with pytest.raises(ValueError, match="trained on the told base"):
+        on_calibrated_base({**read, "told_base": False})
+
+
+def test_score_and_play_refuse_the_calibrated_base_without_a_told_base_checkpoint(tmp_path):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="needs --checkpoint"):
+        main(["score", "--out", str(tmp_path / "out"), "--calibrated-base", "--smoke"])
+    with pytest.raises(SystemExit, match="needs --checkpoint"):
+        main(["play", "--calibrated-base"])
+    (tmp_path / "config.json").write_text(json.dumps({"scale": 0.3, "mode": "residual"}),
+                                          encoding="utf-8")
+    with pytest.raises(SystemExit, match="trained on the told base"):
+        main(["score", "--out", str(tmp_path / "out"), "--checkpoint", str(tmp_path),
+              "--calibrated-base", "--smoke"])
+
+
+@pytest.mark.train_extra
+@pytest.mark.parametrize("task", [[], ["--task", "turn"]])
+def test_train_refuses_the_calibrated_base_in_direct_mode_or_with_another_base(tmp_path, task):
+    from hma.train.__main__ import main
+
+    with pytest.raises(SystemExit, match="residual mode only"):
+        main(["train", "--out", str(tmp_path / "run"), *task, "--mode", "direct",
+              "--calibrated-base", "--smoke"])
+    for other in ("--told-base", "--centred-base"):
+        with pytest.raises(SystemExit, match="only one"):
+            main(["train", "--out", str(tmp_path / "run"), *task, "--calibrated-base", other,
+                  "--smoke"])
+
+
+def test_the_estimate_tells_a_machine_the_told_base_can_run(recovered):
+    from hma.train.calibrate import told_machine
+
+    machine, _, _, readings = recovered[0]
+    found = estimate(readings)
+    assert isinstance(found, Estimate)
+    told = told_machine(machine.seed, found)
+    assert np.all(np.diff(told.curve, axis=1) >= 0.0)
+    assert np.allclose(told.curve[:, -1], 1.0) and np.all(told.curve[:, 0] == 0.0)
+    assert np.allclose(told.gain[:, None] * told.curve, found.area)
