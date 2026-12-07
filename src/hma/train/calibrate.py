@@ -25,7 +25,7 @@ from hma.train.scene import (
 from hma.train.turn import TRACK_SPEED, belt_share, track_band
 
 POSE = (0.0, -1.15, 1.6, 0.8)
-RAISE_POSE = (0.0, -0.7, 1.6, 0.8)
+RAISE_POSE = (0.0, -0.4, 0.8, 1.6)
 FOLDED_POSE = (0.0, -0.75, 2.6, 1.6)
 REST = 0.5
 ONSET_RATES = (0.06, 0.12, 0.24)
@@ -40,6 +40,7 @@ PUSH = ((0.7, 2.5), (0.9, 1.2), (1.0, 0.7))
 BOOM_PUSH = (*PUSH, (1.0, 2.5))
 TRIANGLE_AFTER = 1.5
 GUARD = (np.inf, 0.35, 0.6, 0.8)
+RAISE_GUARD = 0.25
 FOLDED_REST = 1.0
 TRACK_TOP, TRACK_RATE, TRACK_AFTER = 0.25, 0.01, 1.0
 NOISE_STREAM = 21
@@ -113,6 +114,7 @@ class Pad:
         positions, velocities = np.zeros((n, 4)), np.zeros((n, 4))
         pressures, gyro, spin_sum = np.zeros((n, 4, 2)), np.zeros((n // DECISION, 3)), 0.0
         start, stopped = None, False
+        guard = RAISE_GUARD if (kind, joint) == ("push", 1) else GUARD[joint]
         for i in range(n):
             if stopped:
                 sent[i] = 0.0
@@ -131,7 +133,7 @@ class Pad:
                 spin_sum = 0.0
             if kind in ("overrun", "push"):
                 start = positions[i, joint] if start is None else start
-                stopped |= abs(positions[i, joint] - start) > GUARD[joint]
+                stopped |= abs(positions[i, joint] - start) > guard
         return Move(kind, joint, sent, positions, velocities, pressures, gyro)
 
 
