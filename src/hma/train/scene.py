@@ -507,26 +507,14 @@ class PropScene:
         swing = self.data.qpos[self._swing_q[index]]
         self.up[index] = _turn(up[None], np.array([-swing]))[0]
         self.v_prev[index] = self._upper_velocity()[index]
-        self.k[index] = 0
-        self.steps_total[index] = 0
-        self.sent[index] = 0.0
-        self.smooth[index] = 0.0
+        for name in ("k", "steps_total", "sent", "smooth", "touched", "rest_load", "rest_count",
+                     "landing", "recent", "end_load", "end_steps", "in_band", "hold_steps",
+                     "err_total", "settled", "done"):
+            getattr(self, name)[index] = 0
         self.tip_prev[index] = self.data.site_xpos[self._tips[index]]
         self.apart[index] = self._hop + 1
         self.front_prev[index] = self._contacts()[1][index]
         self.corner_prev[index] = self._approach(self._part_velocity())[index]
-        self.touched[index] = False
-        self.rest_load[index] = 0.0
-        self.rest_count[index] = 0
-        self.landing[index] = 0.0
-        self.recent[index] = 0.0
-        self.end_load[index] = 0.0
-        self.end_steps[index] = 0
-        self.in_band[index] = 0
-        self.hold_steps[index] = 0
-        self.err_total[index] = 0.0
-        self.settled[index] = 0.0
-        self.done[index] = False
         self.active[index] = True
         self._begin(index)
         sensed = self.layer.observe_mean()

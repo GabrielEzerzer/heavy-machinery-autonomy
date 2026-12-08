@@ -455,22 +455,11 @@ class TurnScene(PropScene):
     def _begin(self, index: int) -> None:
         self.track_band[index] = track_band(self.seeds[index], RUNGS[self.rung].machines)
         self.heading0[index] = _heading(self._base_rot()[index])
-        self.heading_est[index] = 0.0
-        self.head_total[index] = 0.0
-        self.turn_tip[index] = 0.0
-        self.turn_started[index] = False
-        self.turn_slide[index] = 0.0
-        self.peak_roll[index] = 0.0
-        self.belt_heading[index] = 0.0
-        self.stray_travel[index] = 0.0
-        self.stray_distance[index] = 0.0
-        self.turn_heading[index] = 0.0
-        self.gyro_heading[index] = 0.0
-        self.swing_seen[index] = 0.0
-        self.still_count[index] = 0
-        self.still_sum[index] = 0.0
-        self.still_moment[index] = 0.0
-        self.heading_fused[index] = 0.0
+        for name in ("heading_est", "head_total", "turn_tip", "turn_started", "turn_slide",
+                     "peak_roll", "belt_heading", "stray_travel", "stray_distance", "turn_heading",
+                     "gyro_heading", "swing_seen", "still_count", "still_sum", "still_moment",
+                     "heading_fused"):
+            getattr(self, name)[index] = 0
         self.centred_state[index] = START_STATE
         self.told_state[index] = TOLD_START
 
