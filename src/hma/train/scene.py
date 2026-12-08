@@ -918,9 +918,7 @@ class PropScene:
         self.layer.restore(snapshot["layer"])
         for name, value in snapshot["episode"].items():
             setattr(self, name, np.copy(value))
-        self._imu_rngs = []
-        for state in snapshot["imu"]:
-            rng = np.random.default_rng()
+        self._imu_rngs = [np.random.default_rng() for _ in snapshot["imu"]]
+        for rng, state in zip(self._imu_rngs, snapshot["imu"], strict=True):
             rng.bit_generator.state = state
-            self._imu_rngs.append(rng)
 
