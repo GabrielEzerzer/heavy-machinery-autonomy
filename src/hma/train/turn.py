@@ -83,7 +83,6 @@ WIDEST = 0.4
 NARROW = 0.03
 START_STATE = (math.nan, 0.0, math.nan, math.nan, 0.0, CENTRED_DEADBAND, math.nan, 0.0)
 TOLD_START = (math.nan, 0.0)
-TOLD_EXTRA = 0.2
 TOLD_CAP = 0.45
 TOLD_CAP_TIME = 0.3
 TURN_EVENTS = 8
@@ -291,7 +290,7 @@ class ToldTurnController:
         self.gains = np.minimum(self.arm.gain, FEEDBACK_TIME / (self.arm.leads + self.arm.latency
                                                                 + self.period))
         self.swing_lead = float(dead[SWING])
-        self.ahead = self.swing_lead + machine.sensor_latency + TOLD_EXTRA
+        self.ahead = self.swing_lead + machine.sensor_latency
         self.cap = min(TOLD_CAP, TOLD_CAP_TIME / self.ahead)
         rear = abs(pivot[0])
         self.reach = rear * (1.0 + rear / task.prop_x)
