@@ -209,7 +209,6 @@ class NumpyHydraulics(Hydraulics):
         flow, slope = self._edge_flow, self._edge_slope
         check_start = drop[:, ORIFICES].copy()
         flow[:, ORIFICES], slope[:, ORIFICES] = _one_way(gain, check_start)
-        self._numpy_gain = gain
         cond_start = slope[:, ORIFICES].copy()
         flow[:, RELIEFS], slope[:, RELIEFS] = self._relief_flow(drop[:, RELIEFS], self._relief)
         flow[:, LEAKS] = self._leakage * drop[:, LEAKS]
