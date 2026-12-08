@@ -1329,7 +1329,7 @@ Counts are of 500. The interval is the Wilson 95% interval over the draw of seed
 
 <img src="docs/held-out-results-after-calibration.svg" width="800" alt="Pass rate over 500 held-out runs from seed 20,000,500, baseline and controller, for each row of the table above">
 
-The chart shows the four rows of the table in the same order, each as the baseline's and the controller's pass rate with the Wilson 95% interval. Two rows share a task and rung, so each row is named with `--label` (see the first set's chart below). It was written from the four held-out tables with:
+The chart shows the four rows of the table in the same order, each as the baseline's and the controller's pass rate with the Wilson 95% interval. Each task appears twice on the same rung, so each row is named with `--label` (see the first set's chart below). It was written from the four held-out tables with:
 
 ```
 python -m hma.train chart held-prop-calibrated/held_out_from_500_machines.csv held-turn-calibrated/held_out_from_500_turn_machines.csv held-prop-uncalibrated/held_out_from_500_machines.csv held-turn-uncalibrated/held_out_from_500_turn_machines.csv --label "Prop, after calibration" --label "Turn, after calibration" --label "Prop, without calibration" --label "Turn, without calibration" --out docs/held-out-results-after-calibration.svg
