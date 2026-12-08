@@ -25,6 +25,7 @@ from hma.train.scene import (
 from hma.train.turn import TRACK_SPEED, belt_share, track_band
 
 POSE = (0.0, -1.15, 1.6, 0.8)
+LOWER_POSE = (0.0, -1.15, 2.4, 1.6)
 RAISE_POSE = (0.0, -0.4, 0.8, 1.6)
 FOLDED_POSE = (0.0, -0.75, 2.6, 1.6)
 REST = 0.5
@@ -76,7 +77,8 @@ def routine() -> list[tuple[str, int, tuple, np.ndarray]]:
     moves.append(("stairs", 0, POSE, _plan(0, profile)))
     for joint, triangles in OVERRUN.items():
         for top, ramp in triangles:
-            moves.append(("overrun", joint, POSE, _plan(joint, _triangle(top, ramp))))
+            pose = LOWER_POSE if joint == 1 else POSE
+            moves.append(("overrun", joint, pose, _plan(joint, _triangle(top, ramp))))
     for joint in OVERRUN:
         for top, ramp in BOOM_PUSH if joint == 1 else PUSH:
             pose = RAISE_POSE if joint == 1 else POSE
