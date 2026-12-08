@@ -554,8 +554,8 @@ class Held(PropPath):
 
 
 class Pressing(PropScene):
-    def _write(self, index, seed):
-        super()._write(index, seed)
+    def _write(self, index, seed, *rest):
+        super()._write(index, seed, *rest)
         self.controllers[index] = BaseController(Held(self.tasks[index], self.pivot), CONTROL_HZ)
 
 

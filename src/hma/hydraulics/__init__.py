@@ -4,8 +4,10 @@ from hma.hydraulics.controller import (
     CONTROLLER_GAIN,
     CONTROLLER_LEAD,
     BaseController,
+    CentredController,
     Circle,
     StraightLine,
+    ToldController,
 )
 from hma.hydraulics.layer import CONTROL_HZ, Hydraulics, Observation
 from hma.hydraulics.params import (
@@ -28,10 +30,12 @@ __all__ = [
     "NOMINAL",
     "RANGES",
     "BaseController",
+    "CentredController",
     "Circle",
     "Hydraulics",
     "Machine",
     "Observation",
     "StraightLine",
+    "ToldController",
     "draw_machine",
 ]

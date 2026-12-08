@@ -77,6 +77,23 @@ def test_the_svg_is_well_formed_and_shows_every_label_and_percentage(tmp_path):
         assert expected in texts
 
 
+def test_a_table_of_the_calibrated_base_draws_it_in_place_of_a_trained_controller(tmp_path, capsys):
+    passes = {"baseline": 2, "calibrated base": 9}
+    path = table(tmp_path / "c.csv", passes, controllers=tuple(passes), turning=True)
+    row = chart.read_table(path)
+    assert list(row.rates) == ["baseline", "calibrated base"]
+    assert row.rates["calibrated base"] == chart.Rate(9, 10)
+    out = tmp_path / "chart.svg"
+    main(["chart", str(path), "--out", str(out)])
+    texts = [t.text for t in ET.parse(out).getroot().iter(f"{SVG}text")]
+    assert "Calibrated base" in texts and "90.0%" in texts and "Trained" not in texts
+    printed = capsys.readouterr().out
+    assert "calibrated base 9 of 10" in printed and "trained" not in printed
+    three = {"baseline": 1, "policy": 2, "calibrated base": 3}
+    with pytest.raises(ValueError, match="both"):
+        chart.read_table(table(tmp_path / "x.csv", three, controllers=tuple(three)))
+
+
 def test_tables_over_different_numbers_of_seeds_share_no_chart(tmp_path):
     small = table(tmp_path / "a.csv", {"baseline": 1, "policy": 1},
                   seeds={c: [HELD_OUT_BASE + k for k in range(5)] for c in ("baseline", "policy")})

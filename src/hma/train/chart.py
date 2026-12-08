@@ -14,11 +14,11 @@ from xml.sax.saxutils import escape
 from hma.train.task import HELD_OUT_BASE
 
 Z = NormalDist().inv_cdf(0.975)
-CONTROLLERS = {"baseline": "Baseline", "policy": "Trained"}
+CONTROLLERS = {"baseline": "Baseline", "policy": "Trained", "calibrated base": "Calibrated base"}
 TASK_NAMES = {"prop": "Prop", "turn": "Turn"}
 RUNG_NAMES = {"machines": "drawn machines, level ground", "ground": "drawn machines, rough ground",
               "nominal": "standard machine"}
-COLOURS = {"baseline": "#f47230", "policy": "#1b64be"}
+COLOURS = {"baseline": "#f47230", "policy": "#1b64be", "calibrated base": "#1d8a6e"}
 INK, SECONDARY, GRID, AXIS, SURFACE = "#191919", "#555555", "#e2e2e2", "#9a9a9a", "#ffffff"
 FONT = "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
 WIDTH, HEIGHT = 1920, 1080
@@ -69,23 +69,26 @@ def read_table(path: Path) -> Row:
     if any(int(r["seed"]) < HELD_OUT_BASE for r in rows):
         raise ValueError(f"{path} holds development seeds; only a held-out table "
                          "(score --held-out) is drawn")
-    if {r["controller"] for r in rows} != set(CONTROLLERS):
-        raise ValueError(f"{path} must hold the baseline and one trained controller, both")
+    held = {r["controller"] for r in rows}
+    if "baseline" not in held or len(held) != 2 or not held <= set(CONTROLLERS):
+        raise ValueError(f"{path} must hold the baseline and one trained controller or the "
+                         "calibrated base, both")
+    shown = ("baseline", (held - {"baseline"}).pop())
     rungs = {r["rung"] for r in rows}
     if len(rungs) != 1 or not rungs <= set(RUNG_NAMES):
         raise ValueError(f"{path} must hold one rung of {sorted(RUNG_NAMES)}, not {sorted(rungs)}")
     if any(r["passed"] not in ("True", "False") for r in rows):
         raise ValueError(f"{path} has a passed value other than True or False")
-    seeds = {c: [int(r["seed"]) for r in rows if r["controller"] == c] for c in CONTROLLERS}
+    seeds = {c: [int(r["seed"]) for r in rows if r["controller"] == c] for c in shown}
     if any(len(set(s)) != len(s) for s in seeds.values()):
         raise ValueError(f"{path} scores a seed twice for one controller")
-    if set(seeds["baseline"]) != set(seeds["policy"]):
-        raise ValueError(f"{path}: the baseline and trained rows are not over the same seeds")
+    if set(seeds["baseline"]) != set(seeds[shown[1]]):
+        raise ValueError(f"{path}: the baseline and {shown[1]} rows are not over the same seeds")
     held = tuple(sorted(seeds["baseline"]))
     if held[-1] - held[0] != len(held) - 1:
         raise ValueError(f"{path} does not cover one run of consecutive held-out seeds")
     rates = {c: Rate(sum(r["passed"] == "True" for r in rows if r["controller"] == c),
-                     len(seeds[c])) for c in CONTROLLERS}
+                     len(seeds[c])) for c in shown}
     return Row("turn" if "heading_error" in fields else "prop", rungs.pop(), rates, held)
 
 
@@ -157,7 +160,7 @@ def svg(rows: list[Row]) -> str:
     for k, row in enumerate(rows):
         y = top + ROW_H * k
         parts.append(_text(LEFT, y + 36, row.label, 38, weight=600))
-        for j, controller in enumerate(CONTROLLERS):
+        for j, controller in enumerate(row.rates):
             parts += _bar(controller, row.rates[controller],
                           y + LABEL_H + j * (BAR_H + BAR_GAP))
     return "\n".join(parts + ["</svg>", ""])

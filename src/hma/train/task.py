@@ -65,8 +65,20 @@ class Settings:
     smoothing: float = 0.28
     time_to_go: bool = False
     end_term: bool = False
+    settle_pay: bool = False
+    pay_at_loss: bool = False
+    gentle_lowering: bool = False
+    hold_heading: bool = False
+    tracks_in_turn: bool = False
+    centred_base: bool = False
+    told_base: bool = False
+    calibrated_base: bool = False
+    fused_heading: bool = False
     end_bonus: float = 20.0
     end_margin: float = 2.0
+    lowering_rate: float = math.radians(3.5)
+    lowering_near: float = math.radians(5.0)
+    lowering_landing: float = math.radians(6.0)
 
     @property
     def longest(self) -> float:
@@ -107,6 +119,11 @@ class Task:
         start, end = self.hold_span
         return (self.rest, start, end, end + self.ramp_down, self.length - self.final,
                 self.length)
+
+    @property
+    def lowering_span(self) -> tuple[float, float]:
+        end = self.hold_span[1]
+        return end, end + self.ramp_down
 
     def tilt(self, t: float) -> float:
         up = t - self.rest
@@ -218,6 +235,12 @@ class TurnSettings(Settings):
     stray_end: float = 0.25
     distance_pass: float = 0.25
 
+    @property
+    def longest(self) -> float:
+        return (self.rest + self.ramp[1] + self.settle[1]
+                + TURN_SHAPE * self.heading[1] / self.rate[0] + self.ramp_down[1] + self.wait
+                + self.place + self.recentre[1] + self.final)
+
 
 @dataclass(frozen=True)
 class TurnTask(Task):
@@ -239,6 +262,12 @@ class TurnTask(Task):
     def recentre_span(self) -> tuple[float, float]:
         start = self.rest + self.ramp_up + self.hold + self.ramp_down + self.wait + self.place
         return start, start + self.recentre
+
+    @property
+    def schedule(self) -> tuple[float, ...]:
+        start, end = self.turn_span
+        return (self.rest, self.rest + self.ramp_up, start, end, end + self.ramp_down,
+                *self.recentre_span, self.length)
 
     def heading_at(self, t: float) -> float:
         return self.heading * _ease(t - self.turn_span[0], self.turn)

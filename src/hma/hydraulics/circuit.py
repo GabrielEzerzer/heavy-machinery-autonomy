@@ -56,6 +56,8 @@ RETURN_JOINT = JOINT_NAMES.index(RAISE_RETURN[0])
 RETURN_DIRECTION = ("extend", "retract").index(RAISE_RETURN[1])
 RETURN_SIDE = 1 - RETURN_DIRECTION
 RETURN_POINTS = np.linspace(0.0, 1.0, len(RAISE_RETURN_CURVE))
+UNIT_FLOW = np.ones(len(JOINT_NAMES))
+UNIT_FLOW.flags.writeable = False
 
 
 def _rated_flow(joint: str) -> float:
@@ -225,8 +227,9 @@ def full_speed(q: np.ndarray, direction: np.ndarray) -> np.ndarray:
     return flow / (inlet * np.abs(lever))
 
 
-def valve_opening(q: np.ndarray, speed: np.ndarray, pressures: np.ndarray,
-                  ramp: float) -> np.ndarray:
+def valve_opening(q: np.ndarray, speed: np.ndarray, pressures: np.ndarray, ramp: float,
+                  spool_flow: np.ndarray = UNIT_FLOW,
+                  return_curve: np.ndarray = RAISE_RETURN_CURVE) -> np.ndarray:
     speed = np.asarray(speed, float)
     pressures = np.asarray(pressures, float)
     joints = np.arange(len(JOINT_NAMES))
@@ -237,8 +240,8 @@ def valve_opening(q: np.ndarray, speed: np.ndarray, pressures: np.ndarray,
     p_in = pressures[joints, inlet]
     p_out = pressures[joints, 1 - inlet]
     drop = OUTLET_DROP[d, joints]
-    outlet = (np.sqrt(np.maximum(p_out - TANK_PRESSURE, 0.0) / drop)
-              + REGENERATING[d, joints] * np.sqrt(np.maximum(p_out - p_in, 0.0)))
+    outlet = spool_flow * (np.sqrt(np.maximum(p_out - TANK_PRESSURE, 0.0) / drop)
+                           + REGENERATING[d, joints] * np.sqrt(np.maximum(p_out - p_in, 0.0)))
     overrun = (p_out > TANK_PRESSURE) & (
         p_out * AREA[joints, 1 - inlet] > p_in * AREA[joints, inlet])
     fed = (DEMAND_MASK[d, joints] > 0.0) & (share > 0.0)[:, None]
@@ -247,12 +250,13 @@ def valve_opening(q: np.ndarray, speed: np.ndarray, pressures: np.ndarray,
     for pump in range(PUMPS):
         if not pushed[:, pump].any():
             continue
-        pressure = np.max(np.where(fed[:, pump], p_in, TANK_PRESSURE)) + VALVE_DROP
         owner = np.argmax(np.where(pushed[:, pump], share, -1.0))
+        pressure = (np.max(np.where(fed[:, pump], p_in, TANK_PRESSURE))
+                    + VALVE_DROP / spool_flow[owner] ** 2)
         bypass[owner] += BYPASS_GAIN * math.sqrt(max(pressure - TANK_PRESSURE, 0.0))
     bypass /= TABLES["demand"][d, joints].sum(-1)
     pushing = share + np.minimum(share / ramp, 1.0) * bypass * (1.0 - share) / (1.0 + bypass)
     braking = np.minimum(share / np.maximum(outlet, 1e-6), 1.0)
     raising = (joints == RETURN_JOINT) & (d == RETURN_DIRECTION)
-    braking = np.where(raising, np.interp(braking, RAISE_RETURN_CURVE, RETURN_POINTS), braking)
+    braking = np.where(raising, np.interp(braking, return_curve, RETURN_POINTS), braking)
     return np.minimum(np.where(overrun, braking, pushing), 1.0)

@@ -16,7 +16,21 @@ from pathlib import Path
 
 import numpy as np
 
-from hma.train.scene import END_ALONE, PropScene, warm_compiled_step
+from hma.train.scene import (
+    CALIBRATED_OTHER,
+    CALIBRATED_RESIDUAL,
+    CENTRED_RESIDUAL,
+    END_ALONE,
+    GENTLE_ALONE,
+    LOSS_ALONE,
+    LOSS_SETTLE,
+    SETTLE_ALONE,
+    TOLD_CENTRED,
+    TOLD_RESIDUAL,
+    TURN_ONLY,
+    PropScene,
+    warm_compiled_step,
+)
 from hma.train.task import (
     DEV_BASE,
     HELD_OUT_BASE,
@@ -25,8 +39,10 @@ from hma.train.task import (
     TurnTask,
     training_seed,
 )
-from hma.train.turn import PROP_ONLY, TASKS, TurnScene
+from hma.train.turn import PROP_ONLY, RESIDUAL_ONLY, TASKS, TurnScene
 
+CALIBRATED_SWAP = ("the calibrated base takes the place of a told base, so it runs only a "
+                   "checkpoint trained on the told base or on the calibrated base")
 DRAWN = ("target", "ramp_up", "hold", "ramp_down", "prop_x", "pitch", "friction", "slope",
          "grade_along", "grade_across", "features", "press_height", "delay", "lag", "deadband",
          "sensor_latency", "counterweight", "link_mass", "seal_friction", "step", "settle",
@@ -66,19 +82,62 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 
 def read_config(path: Path) -> dict:
     config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
+              "settle_pay": False, "pay_at_loss": False, "hold_heading": False,
+              "tracks_in_turn": False, "centred_base": False, "told_base": False,
+              "fused_heading": False, "gentle_lowering": False, "calibrated_base": False,
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
-    if (config.get("task") or "prop") != "prop" and (config["time_to_go"] or config["end_term"]):
-        raise ValueError(f"{path} holds time to go or the end term for the {config['task']} "
-                         f"task; {PROP_ONLY}")
+    if (config.get("task") or "prop") != "prop" and config["settle_pay"]:
+        raise ValueError(f"{path} holds settle pay for the {config['task']} task; {PROP_ONLY}")
+    if (config.get("task") or "prop") == "prop" and (config["hold_heading"]
+                                                     or config["tracks_in_turn"]
+                                                     or config["fused_heading"]):
+        raise ValueError(f"{path} holds the held heading, the tracks kept to the turn or the "
+                         f"fused heading for the propping task; {TURN_ONLY}")
+    if config["tracks_in_turn"] and config.get("mode") == "direct":
+        raise ValueError(f"{path} holds the tracks kept to the turn in direct mode; "
+                         f"{RESIDUAL_ONLY}")
+    if config["centred_base"] and config.get("mode") == "direct":
+        raise ValueError(f"{path} holds the centred base in direct mode; {CENTRED_RESIDUAL}")
+    if config["told_base"] and config.get("mode") == "direct":
+        raise ValueError(f"{path} holds the told base in direct mode; {TOLD_RESIDUAL}")
+    if config["told_base"] and config["centred_base"]:
+        raise ValueError(f"{path} holds both the told base and the centred base; {TOLD_CENTRED}")
+    if config["calibrated_base"] and config.get("mode") == "direct":
+        raise ValueError(f"{path} holds the calibrated base in direct mode; {CALIBRATED_RESIDUAL}")
+    if config["calibrated_base"] and (config["told_base"] or config["centred_base"]):
+        raise ValueError(f"{path} holds the calibrated base with another base; {CALIBRATED_OTHER}")
     if config["end_term"] and not config["time_to_go"]:
         raise ValueError(f"{path} holds the end term without time to go; {END_ALONE}")
+    if config["settle_pay"] and not config["end_term"]:
+        raise ValueError(f"{path} holds settle pay without the end term; {SETTLE_ALONE}")
+    if config["pay_at_loss"] and not config["end_term"]:
+        raise ValueError(f"{path} holds pay at loss without the end term; {LOSS_ALONE}")
+    if config["pay_at_loss"] and config["settle_pay"]:
+        raise ValueError(f"{path} holds both pay at loss and settle pay; {LOSS_SETTLE}")
+    if config["gentle_lowering"] and not config["end_term"]:
+        raise ValueError(f"{path} holds gentle lowering without the end term; {GENTLE_ALONE}")
     return config
 
 
 def config_settings(config: dict, task: str = "prop") -> Settings:
     return TASKS[task].settings_type(scale=config["scale"], smoothing=config["smoothing"],
                                      time_to_go=bool(config.get("time_to_go")),
-                                     end_term=bool(config.get("end_term")))
+                                     end_term=bool(config.get("end_term")),
+                                     settle_pay=bool(config.get("settle_pay")),
+                                     pay_at_loss=bool(config.get("pay_at_loss")),
+                                     gentle_lowering=bool(config.get("gentle_lowering")),
+                                     hold_heading=bool(config.get("hold_heading")),
+                                     tracks_in_turn=bool(config.get("tracks_in_turn")),
+                                     centred_base=bool(config.get("centred_base")),
+                                     told_base=bool(config.get("told_base")),
+                                     calibrated_base=bool(config.get("calibrated_base")),
+                                     fused_heading=bool(config.get("fused_heading")))
+
+
+def on_calibrated_base(config: dict) -> dict:
+    if not (config.get("told_base") or config.get("calibrated_base")):
+        raise ValueError(CALIBRATED_SWAP)
+    return {**config, "told_base": False, "calibrated_base": True}
 
 
 def load_policy(checkpoint: Path):
@@ -98,7 +157,8 @@ def _filler(round_: int, slot: int, restart: int) -> int:
 def _run_round(scene: PropScene, pending: dict[int, int], round_: int, policy,
                controller: str) -> list[dict]:
     restarts = [0] * scene.n
-    obs = np.stack([scene.reset(slot, pending.get(slot, _filler(round_, slot, 0)))
+    obs = np.stack([scene.reset(slot, pending[slot]) if slot in pending
+                    else scene.reset(slot, _filler(round_, slot, 0), filler=True)
                     for slot in range(scene.n)])
     live, rows = set(pending), []
     while live:
@@ -113,7 +173,7 @@ def _run_round(scene: PropScene, pending: dict[int, int], round_: int, policy,
                     rows.append(episode_row(scene, slot, infos[slot], controller))
                     del pending[slot]
             restarts[slot] += 1
-            obs[slot] = scene.reset(slot, _filler(round_, slot, restarts[slot]))
+            obs[slot] = scene.reset(slot, _filler(round_, slot, restarts[slot]), filler=True)
     return rows
 
 
@@ -125,7 +185,8 @@ def run_group(rung: str, mode: str, seeds: list[int], machines: int, checkpoint:
 
         torch.set_num_threads(1)
         policy = load_policy(Path(checkpoint))
-    controller = "policy" if checkpoint else "baseline"
+    controller = ("policy" if checkpoint else "calibrated base"
+                  if settings is not None and settings.calibrated_base else "baseline")
     scene = {"prop": PropScene, "turn": TurnScene}[task](machines, rung, mode, settings)
     pending, rows = dict(enumerate(seeds)), []
     for round_ in range(ROUNDS):

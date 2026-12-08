@@ -144,11 +144,13 @@ def checkpoint_config(checkpoint: str, kind: str) -> dict:
 
 def watch_checkpoint(rung: str, seed: int, checkpoint: str | None = None,
                      task: Task | None = None, kind: str = "prop",
-                     briefing: Briefing | None = None) -> list[dict]:
+                     briefing: Briefing | None = None, calibrated: bool = False) -> list[dict]:
     if not checkpoint:
         return watch(rung, seed, task=task, kind=kind, briefing=briefing)
-    from hma.train.evaluate import config_settings, load_policy
+    from hma.train.evaluate import config_settings, load_policy, on_calibrated_base
 
     config = checkpoint_config(checkpoint, kind)
+    if calibrated:
+        config = on_calibrated_base(config)
     return watch(rung, seed, load_policy(Path(checkpoint)), config["mode"],
                  config_settings(config, kind), task, kind, briefing)

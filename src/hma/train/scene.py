@@ -9,7 +9,15 @@ import math
 import mujoco
 import numpy as np
 
-from hma.hydraulics import NOMINAL, BaseController, Hydraulics, draw_machine
+from hma.hydraulics import (
+    NOMINAL,
+    BaseController,
+    CentredController,
+    Hydraulics,
+    Machine,
+    ToldController,
+    draw_machine,
+)
 from hma.hydraulics.layer import JOINTS, STATE, SWING
 from hma.machine import TIP_SITE, inverse_kinematics, load_scene, machine_prefix
 from hma.machine.contact import draw_friction, set_friction
@@ -67,8 +75,8 @@ TO_GO_SCALE = 10.0
 EPISODE_ARRAYS = ("k", "steps_total", "stance", "est0", "sent", "smooth", "history", "up",
                   "v_prev", "gyro_bias", "accel_bias", "imu_on", "tip_prev", "apart", "front_prev",
                   "corner_prev", "touched", "rest_load", "rest_count", "landing", "recent",
-                  "end_load", "end_steps", "in_band", "hold_steps", "err_total", "done",
-                  "active")
+                  "end_load", "end_steps", "in_band", "hold_steps", "err_total", "settled",
+                  "done", "active")
 
 
 def _matrices(quat: np.ndarray) -> np.ndarray:
@@ -118,8 +126,38 @@ def reward(s: Settings, error, change, roll, slide, landing, shortfall) -> np.nd
             - w["set_down"] * np.clip(shortfall, 0.0, 1.0))
 
 
+TURN_ONLY = ("holding the heading after the turn, keeping the track corrections to the turn and "
+             "the fused heading estimate are built for the turning task only")
 END_ALONE = ("the end term needs time to go in the observation: without it the controller cannot "
              "see how far off the end it pays at is")
+SETTLE_ALONE = ("settle pay moves part of the end term to the end of the hold, so it needs the end "
+                "term")
+CENTRED_RESIDUAL = ("the centred base is built for residual mode only: in direct mode no base "
+                    "controller adds to the policy's action")
+TOLD_RESIDUAL = ("the told base is built for residual mode only: in direct mode no base "
+                 "controller adds to the policy's action")
+TOLD_CENTRED = ("the told base and the centred base each replace the base controller, so only one "
+                "of them can be on")
+CALIBRATED_RESIDUAL = ("the calibrated base is built for residual mode only: in direct mode no "
+                       "base controller adds to the policy's action")
+CALIBRATED_OTHER = ("the calibrated base, the told base and the centred base each replace the base "
+                    "controller, so only one of them can be on")
+LOSS_ALONE = ("pay at loss moves the pass bonus of the end term to the decisions where the landing "
+              "or the hold fails, so it needs the end term")
+LOSS_SETTLE = ("pay at loss and settle pay both move the hold condition's share of the end term, "
+               "so only one of them can be on")
+GENTLE_ALONE = ("gentle lowering stops paying for closing a lag on the lowering, and only the end "
+                "term pays the landing's share of a pass, so it needs the end term")
+
+
+def gentle_error(pitch, reference, lowering) -> np.ndarray:
+    return np.where(lowering, np.maximum(reference - pitch, 0.0), np.abs(pitch - reference))
+
+
+def fast_lowering(s: Settings, fall, allowed, tilt) -> np.ndarray:
+    excess = np.maximum(np.asarray(fall) - np.maximum(allowed, s.lowering_rate), 0.0)
+    return np.where(np.asarray(tilt) < s.lowering_near,
+                    s.sigma * excess / (s.lowering_landing - s.lowering_rate), 0.0)
 
 
 def _margin(inside: float, scale_in: float, scale_out: float) -> float:
@@ -129,14 +167,17 @@ def _margin(inside: float, scale_in: float, scale_out: float) -> float:
     return float(np.clip(inside / scale, -1.0, 1.0))
 
 
+def _hold(s: Settings, share: float) -> tuple[bool, float]:
+    return share >= s.hold_share, _margin(share - s.hold_share, 1.0 - s.hold_share, s.hold_share)
+
+
 def conditions(s: Settings, info: dict) -> list[tuple[str, bool, float]]:
     share, landing = info["hold_share"], info["landing"]
     carried, speed = info["front_carried"], info["front_speed"]
     return [
         (f"early end: {info['cause']}", info["cause"] is None,
          1.0 if info["cause"] is None else -1.0),
-        (f"hold share in band under {s.hold_share:.2f}", share >= s.hold_share,
-         _margin(share - s.hold_share, 1.0 - s.hold_share, s.hold_share)),
+        (f"hold share in band under {s.hold_share:.2f}", *_hold(s, share)),
         (f"a landing at {s.landing} m/s or faster", landing < s.landing,
          _margin(s.landing - landing, s.landing, s.landing)),
         ("bucket on the ground at the end", not info["bucket_down"],
@@ -150,13 +191,30 @@ def conditions(s: Settings, info: dict) -> list[tuple[str, bool, float]]:
     ]
 
 
-def end_reward(s: Settings, info: dict) -> float:
-    if info["cause"] is not None or info.get("cut_short", False):
+def end_reward(s: Settings, info: dict, paid: float = 0.0, listed=conditions) -> float:
+    if info.get("cut_short", False):
         return 0.0
-    checks = conditions(s, info)[1:]
-    passed = all(ok for _, ok, _ in checks)
-    return (s.end_bonus * passed
-            + s.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
+    if info["cause"] is not None:
+        whole = -2.0 * s.end_bonus if s.pay_at_loss else 0.0
+        moved = s.settle_pay or s.pay_at_loss
+    else:
+        checks = listed(s, info)[1:]
+        passed = all(ok for _, ok, _ in checks)
+        whole = (s.end_bonus * passed
+                 + s.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
+        moved = s.settle_pay or s.pay_at_loss
+    return whole - paid if moved else whole
+
+
+def hold_count(task: Task, dt: float) -> int:
+    start, end = task.hold_span
+    times = np.arange(1, math.ceil(end / dt) + 2) * dt
+    return int(np.count_nonzero((times >= start) & (times < end)))
+
+
+def hold_reward(s: Settings, share: float) -> float:
+    ok, margin = _hold(s, share)
+    return s.end_bonus / 2.0 * ok + s.end_margin * (1.0 + margin) / 2.0
 
 
 def warm_compiled_step() -> None:
@@ -173,14 +231,23 @@ class PropScene:
     causes = CAUSES
     episode_arrays = EPISODE_ARRAYS
     settings_type = Settings
+    events = EVENTS
+    conditions = staticmethod(conditions)
 
     @classmethod
     def bounds(cls, settings: Settings | None = None) -> tuple[np.ndarray, np.ndarray]:
         settings = settings or cls.settings_type()
+        if settings.hold_heading or settings.tracks_in_turn or settings.fused_heading:
+            raise ValueError(TURN_ONLY)
+        return cls._timed(settings)
+
+    @classmethod
+    def _timed(cls, settings: Settings) -> tuple[np.ndarray, np.ndarray]:
         if not settings.time_to_go:
             return cls.obs_low, cls.obs_high
-        return (np.concatenate([cls.obs_low, np.zeros(EVENTS)]),
-                np.concatenate([cls.obs_high, np.full(EVENTS, settings.longest / TO_GO_SCALE)]))
+        return (np.concatenate([cls.obs_low, np.zeros(cls.events)]),
+                np.concatenate([cls.obs_high,
+                                np.full(cls.events, settings.longest / TO_GO_SCALE)]))
 
     def __init__(self, n: int, rung: str = "nominal", mode: str = "residual",
                  settings: Settings | None = None):
@@ -195,6 +262,25 @@ class PropScene:
                              f"{self.settings.smoothing}")
         if self.settings.end_term and not self.settings.time_to_go:
             raise ValueError(END_ALONE)
+        if self.settings.settle_pay and not self.settings.end_term:
+            raise ValueError(SETTLE_ALONE)
+        if self.settings.pay_at_loss and not self.settings.end_term:
+            raise ValueError(LOSS_ALONE)
+        if self.settings.pay_at_loss and self.settings.settle_pay:
+            raise ValueError(LOSS_SETTLE)
+        if self.settings.gentle_lowering and not self.settings.end_term:
+            raise ValueError(GENTLE_ALONE)
+        if self.settings.centred_base and mode != "residual":
+            raise ValueError(CENTRED_RESIDUAL)
+        if self.settings.told_base and mode != "residual":
+            raise ValueError(TOLD_RESIDUAL)
+        if self.settings.told_base and self.settings.centred_base:
+            raise ValueError(TOLD_CENTRED)
+        if self.settings.calibrated_base and mode != "residual":
+            raise ValueError(CALIBRATED_RESIDUAL)
+        if self.settings.calibrated_base and (self.settings.told_base
+                                              or self.settings.centred_base):
+            raise ValueError(CALIBRATED_OTHER)
         self.obs_size = len(self.bounds(self.settings)[0])
         model = load_scene(n)
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_WARMSTART)
@@ -292,6 +378,7 @@ class PropScene:
         self.in_band = np.zeros(n, np.intp)
         self.hold_steps = np.zeros(n, np.intp)
         self.err_total = np.zeros(n)
+        self.settled = np.zeros(n)
         self.done = np.zeros(n, bool)
         self.active = np.zeros(n, bool)
         self._bad = [(self.data.warning[int(getattr(mujoco.mjtWarning, name))], owners)
@@ -371,7 +458,8 @@ class PropScene:
                 return ground, task, height
         raise RuntimeError(f"no ground drawn from seed {seed} gives a propping task")
 
-    def _write(self, index: int, seed: int, task: Task | None = None) -> None:
+    def _write(self, index: int, seed: int, task: Task | None = None,
+               filler: bool = False) -> None:
         machine = self.machine_for(index, seed)
         if RUNGS[self.rung].ground:
             if task is not None:
@@ -387,19 +475,26 @@ class PropScene:
             self.layer.reset(index, machine, self._start(task))
         self.seeds[index], self.tasks[index], self.machines[index] = seed, task, machine
         self.grounds[index], self.frictions[index], self.heights[index] = ground, friction, height
-        self.controllers[index] = self._controller(task)
+        self.controllers[index] = self._controller(task, machine, filler)
 
     def _draw(self, seed: int, surface) -> Task:
         return draw_task(seed, self.settings, self.pivot, surface, self.period)
 
-    def _controller(self, task: Task):
-        return BaseController(PropPath(task, self.pivot), CONTROL_HZ)
+    def _controller(self, task: Task, machine: Machine, filler: bool = False):
+        path = PropPath(task, self.pivot)
+        if self.settings.told_base:
+            return ToldController(path, CONTROL_HZ, machine)
+        if self.settings.calibrated_base:
+            from hma.train.calibrate import calibrated
 
-    def reset(self, index: int, seed: int, task: Task | None = None) -> np.ndarray:
-        if task is None:
-            self._write(index, seed)
-        else:
-            self._write(index, seed, task)
+            return ToldController(path, CONTROL_HZ,
+                                  calibrated(machine, RUNGS[self.rung].machines, filler)[0])
+        base = CentredController if self.settings.centred_base else BaseController
+        return base(path, CONTROL_HZ)
+
+    def reset(self, index: int, seed: int, task: Task | None = None,
+              filler: bool = False) -> np.ndarray:
+        self._write(index, seed, task, filler)
         mujoco.mj_forward(self.model, self.data)
         rng = self._imu_rngs[index] = np.random.default_rng((seed, 11))
         on = self.imu_on[index] = float(RUNGS[self.rung].machines)
@@ -430,6 +525,7 @@ class PropScene:
         self.in_band[index] = 0
         self.hold_steps[index] = 0
         self.err_total[index] = 0.0
+        self.settled[index] = 0.0
         self.done[index] = False
         self.active[index] = True
         self._begin(index)
@@ -521,14 +617,15 @@ class PropScene:
         if not self.active.all():
             raise ValueError("every machine must be reset before the scene steps")
         commands = np.clip(actions, -1.0, 1.0)
+        n, dt, data, s = self.n, self.dt, self.data, self.settings
+        times = (self.k[:, None] * self.steps + np.arange(1, self.steps + 1)) * dt
         if self.mode == "residual":
             smoothing = self.settings.smoothing
             self.smooth = (commands if smoothing == UNFILTERED
                            else self.smooth + smoothing * (commands - self.smooth))
+            self._mask(times)
             commands = np.clip(self.baseline() + self.settings.scale * self.smooth, -1.0, 1.0)
         self._send(commands)
-        n, dt, data, s = self.n, self.dt, self.data, self.settings
-        times = (self.k[:, None] * self.steps + np.arange(1, self.steps + 1)) * dt
         reference = np.array([[task.tilt(t) for t in row]
                               for task, row in zip(self.tasks, times, strict=True)])
         holds = np.array([task.hold_span for task in self.tasks])
@@ -556,6 +653,13 @@ class PropScene:
         pitch = _tilts(np.einsum("nk,nkj->nj", self.stance, rot))[0]
         bucket, front = self.apart == 0, self.front_prev.copy()
         motion = self._part_velocity(rot)
+        lost_before = self.losses() if s.pay_at_loss else None
+        if s.gentle_lowering:
+            spans = np.array([task.lowering_span for task in self.tasks])
+            lowering = (times >= spans[:, :1]) & (times < spans[:, 1:])
+            charged, start = np.zeros(n), pitch.copy()
+            start_reference = np.array([task.tilt(k * self.steps * dt)
+                                        for task, k in zip(self.tasks, self.k, strict=True)])
         self._prepare(times, commands)
         done_steps = self.steps
         for step in range(self.steps):
@@ -569,6 +673,8 @@ class PropScene:
             pitch, roll = _tilts(np.einsum("nk,nkj->nj", self.stance, rot))
             err = np.abs(pitch - reference[:, step])
             err_sum += err
+            if s.gentle_lowering:
+                charged += gentle_error(pitch, reference[:, step], lowering[:, step])
             roll_sum += np.abs(roll)
             worst_tilt = np.maximum(worst_tilt, np.abs(pitch))
             worst_roll = np.maximum(worst_roll, np.abs(roll))
@@ -637,6 +743,11 @@ class PropScene:
         self.err_total += err_sum
         sensed = self.layer.observe_mean()
         mean_err = err_sum / max(done_steps, 1)
+        if s.gentle_lowering:
+            span = max(done_steps, 1) * dt
+            mean_err = charged / max(done_steps, 1) + fast_lowering(
+                s, (start - pitch) / span,
+                (start_reference - reference[:, max(done_steps, 1) - 1]) / span, pitch)
         change = np.abs(commands - self.sent).mean(1) / 2.0
         self.sent = commands
         earned = reward(s, self._error(mean_err, done_steps), change,
@@ -654,6 +765,7 @@ class PropScene:
                      "tilt": worst_tilt[i] > s.tilt_limit, "roll": worst_roll[i] > s.roll_limit,
                      **{name: flag[i] for name, flag in extra.items()}}
             causes.append(None if cut[i] else next((c for c in self.causes if flags[c]), None))
+        lost = self.losses() if s.pay_at_loss else None
         obs = np.zeros((n, self.obs_size))
         terminated = np.zeros(n, bool)
         infos: list[dict] = [{} for _ in range(n)]
@@ -672,6 +784,13 @@ class PropScene:
             end = self.k[i] * self.period >= self.tasks[i].length - 1e-9
             if causes[i] is not None or cut[i]:
                 earned[i] = 0.0
+            elif (s.settle_pay and self.hold_over(i, self.k[i])
+                  and not self.hold_over(i, self.k[i] - 1)):
+                self.settled[i] = hold_reward(s, self.hold_share(i))
+                earned[i] += self.settled[i]
+            elif s.pay_at_loss and (fresh := int((lost[i] & ~lost_before[i]).sum())):
+                self.settled[i] -= s.end_bonus * fresh
+                earned[i] -= s.end_bonus * fresh
             if causes[i] is not None or cut[i] or end:
                 terminated[i] = True
                 self.done[i] = True
@@ -683,15 +802,33 @@ class PropScene:
                 infos[i]["truncated"] = causes[i] is None and (bool(cut[i]) or not s.end_term)
                 infos[i]["cut_short"] = bool(cut[i])
                 if s.end_term:
-                    term = end_reward(s, infos[i])
-                    infos[i]["end_term"] = term
+                    paid = float(self.settled[i])
+                    term = end_reward(s, infos[i], paid, self.conditions)
+                    infos[i]["end_term"] = term + paid if s.settle_pay or s.pay_at_loss else term
                     earned[i] += term
         return obs, earned, terminated, infos
+
+    def hold_share(self, index: int) -> float:
+        return float(self.in_band[index] / max(int(self.hold_steps[index]), 1))
+
+    def losses(self) -> np.ndarray:
+        s, out = self.settings, np.zeros((self.n, 2), bool)
+        for i, task in enumerate(self.tasks):
+            total = hold_count(task, self.dt)
+            best = (total - int(self.hold_steps[i] - self.in_band[i])) / max(total, 1)
+            out[i] = self.landing[i] >= s.landing, not _hold(s, best)[0]
+        return out
+
+    def hold_over(self, index: int, k: int) -> bool:
+        return bool((k * self.steps + 1) * self.dt >= self.tasks[index].hold_span[1])
 
     def _begin(self, index: int) -> None:
         pass
 
     def _sense(self, index: int, sensed, gyro: np.ndarray) -> None:
+        pass
+
+    def _mask(self, times: np.ndarray) -> None:
         pass
 
     def _send(self, commands: np.ndarray) -> None:
@@ -710,13 +847,12 @@ class PropScene:
         return {}
 
     def reasons(self, info: dict) -> list[str]:
-        return [reason for reason, ok, _ in conditions(self.settings, info) if not ok]
+        return [reason for reason, ok, _ in self.conditions(self.settings, info) if not ok]
 
     def outcome(self, index: int, cause: str | None, final_tilt: float, carried: float,
                 speed: float, bucket_down: bool, front_down: bool) -> dict:
-        share = self.in_band[index] / max(int(self.hold_steps[index]), 1)
         info = {"seed": self.seeds[index], "cause": cause, "passed": False,
-                "hold_share": float(share), "landing": float(self.landing[index]),
+                "hold_share": self.hold_share(index), "landing": float(self.landing[index]),
                 "bucket_down": bucket_down, "front_down": front_down,
                 "final_tilt": float(final_tilt), "front_carried": carried, "front_speed": speed,
                 "tilt_error": float(self.err_total[index] / max(int(self.steps_total[index]), 1)),
@@ -789,7 +925,7 @@ class PropScene:
             self._apply(index, grounds[index], frictions[index])
             self.layer.machines[index] = machines[index]
             self.layer._apply_mass(index, machines[index])
-            self.controllers[index] = self._controller(tasks[index])
+            self.controllers[index] = self._controller(tasks[index], machines[index])
         set_const(self.model, self.layer._scratch)
         self.seeds = list(snapshot["seeds"])
         self.tasks, self.machines, self.grounds = list(tasks), list(machines), list(grounds)

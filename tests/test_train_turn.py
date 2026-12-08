@@ -116,8 +116,9 @@ def test_a_restored_scene_carries_the_drawn_track_bands():
     assert np.array_equal(scene.track_band, other.track_band)
 
 
-def test_save_restore_and_replay_mid_turn_is_bit_for_bit():
-    scene = TurnScene(2, "nominal")
+@pytest.mark.parametrize("settings", [TurnSettings(), replace(TurnSettings(), fused_heading=True)])
+def test_save_restore_and_replay_mid_turn_is_bit_for_bit(settings):
+    scene = TurnScene(2, "nominal", settings=settings)
     scene.reset(0, SEED)
     scene.reset(1, SEED + 2)
     start = int(min(task.turn_span[0] for task in scene.tasks) / scene.period) + 5
@@ -127,7 +128,7 @@ def test_save_restore_and_replay_mid_turn_is_bit_for_bit():
     assert scene.smooth.shape == (2, ACTIONS) and np.all(scene.smooth[:, :VALVES] != 0.0)
     saved = pickle.loads(pickle.dumps(scene.snapshot()))
     straight = run(scene, actions[start:])
-    other = TurnScene(2, "nominal")
+    other = TurnScene(2, "nominal", settings=settings)
     other.reset(0, 11)
     other.reset(1, 12)
     run(other, actions[:5])
@@ -138,6 +139,26 @@ def test_save_restore_and_replay_mid_turn_is_bit_for_bit():
     assert np.array_equal(scene.turn_slide, other.turn_slide)
     assert np.array_equal(scene.smooth, other.smooth)
 
+
+
+def test_save_restore_and_replay_after_the_turn_with_the_heading_held_is_bit_for_bit():
+    hold = replace(TurnSettings(), hold_heading=True)
+    scene = TurnScene(2, "nominal", settings=hold)
+    scene.reset(0, SEED)
+    scene.reset(1, SEED + 2)
+    start = int(max(task.turn_span[1] for task in scene.tasks) / scene.period) + 3
+    actions = valve_noise(4, (start + 20, 2)) * 0.2
+    run(scene, actions[:start])
+    assert np.all(scene.turn_heading != 0.0)
+    saved = pickle.loads(pickle.dumps(scene.snapshot()))
+    straight = run(scene, actions[start:])
+    other = TurnScene(2, "nominal", settings=hold)
+    other.reset(0, 11)
+    other.reset(1, 12)
+    run(other, actions[:5])
+    other.restore(saved)
+    assert same(straight, run(other, actions[start:]))
+    assert np.array_equal(scene.turn_heading, other.turn_heading)
 
 def test_resetting_one_machine_leaves_its_turning_neighbour_bit_for_bit():
     decisions = 150
@@ -618,6 +639,6 @@ def test_score_and_play_run_a_checkpoint_without_a_filter_constant_unfiltered(tm
     monkeypatch.setattr(play, "watch", fake_watch)
     score(Namespace(checkpoint=str(checkpoint), task=None, rung="nominal",
                     out=str(tmp_path / "out"), dev_size=1, held_out=None, held_out_from=None,
-                    machines=1, procs=1))
+                    machines=1, procs=1, calibrated_base=False))
     play.watch_checkpoint("nominal", SEED, str(checkpoint))
     assert [s.smoothing for s in seen if s is not None] == [UNFILTERED, UNFILTERED]
