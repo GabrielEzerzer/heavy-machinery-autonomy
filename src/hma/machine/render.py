@@ -114,6 +114,17 @@ def default_camera(model: mujoco.MjModel, data: mujoco.MjData) -> mujoco.MjvCame
     return cam
 
 
+def set_up_viewer(viewer, model: mujoco.MjModel, data: mujoco.MjData) -> None:
+    camera = default_camera(model, data)
+    viewer.cam.lookat[:] = camera.lookat
+    viewer.cam.distance, viewer.cam.azimuth = camera.distance, camera.azimuth
+    viewer.cam.elevation = camera.elevation
+    option = view_option()
+    viewer.opt.sitegroup[:] = option.sitegroup
+    viewer.opt.flags[:] = option.flags
+    apply_look(viewer.user_scn)
+
+
 def write_png(path: Path, rgb: np.ndarray) -> None:
     rgb = np.ascontiguousarray(rgb, np.uint8)
     height, width, channels = rgb.shape

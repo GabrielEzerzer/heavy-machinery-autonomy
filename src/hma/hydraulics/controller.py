@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from hma.hydraulics.circuit import full_speed, valve_opening
-from hma.hydraulics.params import CURVE_SEGMENTS, NOMINAL, RANGES, Machine
+from hma.hydraulics.params import CURVE_SEGMENTS, NOMINAL, Machine, _middle
 from hma.machine import inverse_kinematics
 from hma.machine.model import TIMESTEP
 
@@ -23,12 +23,8 @@ TOLD_GAIN = 1.0
 SEGMENT_POINTS = np.arange(CURVE_SEGMENTS + 1, dtype=float)
 
 
-def _centre(name: str) -> float:
-    return (RANGES[name][0] + RANGES[name][1]) / 2.0
-
-
-CENTRED_LATENCY = _centre("sensor_latency")
-CENTRED_DEADBAND = _centre("deadband")
+CENTRED_LATENCY = _middle("sensor_latency")
+CENTRED_DEADBAND = _middle("deadband")
 
 
 def _ease(t: float, duration: float) -> float:

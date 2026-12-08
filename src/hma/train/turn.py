@@ -141,6 +141,22 @@ def track_command(share: np.ndarray | float) -> np.ndarray:
     return np.sign(share) * (TRACK_DEADBAND + np.abs(share) * (1.0 - TRACK_DEADBAND))
 
 
+def _track_speeds(reach: float, task: TurnTask, t: float, rate: float) -> np.ndarray:
+    forward = reach * abs(task.heading_at(t)) * abs(rate)
+    return np.array([forward - rate * HALF_GAUGE, forward + rate * HALF_GAUGE]) / TRACK_SPEED
+
+
+def _quiet(gains: np.ndarray, leads: np.ndarray, task: TurnTask, t: float) -> np.ndarray:
+    start, end = task.turn_span
+    gains = gains.copy()
+    for j in QUIET:
+        if start - leads[j] <= t < end:
+            gains[j] = 0.0
+    if end <= t < end + task.ramp_down:
+        gains[BUCKET] = 0.0
+    return gains
+
+
 class TurnController:
     def __init__(self, task: TurnTask, pivot: tuple[float, float, float],
                  control_hz: float = CONTROL_HZ):
@@ -156,9 +172,7 @@ class TurnController:
         start, end = task.turn_span
         if start <= t < end:
             rate = task.heading_rate(t)
-            forward = self.reach * abs(task.heading_at(t)) * abs(rate)
-            out[JOINTS:] = track_command(np.array([forward - rate * HALF_GAUGE,
-                                                   forward + rate * HALF_GAUGE]) / TRACK_SPEED)
+            out[JOINTS:] = track_command(_track_speeds(self.reach, task, t, rate))
             out[SWING] = -math.copysign(SWING_OPEN, task.heading)
         elif end <= t < task.recentre_span[0]:
             out[SWING] = 0.0
@@ -192,7 +206,7 @@ class CentredTurnController:
 
     def joints(self, t: float, positions: np.ndarray, pressures: np.ndarray) -> np.ndarray:
         task, reference = self.task, self.arm.reference
-        start, end = task.turn_span
+        start = task.turn_span[0]
         times = t + LEADS
         ahead = np.r_[reference(times[SWING])[SWING], reference(times[1])[1:]]
         late = times + self.period
@@ -200,12 +214,7 @@ class CentredTurnController:
         feedforward = _wrap(beyond - ahead) / self.period
         positions = np.asarray(positions, float)
         pressures = np.array(pressures, float)
-        gains = self.gains.copy()
-        for j in QUIET:
-            if start - LEADS[j] <= t < end:
-                gains[j] = 0.0
-        if end <= t < end + task.ramp_down:
-            gains[BUCKET] = 0.0
+        gains = _quiet(self.gains, LEADS, task, t)
         if t < start and pressures[1, 1] > LIFTING:
             pressures[1, 1] = max(pressures[1, 1], LIFT_PRESSURE)
         speed = feedforward + gains * _wrap(reference(t - CENTRED_LATENCY) - positions)
@@ -273,9 +282,8 @@ class CentredTurnController:
         if start <= t < end:
             rate = task.heading_rate(t) + HEADING_GAIN * (task.heading_at(t - HEADING_LATE)
                                                           - heading)
-            forward = self.reach * abs(task.heading_at(t)) * abs(rate)
-            share = np.array([forward - rate * HALF_GAUGE, forward + rate * HALF_GAUGE])
-            out[JOINTS:] = track_command(np.clip(share / TRACK_SPEED, -1.0, 1.0))
+            share = np.clip(_track_speeds(self.reach, task, t, rate), -1.0, 1.0)
+            out[JOINTS:] = track_command(share)
         return np.clip(out, -1.0, 1.0)
 
 
@@ -304,14 +312,8 @@ class ToldTurnController:
 
     def joints(self, t: float, positions: np.ndarray, pressures: np.ndarray) -> np.ndarray:
         task = self.task
-        start, end = task.turn_span
-        gains = self.gains.copy()
-        for j in QUIET:
-            if start - self.arm.leads[j] <= t < end:
-                gains[j] = 0.0
-        if end <= t < end + task.ramp_down:
-            gains[BUCKET] = 0.0
-        if t < start:
+        gains = _quiet(self.gains, self.arm.leads, task, t)
+        if t < task.turn_span[0]:
             pressures = np.array(pressures, float)
             if pressures[1, 1] > LIFTING:
                 pressures[1, 1] = max(pressures[1, 1], LIFT_PRESSURE)
@@ -342,10 +344,7 @@ class ToldTurnController:
         start, end = task.turn_span
         centre = task.recentre_span[0]
         if start <= t < end:
-            rate = task.heading_rate(t)
-            forward = self.reach * abs(task.heading_at(t)) * abs(rate)
-            share = np.clip(np.array([forward - rate * HALF_GAUGE, forward + rate * HALF_GAUGE])
-                            / TRACK_SPEED, -1.0, 1.0)
+            share = np.clip(_track_speeds(self.reach, task, t, task.heading_rate(t)), -1.0, 1.0)
             out[JOINTS:] = np.sign(share) * (self.band + np.abs(share) * (1.0 - self.band))
         if start - self.swing_lead <= t < end - self.swing_lead:
             out[SWING] = self.swing_command(-math.copysign(SWING_OPEN, task.heading))
@@ -394,26 +393,16 @@ class TurnScene(PropScene):
         super().__init__(n, rung, mode, settings)
         self._travel = self.layer._travel
         self._wheels = drives(self.model).dofs
-        self.heading0 = np.zeros(n)
-        self.heading_est = np.zeros(n)
-        self.head_total = np.zeros(n)
+        for name in ("heading0", "heading_est", "head_total", "turn_slide", "peak_roll",
+                     "belt_heading", "stray_distance", "turn_heading", "gyro_heading", "swing_seen",
+                     "still_sum", "still_moment", "heading_fused", "swing_speed"):
+            setattr(self, name, np.zeros(n))
         self.turn_tip = np.zeros((n, 2))
         self.turn_started = np.zeros(n, bool)
-        self.turn_slide = np.zeros(n)
-        self.peak_roll = np.zeros(n)
-        self.belt_heading = np.zeros(n)
         self.stray_travel = np.zeros((n, 2))
-        self.stray_distance = np.zeros(n)
         self.track_band = np.full((n, 2), TRACK_DEADBAND)
-        self.turn_heading = np.zeros(n)
-        self.gyro_heading = np.zeros(n)
-        self.swing_seen = np.zeros(n)
         self.still_count = np.zeros(n, np.intp)
-        self.still_sum = np.zeros(n)
-        self.still_moment = np.zeros(n)
-        self.heading_fused = np.zeros(n)
         self.swing_history = np.zeros((n, HISTORY_SIZE))
-        self.swing_speed = np.zeros(n)
         self.centred_state = np.tile(START_STATE, (n, 1))
         self.told_state = np.tile(TOLD_START, (n, 1))
 
@@ -455,22 +444,11 @@ class TurnScene(PropScene):
     def _begin(self, index: int) -> None:
         self.track_band[index] = track_band(self.seeds[index], RUNGS[self.rung].machines)
         self.heading0[index] = _heading(self._base_rot()[index])
-        self.heading_est[index] = 0.0
-        self.head_total[index] = 0.0
-        self.turn_tip[index] = 0.0
-        self.turn_started[index] = False
-        self.turn_slide[index] = 0.0
-        self.peak_roll[index] = 0.0
-        self.belt_heading[index] = 0.0
-        self.stray_travel[index] = 0.0
-        self.stray_distance[index] = 0.0
-        self.turn_heading[index] = 0.0
-        self.gyro_heading[index] = 0.0
-        self.swing_seen[index] = 0.0
-        self.still_count[index] = 0
-        self.still_sum[index] = 0.0
-        self.still_moment[index] = 0.0
-        self.heading_fused[index] = 0.0
+        for name in ("heading_est", "head_total", "turn_tip", "turn_started", "turn_slide",
+                     "peak_roll", "belt_heading", "stray_travel", "stray_distance", "turn_heading",
+                     "gyro_heading", "swing_seen", "still_count", "still_sum", "still_moment",
+                     "heading_fused"):
+            getattr(self, name)[index] = 0
         self.centred_state[index] = START_STATE
         self.told_state[index] = TOLD_START
 

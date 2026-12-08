@@ -18,6 +18,7 @@ from hma.hydraulics import (
     ToldController,
     draw_machine,
 )
+from hma.hydraulics.controller import _wrap
 from hma.hydraulics.layer import JOINTS, STATE, SWING
 from hma.machine import TIP_SITE, inverse_kinematics, load_scene, machine_prefix
 from hma.machine.contact import draw_friction, set_friction
@@ -112,10 +113,6 @@ def _tilts(up: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.arctan2(up[:, 0], up[:, 2]), np.arctan2(up[:, 1], up[:, 2])
 
 
-def _wrap(angle: np.ndarray) -> np.ndarray:
-    return np.arctan2(np.sin(angle), np.cos(angle))
-
-
 def reward(s: Settings, error, change, roll, slide, landing, shortfall) -> np.ndarray:
     w = s.weights
     return (s.floor + (1.0 - s.floor) * np.exp(-np.asarray(error) / s.sigma)
@@ -196,14 +193,12 @@ def end_reward(s: Settings, info: dict, paid: float = 0.0, listed=conditions) ->
         return 0.0
     if info["cause"] is not None:
         whole = -2.0 * s.end_bonus if s.pay_at_loss else 0.0
-        moved = s.settle_pay or s.pay_at_loss
     else:
         checks = listed(s, info)[1:]
         passed = all(ok for _, ok, _ in checks)
         whole = (s.end_bonus * passed
                  + s.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
-        moved = s.settle_pay or s.pay_at_loss
-    return whole - paid if moved else whole
+    return whole - paid if s.settle_pay or s.pay_at_loss else whole
 
 
 def hold_count(task: Task, dt: float) -> int:
@@ -507,26 +502,14 @@ class PropScene:
         swing = self.data.qpos[self._swing_q[index]]
         self.up[index] = _turn(up[None], np.array([-swing]))[0]
         self.v_prev[index] = self._upper_velocity()[index]
-        self.k[index] = 0
-        self.steps_total[index] = 0
-        self.sent[index] = 0.0
-        self.smooth[index] = 0.0
+        for name in ("k", "steps_total", "sent", "smooth", "touched", "rest_load", "rest_count",
+                     "landing", "recent", "end_load", "end_steps", "in_band", "hold_steps",
+                     "err_total", "settled", "done"):
+            getattr(self, name)[index] = 0
         self.tip_prev[index] = self.data.site_xpos[self._tips[index]]
         self.apart[index] = self._hop + 1
         self.front_prev[index] = self._contacts()[1][index]
         self.corner_prev[index] = self._approach(self._part_velocity())[index]
-        self.touched[index] = False
-        self.rest_load[index] = 0.0
-        self.rest_count[index] = 0
-        self.landing[index] = 0.0
-        self.recent[index] = 0.0
-        self.end_load[index] = 0.0
-        self.end_steps[index] = 0
-        self.in_band[index] = 0
-        self.hold_steps[index] = 0
-        self.err_total[index] = 0.0
-        self.settled[index] = 0.0
-        self.done[index] = False
         self.active[index] = True
         self._begin(index)
         sensed = self.layer.observe_mean()
@@ -935,9 +918,7 @@ class PropScene:
         self.layer.restore(snapshot["layer"])
         for name, value in snapshot["episode"].items():
             setattr(self, name, np.copy(value))
-        self._imu_rngs = []
-        for state in snapshot["imu"]:
-            rng = np.random.default_rng()
+        self._imu_rngs = [np.random.default_rng() for _ in snapshot["imu"]]
+        for rng, state in zip(self._imu_rngs, snapshot["imu"], strict=True):
             rng.bit_generator.state = state
-            self._imu_rngs.append(rng)
 

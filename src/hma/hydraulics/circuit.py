@@ -60,10 +60,6 @@ UNIT_FLOW = np.ones(len(JOINT_NAMES))
 UNIT_FLOW.flags.writeable = False
 
 
-def _rated_flow(joint: str) -> float:
-    return PUMP_FLOW
-
-
 def _tables() -> dict[str, np.ndarray]:
     demand = np.zeros((2, len(JOINT_NAMES), PUMPS))
     meter_in = np.zeros((2, len(JOINT_NAMES), PUMPS, 2))
@@ -72,7 +68,7 @@ def _tables() -> dict[str, np.ndarray]:
     for k, joint in enumerate(JOINT_NAMES):
         for d, direction in enumerate(("extend", "retract")):
             inlet, outlet = (0, 1) if direction == "extend" else (1, 0)
-            feeds = np.array(FEEDS[joint][direction]) * _rated_flow(joint)
+            feeds = np.array(FEEDS[joint][direction]) * PUMP_FLOW
             demand[d, k] = feeds
             meter_in[d, k, :, inlet] = feeds / math.sqrt(VALVE_DROP)
             back = feeds.sum() * FLOW_AREA[k, outlet] / FLOW_AREA[k, inlet]

@@ -308,6 +308,15 @@ def _wheel_points(model: mujoco.MjModel, data: mujoco.MjData, index: int) -> np.
     return np.concatenate(points)
 
 
+def _still(model: mujoco.MjModel, data: mujoco.MjData, joints: np.ndarray) -> None:
+    for j in joints:
+        dof = int(model.jnt_dofadr[j])
+        width = 6 if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE else 1
+        data.qvel[dof:dof + width] = 0.0
+        data.qacc_warmstart[dof:dof + width] = 0.0
+    mujoco.mj_kinematics(model, data)
+
+
 def _put(model: mujoco.MjModel, data: mujoco.MjData, index: int, x: float, y: float,
          heading: float, joints: np.ndarray) -> None:
     prefix = machine_prefix(index)
@@ -317,12 +326,7 @@ def _put(model: mujoco.MjModel, data: mujoco.MjData, index: int, x: float, y: fl
     offset = _offset(model, index)
     data.qpos[q0:q0 + 3] = offset + [x, y, 0.0]
     data.qpos[q0 + 3:q0 + 7] = _turned(model.geom_quat[plane], heading)
-    for j in joints:
-        dof = int(model.jnt_dofadr[j])
-        width = 6 if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE else 1
-        data.qvel[dof:dof + width] = 0.0
-        data.qacc_warmstart[dof:dof + width] = 0.0
-    mujoco.mj_kinematics(model, data)
+    _still(model, data, joints)
     points = _wheel_points(model, data, index)
     data.qpos[q0 + 2] += float(np.nanmax(ground_height(model, index, points) - points[:, 2],
                                          initial=-np.inf))
@@ -343,12 +347,7 @@ def _hold_at(model: mujoco.MjModel, data: mujoco.MjData, index: int, x: float, y
     key = model.key(HOME_KEY).id
     data.qpos[q0:q0 + 3] = _offset(model, index) + [x, y, model.key_qpos[key, q0 + 2]]
     data.qpos[q0 + 3:q0 + 7] = _turned(model.key_qpos[key, q0 + 3:q0 + 7], heading)
-    for j in joints:
-        dof = int(model.jnt_dofadr[j])
-        width = 6 if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE else 1
-        data.qvel[dof:dof + width] = 0.0
-        data.qacc_warmstart[dof:dof + width] = 0.0
-    mujoco.mj_kinematics(model, data)
+    _still(model, data, joints)
 
 
 def _deepest(model: mujoco.MjModel, data: mujoco.MjData, base: int) -> float:

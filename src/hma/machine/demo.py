@@ -16,7 +16,7 @@ from hma.hydraulics import NOMINAL, Hydraulics
 from hma.hydraulics.circuit import TANK_PRESSURE, valve_opening
 from hma.machine.load import place_load
 from hma.machine.model import HOME_POSE, load_scene
-from hma.machine.render import apply_look, default_camera, draw_hydraulics, view_option
+from hma.machine.render import draw_hydraulics, set_up_viewer
 
 WAYPOINTS = np.array([
     HOME_POSE,
@@ -75,14 +75,7 @@ def main() -> None:
     before = set(threading.enumerate())
     with mujoco.viewer.launch_passive(model, data) as viewer:
         with viewer.lock():
-            camera = default_camera(model, data)
-            viewer.cam.lookat[:] = camera.lookat
-            viewer.cam.distance, viewer.cam.azimuth = camera.distance, camera.azimuth
-            viewer.cam.elevation = camera.elevation
-            option = view_option()
-            viewer.opt.sitegroup[:] = option.sitegroup
-            viewer.opt.flags[:] = option.flags
-            apply_look(viewer.user_scn)
+            set_up_viewer(viewer, model, data)
         start = time.perf_counter()
         while viewer.is_running():
             with viewer.lock():
