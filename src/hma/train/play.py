@@ -14,7 +14,7 @@ import mujoco
 import numpy as np
 
 from hma.machine.model import MACHINE_SPACING, machine_prefix
-from hma.machine.render import apply_look, default_camera, draw_hydraulics, view_option
+from hma.machine.render import draw_hydraulics, set_up_viewer
 from hma.train.scene import PropScene
 from hma.train.screen import Briefing, Screen
 from hma.train.task import HELD_OUT_BASE, Settings, Task
@@ -96,14 +96,7 @@ def watch(rung: str, seed: int, policy=None, mode: str = "residual",
     with mujoco.viewer.launch_passive(display.model, display.data, show_left_ui=False,
                                       show_right_ui=False) as viewer:
         with viewer.lock():
-            camera = default_camera(display.model, display.data)
-            viewer.cam.lookat[:] = camera.lookat
-            viewer.cam.distance, viewer.cam.azimuth = camera.distance, camera.azimuth
-            viewer.cam.elevation = camera.elevation
-            option = view_option()
-            viewer.opt.sitegroup[:] = option.sitegroup
-            viewer.opt.flags[:] = option.flags
-            apply_look(viewer.user_scn)
+            set_up_viewer(viewer, display.model, display.data)
         start, frames, speed = time.perf_counter(), 0, 1.0
         while viewer.is_running():
             running = None in outcomes
