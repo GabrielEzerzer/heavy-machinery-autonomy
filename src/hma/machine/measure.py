@@ -67,10 +67,6 @@ def pin(model, data):
     return data.xanchor[model.joint(P + "bucket").id].copy()
 
 
-def bucket_tip(model, data):
-    return data.site(P + "bucket_tip").xpos.copy()
-
-
 def run(model, data, seconds, force=None, at=None, body="arm"):
     target = model.body(P + body).id
     for _ in range(round(seconds / model.opt.timestep)):

@@ -60,7 +60,6 @@ LEGS = 4
 TONNE_FORCE = 1000.0 * 9.80665
 LEG_WLL = 3.15 * TONNE_FORCE
 SLING_WLL = 6.70 * TONNE_FORCE
-DESIGN_FACTOR = 4.0
 RESTING_SHARE = 0.95
 LOAD_FIELDS = ("body_mass", "body_ipos", "body_inertia", "body_iquat", "body_pos", "geom_size",
                "geom_rbound", "geom_aabb", "geom_friction", "geom_pos", "site_pos", "tendon_range",

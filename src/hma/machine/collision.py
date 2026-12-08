@@ -190,10 +190,6 @@ def link_pieces(link: str) -> dict[str, np.ndarray]:
     return out
 
 
-def piece_names(link: str) -> list[str]:
-    return [f"{link}_{name}" for name in PIECES[link]]
-
-
 def add_collision_geoms(spec, bit: int, solref, solimp, friction, margin: float) -> None:
     import mujoco
 
