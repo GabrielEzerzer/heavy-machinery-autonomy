@@ -18,6 +18,7 @@ from hma.hydraulics import (
     ToldController,
     draw_machine,
 )
+from hma.hydraulics.controller import _wrap
 from hma.hydraulics.layer import JOINTS, STATE, SWING
 from hma.machine import TIP_SITE, inverse_kinematics, load_scene, machine_prefix
 from hma.machine.contact import draw_friction, set_friction
@@ -110,10 +111,6 @@ def _turn(vectors: np.ndarray, angle: np.ndarray) -> np.ndarray:
 
 def _tilts(up: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.arctan2(up[:, 0], up[:, 2]), np.arctan2(up[:, 1], up[:, 2])
-
-
-def _wrap(angle: np.ndarray) -> np.ndarray:
-    return np.arctan2(np.sin(angle), np.cos(angle))
 
 
 def reward(s: Settings, error, change, roll, slide, landing, shortfall) -> np.ndarray:
