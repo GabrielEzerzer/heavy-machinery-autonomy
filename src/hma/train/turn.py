@@ -394,26 +394,16 @@ class TurnScene(PropScene):
         super().__init__(n, rung, mode, settings)
         self._travel = self.layer._travel
         self._wheels = drives(self.model).dofs
-        self.heading0 = np.zeros(n)
-        self.heading_est = np.zeros(n)
-        self.head_total = np.zeros(n)
+        for name in ("heading0", "heading_est", "head_total", "turn_slide", "peak_roll",
+                     "belt_heading", "stray_distance", "turn_heading", "gyro_heading", "swing_seen",
+                     "still_sum", "still_moment", "heading_fused", "swing_speed"):
+            setattr(self, name, np.zeros(n))
         self.turn_tip = np.zeros((n, 2))
         self.turn_started = np.zeros(n, bool)
-        self.turn_slide = np.zeros(n)
-        self.peak_roll = np.zeros(n)
-        self.belt_heading = np.zeros(n)
         self.stray_travel = np.zeros((n, 2))
-        self.stray_distance = np.zeros(n)
         self.track_band = np.full((n, 2), TRACK_DEADBAND)
-        self.turn_heading = np.zeros(n)
-        self.gyro_heading = np.zeros(n)
-        self.swing_seen = np.zeros(n)
         self.still_count = np.zeros(n, np.intp)
-        self.still_sum = np.zeros(n)
-        self.still_moment = np.zeros(n)
-        self.heading_fused = np.zeros(n)
         self.swing_history = np.zeros((n, HISTORY_SIZE))
-        self.swing_speed = np.zeros(n)
         self.centred_state = np.tile(START_STATE, (n, 1))
         self.told_state = np.tile(TOLD_START, (n, 1))
 
