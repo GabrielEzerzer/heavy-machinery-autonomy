@@ -42,6 +42,9 @@ PUSH = ((0.7, 2.5), (0.9, 1.2), (1.0, 0.7))
 BOOM_PUSH = (*PUSH, (1.0, 2.5))
 TRIANGLE_AFTER = 1.5
 GUARD = (np.inf, 0.35, 0.6, 0.8)
+ROOM = 0.05
+LEAD_SPARE = 1.25
+LEAD_RATE = 0.05
 FOLDED_REST = 1.0
 TRACK_TOP, TRACK_RATE, TRACK_AFTER = 0.25, 0.01, 1.0
 NOISE_STREAM = 21
@@ -102,9 +105,13 @@ class Pad:
         self.scene = PropScene(1, "machines", "direct")
         self.layer = self.scene.layer
         self.scene._apply(0, LEVEL, STEEL_FRICTION[0])
+        model = self.scene.model
+        joints = [int(np.flatnonzero(model.jnt_qposadr == a)[0])
+                  for a in np.atleast_1d(self.layer._qpos).ravel()[:4]]
+        self.limits = model.jnt_range[joints].copy()
 
     def run(self, machine: Machine, band: np.ndarray, kind: str, joint: int, pose: tuple,
-            plan: np.ndarray, bias: np.ndarray, move: int) -> Move:
+            plan: np.ndarray, bias: np.ndarray, move: int, lead: float = 0.0) -> Move:
         scene, layer, data = self.scene, self.layer, self.scene.data
         layer.reset(0, machine, np.asarray(pose, float), noise=(machine.seed, NOISE_STREAM, move))
         rng = np.random.default_rng((machine.seed, NOISE_STREAM, move))
@@ -135,8 +142,21 @@ class Pad:
                 spin_sum = 0.0
             if kind in ("overrun", "push"):
                 start = positions[i, joint] if start is None else start
-                stopped |= abs(positions[i, joint] - start) > guard
+                moved = positions[i, joint] - start
+                room = (self.limits[joint, 1] - start if moved > 0
+                        else start - self.limits[joint, 0])
+                stopped |= (abs(moved) > guard
+                            or abs(moved) + lead * abs(velocities[i, joint]) > room - ROOM)
         return Move(kind, joint, sent, positions, velocities, pressures, gyro)
+
+
+def stopping_time(plan: np.ndarray, found: Move) -> float:
+    cut = np.flatnonzero((plan[:, found.joint] != 0) & (found.commands[:, found.joint] == 0))
+    if not len(cut) or cut[0] == 0:
+        return 0.0
+    travel = np.abs(found.positions[:, found.joint] - found.positions[0, found.joint])
+    rate = abs(found.velocities[cut[0] - 1, found.joint])
+    return (travel[cut[0]:].max() - travel[cut[0] - 1]) / rate if rate > LEAD_RATE else 0.0
 
 
 _PAD: list[Pad] = []
@@ -148,9 +168,14 @@ def record(machine: Machine, band: np.ndarray) -> Readings:
         _PAD.append(Pad())
     pad = _PAD[0]
     bias = np.random.default_rng((machine.seed, 11)).uniform(-1.0, 1.0, 3) * GYRO_BIAS
-    return Readings(tuple(pad.run(machine, np.asarray(band, float), kind, joint, pose, plan,
-                                  bias, move)
-                          for move, (kind, joint, pose, plan) in enumerate(routine())))
+    leads, moves = np.zeros(4), []
+    for move, (kind, joint, pose, plan) in enumerate(routine()):
+        found = pad.run(machine, np.asarray(band, float), kind, joint, pose, plan, bias, move,
+                        leads[joint])
+        if kind in ("overrun", "push"):
+            leads[joint] = max(leads[joint], LEAD_SPARE * stopping_time(plan, found))
+        moves.append(found)
+    return Readings(tuple(moves))
 
 
 def told_machine(seed: int, found: Estimate) -> Machine:

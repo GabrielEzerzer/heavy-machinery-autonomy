@@ -349,3 +349,40 @@ def test_scoring_does_not_calibrate_filler_slots(monkeypatch):
     evaluate._run_round(scene, {1: SEED}, 0, None, "base")
     assert scene.resets[:3] == [(0, True), (1, False), (2, True)]
     assert all(filler for _, filler in scene.resets[3:])
+
+
+def test_the_raises_of_a_machine_at_the_slow_corner_of_the_draws_stop_short_of_the_limits(
+        monkeypatch):
+    from hma.train import calibrate
+
+    full = calibrate.routine()
+    watched = [k for k, (kind, joint, *_) in enumerate(full)
+               if kind == "push" and joint == 1][:4] + [20]
+    pad = calibrate.Pad()
+    model, adr = pad.scene.model, np.atleast_1d(pad.layer._qpos).ravel()[:4]
+    limits = model.jnt_range[[int(np.flatnonzero(model.jnt_qposadr == a)[0]) for a in adr]]
+    step, seen = pad.layer.step, {"lo": np.full(4, np.inf), "hi": np.full(4, -np.inf)}
+
+    def tracked():
+        step()
+        q = pad.scene.data.qpos[adr]
+        seen["lo"], seen["hi"] = np.minimum(seen["lo"], q), np.maximum(seen["hi"], q)
+
+    pad.layer.step = tracked
+    run, margins = calibrate.Pad.run, {}
+
+    def logged(self, *args, **kwargs):
+        seen["lo"], seen["hi"] = np.full(4, np.inf), np.full(4, -np.inf)
+        found = run(self, *args, **kwargs)
+        margins[args[7]] = np.minimum(seen["lo"] - limits[:, 0], limits[:, 1] - seen["hi"])
+        return found
+
+    monkeypatch.setattr(calibrate, "_PAD", [pad])
+    monkeypatch.setattr(calibrate, "routine", lambda: full[:max(watched) + 1])
+    monkeypatch.setattr(calibrate.Pad, "run", logged)
+    machine = replace(draw_machine(DEV_BASE + 20), delay=np.full(4, 0.6), lag=np.full(4, 0.4),
+                      sensor_latency=0.2, spool_flow=np.full(4, 1.2), gain=np.full(4, 1.1),
+                      deadband=np.zeros(4))
+    calibrate.record(machine, np.full(2, 0.1))
+    for move in watched:
+        assert margins[move][1:].min() > 0.02, (move, margins[move])
