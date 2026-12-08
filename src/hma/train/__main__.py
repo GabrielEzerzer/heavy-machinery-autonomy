@@ -237,35 +237,23 @@ def train(args) -> None:
     else:
         args.task = pick_task(args)
         args.smoothing = TASKS[args.task].settings_type().smoothing
-    args.time_to_go, args.end_term = bool(args.time_to_go), bool(args.end_term)
-    args.settle_pay, args.hold_heading = bool(args.settle_pay), bool(args.hold_heading)
-    args.tracks_in_turn, args.centred_base = bool(args.tracks_in_turn), bool(args.centred_base)
-    args.fused_heading, args.pay_at_loss = bool(args.fused_heading), bool(args.pay_at_loss)
-    args.gentle_lowering, args.told_base = bool(args.gentle_lowering), bool(args.told_base)
-    args.calibrated_base = bool(args.calibrated_base)
+    for key in OPTIONS:
+        setattr(args, key, bool(getattr(args, key)))
     if args.task != "prop" and args.settle_pay:
         raise SystemExit("--settle-pay is built for the prop task only")
-    if args.task == "prop" and args.hold_heading:
-        raise SystemExit("--hold-heading is built for the turn task only")
-    if args.task == "prop" and args.tracks_in_turn:
-        raise SystemExit("--tracks-in-turn is built for the turn task only")
-    if args.task == "prop" and args.fused_heading:
-        raise SystemExit("--fused-heading is built for the turn task only")
+    for key in ("hold_heading", "tracks_in_turn", "fused_heading"):
+        if args.task == "prop" and getattr(args, key):
+            raise SystemExit(f"--{key.replace('_', '-')} is built for the turn task only")
     if args.tracks_in_turn and args.mode != "residual":
         raise SystemExit("--tracks-in-turn is built for residual mode only: it zeroes the "
                          "policy's correction to the track commands outside the turn")
-    if args.centred_base and args.mode != "residual":
-        raise SystemExit("--centred-base is built for residual mode only: in direct mode no base "
-                         "controller adds to the policy's action")
-    if args.told_base and args.mode != "residual":
-        raise SystemExit("--told-base is built for residual mode only: in direct mode no base "
-                         "controller adds to the policy's action")
+    for key in ("centred_base", "told_base", "calibrated_base"):
+        if getattr(args, key) and args.mode != "residual":
+            raise SystemExit(f"--{key.replace('_', '-')} is built for residual mode only: in "
+                             "direct mode no base controller adds to the policy's action")
     if args.told_base and args.centred_base:
         raise SystemExit("--told-base and --centred-base each replace the base controller, so "
                          "only one of them can be on")
-    if args.calibrated_base and args.mode != "residual":
-        raise SystemExit("--calibrated-base is built for residual mode only: in direct mode no "
-                         "base controller adds to the policy's action")
     if args.calibrated_base and (args.told_base or args.centred_base):
         raise SystemExit("--calibrated-base, --told-base and --centred-base each replace the base "
                          "controller, so only one of them can be on")
