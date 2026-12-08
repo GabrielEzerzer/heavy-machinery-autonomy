@@ -49,6 +49,8 @@ DRAWN = ("target", "ramp_up", "hold", "ramp_down", "prop_x", "pitch", "friction"
          "turn", "recentre", "track_band")
 DEGREES = {"target", "pitch", "slope", "step"}
 CAUSES = TurnScene.causes
+FLAGS = ("time_to_go", "end_term", "settle_pay", "pay_at_loss", "hold_heading", "tracks_in_turn",
+         "centred_base", "told_base", "fused_heading", "gentle_lowering", "calibrated_base")
 FILLER = DEV_BASE - 1
 ROUNDS = 4
 
@@ -81,10 +83,7 @@ def episode_row(scene, slot: int, info: dict, controller: str) -> dict:
 
 
 def read_config(path: Path) -> dict:
-    config = {"smoothing": UNFILTERED, "time_to_go": False, "end_term": False,
-              "settle_pay": False, "pay_at_loss": False, "hold_heading": False,
-              "tracks_in_turn": False, "centred_base": False, "told_base": False,
-              "fused_heading": False, "gentle_lowering": False, "calibrated_base": False,
+    config = {"smoothing": UNFILTERED, **dict.fromkeys(FLAGS, False),
               **json.loads((path / "config.json").read_text(encoding="utf-8"))}
     if (config.get("task") or "prop") != "prop" and config["settle_pay"]:
         raise ValueError(f"{path} holds settle pay for the {config['task']} task; {PROP_ONLY}")
@@ -121,17 +120,7 @@ def read_config(path: Path) -> dict:
 
 def config_settings(config: dict, task: str = "prop") -> Settings:
     return TASKS[task].settings_type(scale=config["scale"], smoothing=config["smoothing"],
-                                     time_to_go=bool(config.get("time_to_go")),
-                                     end_term=bool(config.get("end_term")),
-                                     settle_pay=bool(config.get("settle_pay")),
-                                     pay_at_loss=bool(config.get("pay_at_loss")),
-                                     gentle_lowering=bool(config.get("gentle_lowering")),
-                                     hold_heading=bool(config.get("hold_heading")),
-                                     tracks_in_turn=bool(config.get("tracks_in_turn")),
-                                     centred_base=bool(config.get("centred_base")),
-                                     told_base=bool(config.get("told_base")),
-                                     calibrated_base=bool(config.get("calibrated_base")),
-                                     fused_heading=bool(config.get("fused_heading")))
+                                     **{key: bool(config.get(key)) for key in FLAGS})
 
 
 def on_calibrated_base(config: dict) -> dict:
