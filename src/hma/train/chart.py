@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import csv
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import NormalDist
 from xml.sax.saxutils import escape
@@ -54,9 +54,12 @@ class Row:
     rung: str
     rates: dict[str, Rate]
     seeds: tuple[int, ...]
+    name: str | None = None
 
     @property
     def label(self) -> str:
+        if self.name is not None:
+            return self.name
         return f"{TASK_NAMES[self.task]}, {RUNG_NAMES[self.rung]}"
 
 
@@ -166,8 +169,13 @@ def svg(rows: list[Row]) -> str:
     return "\n".join(parts + ["</svg>", ""])
 
 
-def write_chart(tables: list[Path], out: Path) -> list[Row]:
+def write_chart(tables: list[Path], out: Path, labels: list[str] | None = None) -> list[Row]:
+    if labels is not None and len(labels) != len(tables):
+        raise ValueError(f"{len(labels)} labels given for {len(tables)} tables; give --label once "
+                         "per table, in table order, or not at all")
     rows = [read_table(path) for path in tables]
+    if labels is not None:
+        rows = [replace(row, name=label) for row, label in zip(rows, labels, strict=True)]
     drawing = svg(rows)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(drawing, encoding="utf-8")

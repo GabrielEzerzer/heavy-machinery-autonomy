@@ -1327,6 +1327,14 @@ Four controllers were chosen on the 1024 development seeds from 10,000,000 of `m
 
 Counts are of 500. The interval is the Wilson 95% interval over the draw of seeds; it does not cover the spread between training runs.
 
+<img src="docs/held-out-results-after-calibration.svg" width="800" alt="Pass rate over 500 held-out runs from seed 20,000,500, baseline and controller, for each row of the table above">
+
+The chart shows the four rows of the table in the same order, each as the baseline's and the controller's pass rate with the Wilson 95% interval. Each task appears twice on the same rung, so each row is named with `--label` (see the first set's chart below). It was written from the four held-out tables with:
+
+```
+python -m hma.train chart held-prop-calibrated/held_out_from_500_machines.csv held-turn-calibrated/held_out_from_500_turn_machines.csv held-prop-uncalibrated/held_out_from_500_machines.csv held-turn-uncalibrated/held_out_from_500_turn_machines.csv --label "Prop, after calibration" --label "Turn, after calibration" --label "Prop, without calibration" --label "Turn, without calibration" --out docs/held-out-results-after-calibration.svg
+```
+
 - After calibration, propping fails 15 seeds: 11 land at 0.3 m/s or faster (one of them also misses the hold share), 3 more miss the hold share, with 0.69 to 0.78 of the hold in band against the 0.80 required, and 1 leaves the bucket on the ground. Turning fails 19: 10 fast landings, 7 hold shares and 3 with the upper structure more than 2° off the tracks (one episode fails two). The median landing is 0.098 m/s for propping and 0.13 m/s for turning.
 - Without calibration, propping fails 64: 31 miss the hold share, 27 land fast and 9 leave the bucket down (some fail more than one). Turning fails 135, most often on the landing (63), the upper structure off the tracks (40), the bucket sliding during the turn (23, three of them ended early) and the heading against the drive wheels (21).
 - The four held-out rates fall within 1.2 points of the development rates.
@@ -1371,15 +1379,15 @@ This is the second score on these seeds. The first was made before the boom-rais
 
 Counts are of 500. The interval is the Wilson 95% interval over the draw of seeds; it does not cover the spread between training runs, and each controller is one training run.
 
-<img src="docs/held-out-results.svg" width="800" alt="Pass rate over 500 held-out runs, baseline and trained controller, for each row of the table above">
+<img src="docs/held-out-results.svg" width="800" alt="Pass rate over the first 500 held-out runs, baseline and trained controller, for each row of the table above">
 
-The chart shows the same five rows, 500 held-out seeds each: a seed draws the task and, except on the standard machine, the machine. It shows the baseline's and the trained controller's pass rate as a pair of bars, with the Wilson 95% interval on each bar, the baseline's included. It is the closing screen of the demo, a file the presenter opens full screen (it is drawn at 1920 by 1080; with the line naming a seed range and five rows it is 24 units taller). `python -m hma.train chart` writes it from held-out tables, one row per table in the order given, with the standard library only:
+This chart shows the first set, seeds 20,000,000 to 20,000,499, in the same five rows of 500 held-out seeds each: a seed draws the task and, except on the standard machine, the machine. It shows the baseline's and the trained controller's pass rate as a pair of bars, with the Wilson 95% interval on each bar, the baseline's included. It is the closing screen of the demo, a file the presenter opens full screen (it is drawn at 1920 by 1080; with the line naming a seed range and five rows it is 24 units taller). `python -m hma.train chart` writes it from held-out tables, one row per table in the order given, with the standard library only:
 
 ```
 python -m hma.train chart held_out_machines.csv held_out_ground.csv held_out_nominal.csv held_out_turn_machines.csv held_out_turn_nominal.csv --out docs/held-out-results.svg
 ```
 
-It reads the task and the rung from each table: a table with heading columns is a turning table, and the rung is the table's `rung` column. A table may hold the calibrated base alone (`score --calibrated-base` without a checkpoint) in place of a trained controller; its bar is labelled Calibrated base. It refuses a table that holds a development seed, so a development score is never drawn as a held-out result, a table without both the baseline and one trained controller or the calibrated base, a table whose two controllers' rows are not over the same seeds, a table whose seeds are not one consecutive run, and tables over different numbers of seeds or different seeds. When the tables do not start at the first held-out seed, a line under the caption names the seeds they cover. It prints each row's counts, rates and intervals.
+It reads the task and the rung from each table: a table with heading columns is a turning table, and the rung is the table's `rung` column. `--label TEXT`, given once per table in table order, replaces each row's label; a number of labels other than the number of tables is refused before anything is written. A table may hold the calibrated base alone (`score --calibrated-base` without a checkpoint) in place of a trained controller; its bar is labelled Calibrated base. It refuses a table that holds a development seed, so a development score is never drawn as a held-out result, a table without both the baseline and one trained controller or the calibrated base, a table whose two controllers' rows are not over the same seeds, a table whose seeds are not one consecutive run, and tables over different numbers of seeds or different seeds. When the tables do not start at the first held-out seed, a line under the caption names the seeds they cover. It prints each row's counts, rates and intervals.
 
 - On drawn machines the trained controllers pass far more often than the baseline, for both tasks and on rough ground. The baseline was tuned on the nominal machine and passes 3.0 to 9.2% of drawn ones.
 - On the nominal machine the trained propping controller passes more often than the baseline, and the trained turning controller less often: there the scripted turn is the better controller, 357 passes against 240.
