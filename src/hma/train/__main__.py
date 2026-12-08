@@ -455,7 +455,7 @@ def throughput(args) -> None:
 
 
 def chart(args) -> None:
-    from hma.train.chart import percent, write_chart
+    from hma.train.chart import CONTROLLERS, percent, write_chart
 
     try:
         rows = write_chart([Path(table) for table in args.tables], Path(args.out))
@@ -463,9 +463,9 @@ def chart(args) -> None:
         raise SystemExit(str(error)) from None
     for row in rows:
         print(row.label + ": " + "; ".join(
-            f"{name} {rate.passed} of {rate.total}, {percent(rate.value)} "
+            f"{CONTROLLERS[name].lower()} {rate.passed} of {rate.total}, {percent(rate.value)} "
             f"({percent(rate.interval[0])} to {percent(rate.interval[1])})"
-            for name, rate in zip(("baseline", "trained"), row.rates.values(), strict=True)))
+            for name, rate in row.rates.items()))
     print(f"wrote {Path(args.out).resolve()}")
 
 
