@@ -193,14 +193,12 @@ def end_reward(s: Settings, info: dict, paid: float = 0.0, listed=conditions) ->
         return 0.0
     if info["cause"] is not None:
         whole = -2.0 * s.end_bonus if s.pay_at_loss else 0.0
-        moved = s.settle_pay or s.pay_at_loss
     else:
         checks = listed(s, info)[1:]
         passed = all(ok for _, ok, _ in checks)
         whole = (s.end_bonus * passed
                  + s.end_margin * sum((1.0 + margin) / 2.0 for _, _, margin in checks))
-        moved = s.settle_pay or s.pay_at_loss
-    return whole - paid if moved else whole
+    return whole - paid if s.settle_pay or s.pay_at_loss else whole
 
 
 def hold_count(task: Task, dt: float) -> int:
