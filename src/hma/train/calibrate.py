@@ -27,6 +27,7 @@ from hma.train.turn import TRACK_SPEED, belt_share, track_band
 POSE = (0.0, -1.15, 1.6, 0.8)
 LOWER_POSE = (0.0, -1.15, 2.4, 1.6)
 RAISE_POSE = (0.0, -0.4, 0.8, 1.6)
+PUSH_POSE = (0.0, -1.15, 1.9, 1.1)
 FOLDED_POSE = (0.0, -0.75, 2.6, 1.6)
 REST = 0.5
 ONSET_RATES = (0.06, 0.12, 0.24)
@@ -81,7 +82,7 @@ def routine() -> list[tuple[str, int, tuple, np.ndarray]]:
             moves.append(("overrun", joint, pose, _plan(joint, _triangle(top, ramp))))
     for joint in OVERRUN:
         for top, ramp in BOOM_PUSH if joint == 1 else PUSH:
-            pose = RAISE_POSE if joint == 1 else POSE
+            pose = RAISE_POSE if joint == 1 else PUSH_POSE
             moves.append(("push", joint, pose, _plan(joint, -_triangle(top, ramp))))
     moves.append(("rest", 0, FOLDED_POSE, _plan(0, np.zeros(int(round(FOLDED_REST / TIMESTEP))))))
     profile = _segments([(0, 0, REST), (0, TRACK_TOP, TRACK_TOP / TRACK_RATE),
