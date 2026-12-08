@@ -58,7 +58,9 @@ class Row:
 
     @property
     def label(self) -> str:
-        return self.name or f"{TASK_NAMES[self.task]}, {RUNG_NAMES[self.rung]}"
+        if self.name is not None:
+            return self.name
+        return f"{TASK_NAMES[self.task]}, {RUNG_NAMES[self.rung]}"
 
 
 def read_table(path: Path) -> Row:
