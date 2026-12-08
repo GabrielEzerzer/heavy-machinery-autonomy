@@ -43,7 +43,8 @@ BOOM_PUSH = (*PUSH, (1.0, 2.5))
 TRIANGLE_AFTER = 1.5
 GUARD = (np.inf, 0.35, 0.6, 0.8)
 ROOM = 0.05
-LEAD_SPARE = 1.25
+LEAD_SPARE = 2.0
+LEAD_UNMEASURED = 1.5
 LEAD_RATE = 0.05
 FOLDED_REST = 1.0
 TRACK_TOP, TRACK_RATE, TRACK_AFTER = 0.25, 0.01, 1.0
@@ -124,6 +125,7 @@ class Pad:
         pressures, gyro, spin_sum = np.zeros((n, 4, 2)), np.zeros((n // DECISION, 3)), 0.0
         start, stopped = None, False
         guard = GUARD[joint]
+        rising = plan[:, joint].sum() > 0
         for i in range(n):
             if stopped:
                 sent[i] = 0.0
@@ -143,8 +145,7 @@ class Pad:
             if kind in ("overrun", "push"):
                 start = positions[i, joint] if start is None else start
                 moved = positions[i, joint] - start
-                room = (self.limits[joint, 1] - start if moved > 0
-                        else start - self.limits[joint, 0])
+                room = self.limits[joint, 1] - start if rising else start - self.limits[joint, 0]
                 stopped |= (abs(moved) > guard
                             or abs(moved) + lead * abs(velocities[i, joint]) > room - ROOM)
         return Move(kind, joint, sent, positions, velocities, pressures, gyro)
@@ -168,12 +169,13 @@ def record(machine: Machine, band: np.ndarray) -> Readings:
         _PAD.append(Pad())
     pad = _PAD[0]
     bias = np.random.default_rng((machine.seed, 11)).uniform(-1.0, 1.0, 3) * GYRO_BIAS
-    leads, moves = np.zeros(4), []
+    stops, moves = np.zeros(4), []
     for move, (kind, joint, pose, plan) in enumerate(routine()):
+        lead = LEAD_SPARE * stops[joint] if stops[joint] else LEAD_UNMEASURED
         found = pad.run(machine, np.asarray(band, float), kind, joint, pose, plan, bias, move,
-                        leads[joint])
+                        lead)
         if kind in ("overrun", "push"):
-            leads[joint] = max(leads[joint], LEAD_SPARE * stopping_time(plan, found))
+            stops[joint] = max(stops[joint], stopping_time(plan, found))
         moves.append(found)
     return Readings(tuple(moves))
 
