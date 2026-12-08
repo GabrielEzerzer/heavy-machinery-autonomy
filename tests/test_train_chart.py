@@ -77,6 +77,22 @@ def test_the_svg_is_well_formed_and_shows_every_label_and_percentage(tmp_path):
         assert expected in texts
 
 
+def test_labels_replace_the_row_names_and_a_wrong_count_writes_nothing(tmp_path, capsys):
+    first = table(tmp_path / "a.csv", {"baseline": 1, "policy": 6})
+    second = table(tmp_path / "b.csv", {"baseline": 1, "policy": 4})
+    out = tmp_path / "chart.svg"
+    with pytest.raises(SystemExit, match="1 labels given for 2 tables"):
+        main(["chart", str(first), str(second), "--label", "Prop, after", "--out", str(out)])
+    assert not out.exists()
+    main(["chart", str(first), str(second), "--label", "Prop, after", "--label", "Prop, before",
+          "--out", str(out)])
+    texts = [t.text for t in ET.parse(out).getroot().iter(f"{SVG}text")]
+    assert "Prop, after" in texts and "Prop, before" in texts
+    assert "Prop, drawn machines, level ground" not in texts
+    printed = capsys.readouterr().out
+    assert "Prop, after: baseline 1 of 10" in printed and "Prop, before: baseline" in printed
+
+
 def test_a_table_of_the_calibrated_base_draws_it_in_place_of_a_trained_controller(tmp_path, capsys):
     passes = {"baseline": 2, "calibrated base": 9}
     path = table(tmp_path / "c.csv", passes, controllers=tuple(passes), turning=True)

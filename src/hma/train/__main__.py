@@ -458,7 +458,8 @@ def chart(args) -> None:
     from hma.train.chart import CONTROLLERS, percent, write_chart
 
     try:
-        rows = write_chart([Path(table) for table in args.tables], Path(args.out))
+        rows = write_chart([Path(table) for table in args.tables], Path(args.out),
+                           args.label)
     except ValueError as error:
         raise SystemExit(str(error)) from None
     for row in rows:
@@ -597,6 +598,9 @@ def main(argv: list[str] | None = None) -> None:
                             help="a held-out table (held_out_*.csv) written by score --held-out; "
                                  "one row of bars each, in the order given")
     chart_args.add_argument("--out", required=True, help="the SVG file to write")
+    chart_args.add_argument("--label", action="append", metavar="TEXT",
+                            help="a row label in place of the task and rung; give it once per "
+                                 "table, in table order")
     args = parser.parse_args(argv)
     if getattr(args, "held_out", None) is not None:
         if args.smoke:
