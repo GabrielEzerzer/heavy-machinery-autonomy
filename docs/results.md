@@ -1,6 +1,6 @@
 # Held-out results
 
-### After calibration: seeds 20,000,500 to 20,000,999
+## After calibration: seeds 20,000,500 to 20,000,999
 
 Four controllers were chosen on the 1024 development seeds from 10,000,000 of `machines` and then scored once each on the 500 held-out seeds from 20,000,500, the first seeds no earlier score had used: propping and turning after calibration, and the best propping and turning controllers without it. Every seed draws its own task and its own machine. The baseline is the scripted tracker with no stability aid, on the same seeds. A pass is the task's whole pass rule, unchanged, which includes setting the front down slower than 0.3 m/s. The calibration routine and its time come before the task and are not counted in it (see *Training option: calibrated base* under Propping environment).
 
@@ -49,7 +49,7 @@ Limits of these figures:
 - Held-out seeds draw from the same ranges as training seeds. The calibration has only been run on simulated machines from those ranges, on a level steel pad, and says nothing about a real excavator.
 - The calibrated turning base relies on the track dead band estimate; with larger errors in that estimate the final heading failed far more often on development seeds.
 
-### First set: seeds 20,000,000 to 20,000,499
+## First set: seeds 20,000,000 to 20,000,499
 
 One controller per condition was chosen on 256 development seeds and then scored on the first 500 held-out seeds, which no controller was trained, chosen or tuned on. Every held-out seed draws its own task. On the `machines` and `ground` rungs it also draws its own machine, and on `ground` its own rough ground. The baseline is the scripted tracker with no stability aid, on the same seeds. A pass is the task's whole pass rule, which includes setting the front down slower than 0.3 m/s.
 

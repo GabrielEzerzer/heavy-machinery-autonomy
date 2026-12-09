@@ -6,7 +6,7 @@ The project is finished.
 
 <img src="docs/demo.gif" width="800" alt="Four copies of the same drawn excavator propping on its bucket, each run by a different controller, with a plot of commanded and measured tilt beside each: the baseline and the controller after 0.4M steps of training lift late and fail, the controller after 6.7M steps overshoots and fails, and the controller after calibration follows the command and passes">
 
-Four controllers on one drawn machine (development seed 10,000,024), whose valves respond after 451 ms on average against the standard machine's 50 ms: the scripted baseline, a controller after 0.4M training steps, one after 6.7M steps, and the calibrated one. Only the calibrated one passes.
+Four controllers on one drawn machine (development seed 10,000,024), whose valves respond after 451 ms on average against the standard machine's 50 ms: the scripted baseline, a controller after 0.4M training steps, one after 6.7M steps, and the calibrated one. Only the calibrated one passes. I picked this machine because it shows each step; over 1024 development seeds the four pass 8.4%, 41.4%, 88.4% and 96.8%.
 
 ## What happened
 
@@ -14,7 +14,7 @@ The machine model is a hydraulic one, not a robot arm with torque motors. The co
 
 I trained PPO controllers on top of a scripted baseline, one per task. On 500 held-out machines they got propping to 87.2% and turning to 73.0%, where the baseline passes 6.0% and 3.0%. Better, but a long way from reliable.
 
-Looking at the failures, most of them weren't about control. They were about not knowing the machine: a slow boom, a valve that does nothing for the first quarter of its travel. To check, I gave a base controller the drawn machine's true parameters, something no real controller gets. On its own, with no learning, it passed 93.4% of propping and 97.3% of turning development seeds.
+The failures gathered on particular machines: slow booms for propping, narrow track dead bands for turning. That made me wonder whether the problem was control at all, or just not knowing the machine. To check, I gave a base controller the drawn machine's true parameters, something no real controller gets. On its own, with no learning, it passed 93.4% of propping and 97.3% of turning development seeds.
 
 So the last piece is a calibration routine. Before the task, the machine runs 28 scripted test moves on a level pad, and an estimator works out its delays, dead zones, valve sizes, sensor latency, pressure offsets and track dead bands from its own sensor readings, nothing else. The base controller then runs on those estimates. For propping, a small trained correction on top still helps; for turning, both corrections I trained made it worse, so the calibrated base runs alone.
 
@@ -37,7 +37,7 @@ Counts are of 500. The interval is the Wilson interval over the draw of seeds; i
 
 ## How it works
 
-- **Hydraulics.** Four valve commands at 10 Hz pass through a delay, a lag, a dead zone and a valve curve into an open-centre valve fed by two pumps of up to 105 L/min. Chamber pressures come from oil compressibility, and pressure times piston area through each cylinder's lever arm is the joint torque. Nothing caps a joint's torque or speed directly; it stalls at the relief pressure and moves as fast as its oil allows. Cylinder strokes all land inside the technical manual's cycle times. [docs/hydraulics.md](docs/hydraulics.md)
+- **Hydraulics.** Four valve commands at 10 Hz pass through a delay, a lag, a dead zone and a valve curve into an open-centre valve fed by two pumps of up to 105 L/min. Chamber pressures come from oil compressibility, and pressure times piston area through each cylinder's lever arm is the joint torque. Nothing caps a joint's torque or speed directly; it stalls at the relief pressure and moves as fast as its oil allows. Return drops and orifices are sized to the technical manual's cycle times, so the strokes match by construction. [docs/hydraulics.md](docs/hydraulics.md)
 - **The machine on the ground.** A ZX120-class excavator in [MuJoCo](https://mujoco.org), 12,000 kg, standing on two tracks of road wheels on rigid ground drawn from a seed, with collision shapes on every link except the cylinders and bucket linkage, and a slung concrete block it can lift. 75% of the model's tipping load is within −2.7% to +2.1% of every tipping-limited rating on the published lift chart. [docs/machine.md](docs/machine.md)
 - **Propping.** Push the bucket into the ground ahead, lift the front of the tracks so the tilt follows a reference, hold, set down. A pass needs the tilt within ±3° for at least 80% of the hold and each front part of the tracks to land under 0.3 m/s. [docs/propping.md](docs/propping.md)
 - **Turning.** Prop, counter-rotate the tracks so the undercarriage turns about the bucket, set down gently and swing the upper structure back over the tracks. The final heading has to land within 1.5° of the step. [docs/turning.md](docs/turning.md)

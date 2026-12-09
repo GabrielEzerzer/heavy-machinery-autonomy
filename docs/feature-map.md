@@ -1,5 +1,7 @@
 # Feature map
 
+The project has stopped. Statuses are as they stood then: anything "In progress" or "Planned" will not be finished.
+
 A feature is **done** when it runs from a clean checkout and its checks pass.
 
 | Feature | What it does | Status |

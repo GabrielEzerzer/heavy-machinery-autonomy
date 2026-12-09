@@ -1,6 +1,6 @@
 """The held-out results chart: one SVG of the baseline's and the trained controller's pass rates
 per held-out score table, each with its Wilson 95% interval, drawn with the standard library only
-so it can be opened on a projector or shown in the README."""
+so it can be opened on a projector or shown in docs/results.md."""
 
 from __future__ import annotations
 
