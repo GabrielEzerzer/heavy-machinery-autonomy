@@ -19,6 +19,8 @@ from hma.train.turn import TurnScene, _heading
 
 BASELINE = "baseline: scripted tracker, no stability aid"
 TRAINED = "trained controller"
+CALIBRATED = "calibrated base alone, no trained correction"
+TITLES = {BASELINE: "baseline", TRAINED: "trained controller", CALIBRATED: "calibrated base"}
 FONT = mujoco.mjtFont.mjFONT_NORMAL
 GRID = mujoco.mjtGridPos
 CARD = (("avg valve delay", "delay", 1000.0, " ms"), ("avg valve lag", "lag", 1000.0, " ms"),
@@ -67,8 +69,8 @@ class Trace:
             series.append(value)
 
 
-def labels(trained: bool) -> tuple[str, str]:
-    return BASELINE, TRAINED if trained else BASELINE
+def labels(trained: bool, calibrated: bool = False) -> tuple[str, str]:
+    return BASELINE, TRAINED if trained else CALIBRATED if calibrated else BASELINE
 
 
 def card_values(scene: PropScene) -> dict[str, float]:
@@ -85,7 +87,7 @@ def _rows(rows: list[tuple[str, str]], width: int) -> tuple[str, str]:
 
 
 def speed_text(speed: float) -> str:
-    return "real time" if speed >= 0.95 else f"{speed:.1f} times real time"
+    return "real time" if 0.95 <= speed <= 1.05 else f"{round(speed, 2):g} times real time"
 
 
 def plan_text(briefing: Briefing | None, speed: float) -> tuple[str, str]:
@@ -174,7 +176,7 @@ def rect(viewport: mujoco.MjrRect, x: float, y: float, w: float, h: float) -> mu
 class Screen:
     def __init__(self, scenes: list[PropScene], trained: bool, briefing: Briefing | None = None):
         self.scenes, self.briefing = scenes, briefing
-        self.labels = labels(trained)
+        self.labels = labels(trained, scenes[1].settings.calibrated_base)
         self.traces = [Trace(scene) for scene in scenes]
         self.figures = [None, None]
         self.record()
@@ -194,7 +196,7 @@ class Screen:
                  result_text(self.labels[1], self.scenes[1], outcomes[1], note, 46), "")]
 
     def plots(self, viewport: mujoco.MjrRect) -> list[tuple[mujoco.MjrRect, mujoco.MjvFigure]]:
-        titles = ("baseline", "trained controller" if self.labels[1] == TRAINED else "baseline")
+        titles = [TITLES[label] for label in self.labels]
         self.figures = [figure(trace, title, legend, fig) for trace, title, legend, fig
                         in zip(self.traces, titles, (False, True), self.figures, strict=True)]
         return [(rect(viewport, *place), fig)

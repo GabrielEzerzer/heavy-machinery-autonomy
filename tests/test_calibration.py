@@ -191,13 +191,47 @@ def test_a_told_base_checkpoint_runs_on_the_calibrated_base_only_by_request(tmp_
 def test_play_and_score_refuse_the_calibrated_base_for_a_checkpoint_not_on_the_told_base(tmp_path):
     from hma.train.__main__ import main
 
-    with pytest.raises(SystemExit, match="needs --checkpoint"):
-        main(["play", "--calibrated-base"])
     (tmp_path / "config.json").write_text(json.dumps({"scale": 0.3, "mode": "residual"}),
                                           encoding="utf-8")
     with pytest.raises(SystemExit, match="trained on the told base"):
+        main(["play", "--checkpoint", str(tmp_path), "--calibrated-base"])
+    with pytest.raises(SystemExit, match="trained on the told base"):
         main(["score", "--out", str(tmp_path / "out"), "--checkpoint", str(tmp_path),
               "--calibrated-base", "--smoke"])
+
+
+@pytest.mark.parametrize("task", ["prop", "turn"])
+def test_play_shows_the_calibrated_base_alone_beside_the_baseline(monkeypatch, task):
+    from hma.train import play
+    from hma.train.__main__ import main
+    from hma.train.screen import BASELINE, labels
+    from hma.train.screen import CALIBRATED as ALONE
+
+    played = []
+    monkeypatch.setattr(play, "watch", lambda rung, seed, *args: played.append(args) or [])
+    main(["play", "--task", task, "--rung", "machines", "--calibrated-base"])
+    told = CALIBRATED if task == "prop" else CALIBRATED_TURN
+    assert played == [(None, "residual", told, None, task, None)]
+    assert labels(False, told.calibrated_base) == (BASELINE, ALONE)
+
+
+@pytest.mark.parametrize("base", ["told_base", "calibrated_base"])
+def test_the_calibrated_note_names_the_base_the_checkpoint_was_trained_on(tmp_path, monkeypatch,
+                                                                          base):
+    from hma.train import __main__ as cli
+    from hma.train import evaluate
+
+    notes = []
+    monkeypatch.setattr(evaluate, "score", lambda *args, **kwargs: [{"controller": "x"}])
+    monkeypatch.setattr(evaluate, "write",
+                        lambda rows, out, name, note="": notes.append(note) or tmp_path / "x")
+    (tmp_path / "x").write_text("", encoding="utf-8")
+    (tmp_path / "config.json").write_text(
+        json.dumps({"scale": 0.3, "mode": "residual", base: True}), encoding="utf-8")
+    cli.main(["score", "--out", str(tmp_path / "out"), "--checkpoint", str(tmp_path),
+              "--calibrated-base", "--smoke"])
+    assert notes == [cli.CALIBRATED_NOTE.format(base=base.replace("_", " "))]
+    assert f"was trained on the {base.replace('_', ' ')} and ran here" in notes[0]
 
 
 @pytest.mark.parametrize("task", ["prop", "turn"])
