@@ -77,7 +77,7 @@ def test_only_the_checked_controller_on_the_checked_plan_is_said_to_pass_on_the_
 def test_without_a_plan_or_checkpoint_the_screen_shows_the_standard_machine_and_two_baselines():
     scenes, outcomes = next(episodes("nominal", DEMO_MACHINES[0]))
     plan, card, baseline, second = Screen(scenes, False).texts(outcomes, 0.62)
-    assert plan[2:] == ("speed", "0.6 times real time")
+    assert plan[2:] == ("speed", "0.62 times real time")
     assert card[2:] == ("standard machine", "")
     assert baseline[2] == "baseline: scripted tracker, no\nstability aid\nrunning"
     assert second[2] == "baseline: scripted tracker, no stability aid\nrunning"

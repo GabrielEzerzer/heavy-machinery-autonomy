@@ -357,19 +357,16 @@ def held_out_note(seeds: list[int], config: dict | None, prints: dict | None) ->
     return "\n".join(lines) + "\n"
 
 
-CALIBRATED_NOTE = ("Base: calibrated. The checkpoint was trained on the told base and ran here "
-                   "on the calibrated base, told the estimates of the calibration routine in "
-                   "place of the drawn machine.\n\n")
+CALIBRATED_NOTE = ("Base: calibrated. The checkpoint was trained on the {base} and ran here on "
+                   "the calibrated base, told the estimates of the calibration routine in place "
+                   "of the drawn machine.\n\n")
 CALIBRATED_BASE_NOTE = ("Base: calibrated. The row calibrated base is the told base run alone "
                         "with a zero correction and no checkpoint, told the estimates of the "
                         "calibration routine in place of the drawn machine. The baseline row "
                         "is the default base.\n\n")
 
 
-def calibrated_config(config: dict | None) -> dict:
-    if config is None:
-        raise SystemExit("--calibrated-base needs --checkpoint: it runs a told-base checkpoint "
-                         "on the calibrated base")
+def calibrated_config(config: dict) -> dict:
     try:
         return on_calibrated_base(config)
     except ValueError as error:
@@ -384,6 +381,7 @@ def score(args) -> None:
     held = args.held_out is not None
     prints = fingerprint(checkpoint) if checkpoint and held else None
     config = read_config(checkpoint) if checkpoint else None
+    trained_on = "calibrated base" if config and config["calibrated_base"] else "told base"
     if args.calibrated_base and config is not None:
         config = calibrated_config(config)
     task = pick_task(args, config)
@@ -407,7 +405,8 @@ def score(args) -> None:
             raise SystemExit("the checkpoint changed while it was being scored; score it again")
         note = held_out_note(seeds, config, prints) if held else ""
         if args.calibrated_base:
-            note = (CALIBRATED_NOTE if checkpoint else CALIBRATED_BASE_NOTE) + note
+            note = (CALIBRATED_NOTE.format(base=trained_on) if checkpoint
+                    else CALIBRATED_BASE_NOTE) + note
         path = write(rows, out, name, note)
     except BaseException:
         for file in reserved:
@@ -417,14 +416,29 @@ def score(args) -> None:
 
 
 def play(args) -> None:
-    from hma.train.play import watch_checkpoint
+    from hma.train.play import watch_checkpoint, write_lineup
 
-    config = read_config(Path(args.checkpoint)) if args.checkpoint else None
-    if args.calibrated_base:
-        calibrated_config(config)
-    task = pick_task(args, config)
-    watch_checkpoint(args.rung, args.seed, args.checkpoint, kind=task,
-                     calibrated=args.calibrated_base)
+    checkpoints = args.checkpoint or [None]
+    configs = [read_config(Path(path)) if path else None for path in checkpoints]
+    told = [config is not None and bool(config["told_base"] or config["calibrated_base"])
+            for config in configs]
+    if args.calibrated_base and configs[0] is not None and not any(told):
+        calibrated_config(configs[0])
+    calibrated = [args.calibrated_base and (flag or config is None)
+                  for flag, config in zip(told, configs, strict=True)]
+    tasks = {pick_task(args, config) for config in configs}
+    if len(tasks) > 1:
+        raise SystemExit("the checkpoints were trained on different tasks")
+    if args.speed <= 0.0:
+        raise SystemExit("--speed must be above 0")
+    if args.frames:
+        write_lineup(output_dir(args.frames), args.rung, args.seed, checkpoints, calibrated,
+                     tasks.pop(), args.speed)
+    elif len(checkpoints) > 1:
+        raise SystemExit("--checkpoint is given more than once only with --frames")
+    else:
+        watch_checkpoint(args.rung, args.seed, checkpoints[0], kind=tasks.pop(),
+                         calibrated=args.calibrated_base)
 
 
 def throughput(args) -> None:
@@ -571,15 +585,26 @@ def main(argv: list[str] | None = None) -> None:
     speed_args = commands.choices["throughput"]
     speed_args.add_argument("--seconds", type=float, default=30.0, help="time to step for")
     play_args = commands.add_parser("play", help="watch the baseline and a checkpoint on one seed")
-    play_args.add_argument("--checkpoint", help="a checkpoint directory (default: baseline twice)")
+    play_args.add_argument("--checkpoint", action="append",
+                           help="a checkpoint directory (default: baseline twice); with "
+                                "--frames, give it once per controller to show beside the "
+                                "baseline")
     play_args.add_argument("--rung", choices=sorted(RUNGS), default="nominal")
     play_args.add_argument("--task", choices=sorted(TASKS), default=None,
                            help="prop (the default) or turn; a checkpoint keeps its own")
     play_args.add_argument("--seed", type=int, default=dev_seeds(1)[0],
                            help="a development seed; held-out seeds are refused")
     play_args.add_argument("--calibrated-base", action="store_true",
-                           help="run a checkpoint trained on the told base on the calibrated "
-                                "base instead")
+                           help="run each checkpoint trained on the told base on the calibrated "
+                                "base instead; with no checkpoint, play the calibrated base "
+                                "alone beside the baseline")
+    play_args.add_argument("--frames", metavar="DIR",
+                           help="write the episode offscreen into DIR, outside the repository, "
+                                "as one PNG per decision with a tile per controller, instead of "
+                                "opening the viewer")
+    play_args.add_argument("--speed", type=float, default=1.0,
+                           help="with --frames: the playback speed the frames state; play them "
+                                "at this many times the control rate")
     chart_args = commands.add_parser("chart", help="draw held-out score tables as one SVG of "
                                                    "pass rates with 95% intervals")
     chart_args.add_argument("tables", nargs="+", metavar="TABLE",

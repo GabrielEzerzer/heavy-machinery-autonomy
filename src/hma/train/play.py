@@ -1,6 +1,6 @@
-"""One propping or turning episode in the interactive viewer: the baseline and a trained controller
-on the same seed, side by side, on the task drawn from the seed or on a given one. Each runs in its
-own one-machine scene and is not stepped again once it ends; a two-machine scene shows both."""
+"""One propping or turning episode in the interactive viewer, the baseline and a second controller
+side by side, or as offscreen PNG frames of the baseline and any number of controllers. All run on
+the same seed and task, each in its own one-machine scene, and each stops once it ends."""
 
 from __future__ import annotations
 
@@ -15,24 +15,26 @@ import numpy as np
 
 from hma.machine.model import MACHINE_SPACING, machine_prefix
 from hma.machine.render import draw_hydraulics, set_up_viewer
+from hma.train.frames import caption, write_frames
 from hma.train.scene import PropScene
-from hma.train.screen import Briefing, Screen
+from hma.train.screen import TITLES, Briefing, Screen, speed_text
 from hma.train.task import HELD_OUT_BASE, Settings, Task
 from hma.train.turn import TASKS
 
-LABELS = ("baseline", "trained")
 SIZES = {int(mujoco.mjtJoint.mjJNT_FREE): 7, int(mujoco.mjtJoint.mjJNT_BALL): 4}
+BASELINE_RUN = (None, "residual", None)
 
 
-def episodes(rung: str, seed: int, policy=None, mode: str = "residual",
-             settings: Settings | None = None, task: Task | None = None,
+def episodes(rung: str, seed: int, controllers: list[tuple] | tuple = (BASELINE_RUN,),
+             task: Task | None = None,
              kind: str = "prop") -> Iterator[tuple[list[PropScene], list]]:
     if seed >= HELD_OUT_BASE:
         raise ValueError("held-out seeds are never played")
-    scenes = [TASKS[kind](1, rung), TASKS[kind](1, rung, mode, settings)]
-    policies = [None, policy]
+    scenes = [TASKS[kind](1, rung)] + [TASKS[kind](1, rung, mode, settings)
+                                       for _, mode, settings in controllers]
+    policies = [None] + [policy for policy, *_ in controllers]
     obs = [scene.reset(0, seed, task)[None] for scene in scenes]
-    outcomes: list[dict | None] = [None, None]
+    outcomes: list[dict | None] = [None] * len(scenes)
     yield scenes, outcomes
     while None in outcomes:
         for i, scene in enumerate(scenes):
@@ -79,12 +81,17 @@ def mirror(display: PropScene, scenes: list[PropScene]):
     return copy
 
 
+def report(labels: list[str], scenes: list[PropScene], outcomes: list[dict]) -> None:
+    for label, scene, info in zip(labels, scenes, outcomes, strict=True):
+        print(summary(label, info, scene), flush=True)
+
+
 def watch(rung: str, seed: int, policy=None, mode: str = "residual",
           settings: Settings | None = None, task: Task | None = None,
           kind: str = "prop", briefing: Briefing | None = None) -> list[dict]:
     import mujoco.viewer
 
-    steps = episodes(rung, seed, policy, mode, settings, task, kind)
+    steps = episodes(rung, seed, [(policy, mode, settings)], task, kind)
     scenes, outcomes = next(steps)
     screen = Screen(scenes, policy is not None, briefing)
     display = TASKS[kind](2, rung)
@@ -114,8 +121,7 @@ def watch(rung: str, seed: int, policy=None, mode: str = "residual",
             viewer.set_figures(screen.plots(viewer.viewport))
             viewer.sync()
             if running and None not in outcomes:
-                for label, scene, info in zip(LABELS, scenes, outcomes, strict=True):
-                    print(summary(label, info, scene), flush=True)
+                report([TITLES[label] for label in screen.labels], scenes, outcomes)
             frames += 1
             ahead = start + frames * scenes[0].period - time.perf_counter()
             if ahead > 0:
@@ -135,15 +141,34 @@ def checkpoint_config(checkpoint: str, kind: str) -> dict:
     return config
 
 
-def watch_checkpoint(rung: str, seed: int, checkpoint: str | None = None,
-                     task: Task | None = None, kind: str = "prop",
-                     briefing: Briefing | None = None, calibrated: bool = False) -> list[dict]:
-    if not checkpoint:
-        return watch(rung, seed, task=task, kind=kind, briefing=briefing)
+def controller(checkpoint: str | None, kind: str, calibrated: bool = False) -> tuple:
     from hma.train.evaluate import config_settings, load_policy, on_calibrated_base
 
+    if not checkpoint:
+        settings = TASKS[kind].settings_type(calibrated_base=True) if calibrated else None
+        return None, "residual", settings, caption(None, calibrated)
     config = checkpoint_config(checkpoint, kind)
     if calibrated:
         config = on_calibrated_base(config)
-    return watch(rung, seed, load_policy(Path(checkpoint)), config["mode"],
-                 config_settings(config, kind), task, kind, briefing)
+    return (load_policy(Path(checkpoint)), config["mode"], config_settings(config, kind),
+            caption(config))
+
+
+def watch_checkpoint(rung: str, seed: int, checkpoint: str | None = None,
+                     task: Task | None = None, kind: str = "prop",
+                     briefing: Briefing | None = None, calibrated: bool = False) -> list[dict]:
+    policy, mode, settings, _ = controller(checkpoint, kind, calibrated)
+    return watch(rung, seed, policy, mode, settings, task, kind, briefing)
+
+
+def write_lineup(out: Path, rung: str, seed: int, checkpoints: list[str | None],
+                 calibrated: list[bool], kind: str = "prop", speed: float = 1.0) -> list[dict]:
+    runs = [controller(checkpoint, kind, flag)
+            for checkpoint, flag in zip(checkpoints, calibrated, strict=True)]
+    labels = [caption(None)] + [run[3] for run in runs]
+    steps = episodes(rung, seed, [run[:3] for run in runs], None, kind)
+    scenes, outcomes, count = write_frames(out, steps, labels, speed)
+    report(labels, scenes, outcomes)
+    print(f"wrote {count} frames to {out}; play them at {speed / scenes[0].period:g} frames per "
+          f"second for {speed_text(speed)}", flush=True)
+    return outcomes
