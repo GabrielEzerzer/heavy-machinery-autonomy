@@ -1,6 +1,7 @@
 """The play loop runs both machines to the end of one seed's episode, the display scene shows each
 where its own scene has it, held-out seeds are refused, and each frame tile's caption says what its
-controller is."""
+controller is. A frames directory must be new or empty and outside the repository, and --speed is
+refused without --frames or when not a finite number above 0."""
 
 import json
 
@@ -74,3 +75,28 @@ def test_several_checkpoints_play_as_frames_and_only_told_ones_on_the_calibrated
     assert calibrated == [False, True]
     with pytest.raises(SystemExit, match="trained on the told base"):
         main(["play", *paths[:2], "--calibrated-base", "--frames", str(tmp_path / "frames")])
+
+
+def test_frames_refuse_a_used_directory_one_inside_the_repository_and_a_bad_speed(tmp_path,
+                                                                                  monkeypatch):
+    from hma.train import play
+    from hma.train.__main__ import REPO, main
+
+    lineups = []
+    monkeypatch.setattr(play, "write_lineup", lambda *args: lineups.append(args))
+    used = tmp_path / "used"
+    used.mkdir()
+    (used / "00000.png").write_bytes(b"")
+    with pytest.raises(SystemExit, match="already holds files"):
+        main(["play", "--frames", str(used)])
+    with pytest.raises(SystemExit, match="--frames must lie outside the repository"):
+        main(["play", "--frames", str(REPO / "frames")])
+    with pytest.raises(SystemExit, match="only with --frames"):
+        main(["play", "--speed", "2"])
+    for speed in ("0", "-1", "nan", "inf"):
+        with pytest.raises(SystemExit, match="finite number above 0"):
+            main(["play", "--frames", str(tmp_path / "new"), "--speed", speed])
+    assert not lineups and not (REPO / "frames").exists()
+    main(["play", "--frames", str(tmp_path / "new")])
+    ((_, _, _, _, _, _, speed),) = lineups
+    assert speed == 1.0

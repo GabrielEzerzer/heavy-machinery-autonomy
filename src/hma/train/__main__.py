@@ -42,10 +42,10 @@ OPTIONS = {"time_to_go": "time to go in the observation", "end_term": "the end t
 SMOKE = {"procs": 2, "machines": 2, "n_steps": 16, "steps": 256, "dev_size": 4, "seconds": 2.0}
 
 
-def output_dir(path: str) -> Path:
+def output_dir(path: str, flag: str = "--out") -> Path:
     out = Path(path).resolve()
     if out == REPO or REPO in out.parents:
-        raise SystemExit(f"--out must lie outside the repository ({REPO})")
+        raise SystemExit(f"{flag} must lie outside the repository ({REPO})")
     out.mkdir(parents=True, exist_ok=True)
     return out
 
@@ -429,11 +429,16 @@ def play(args) -> None:
     tasks = {pick_task(args, config) for config in configs}
     if len(tasks) > 1:
         raise SystemExit("the checkpoints were trained on different tasks")
-    if args.speed <= 0.0:
-        raise SystemExit("--speed must be above 0")
+    if args.speed is not None and not args.frames:
+        raise SystemExit("--speed is given only with --frames")
+    if args.speed is not None and not 0.0 < args.speed < math.inf:
+        raise SystemExit("--speed must be a finite number above 0")
     if args.frames:
-        write_lineup(output_dir(args.frames), args.rung, args.seed, checkpoints, calibrated,
-                     tasks.pop(), args.speed)
+        out = output_dir(args.frames, "--frames")
+        if any(out.iterdir()):
+            raise SystemExit(f"--frames {out} already holds files; give an empty or new directory")
+        write_lineup(out, args.rung, args.seed, checkpoints, calibrated, tasks.pop(),
+                     args.speed or 1.0)
     elif len(checkpoints) > 1:
         raise SystemExit("--checkpoint is given more than once only with --frames")
     else:
@@ -602,9 +607,9 @@ def main(argv: list[str] | None = None) -> None:
                            help="write the episode offscreen into DIR, outside the repository, "
                                 "as one PNG per decision with a tile per controller, instead of "
                                 "opening the viewer")
-    play_args.add_argument("--speed", type=float, default=1.0,
-                           help="with --frames: the playback speed the frames state; play them "
-                                "at this many times the control rate")
+    play_args.add_argument("--speed", type=float, default=None,
+                           help="with --frames: the playback speed the frames state (default 1); "
+                                "play them at this many times the control rate")
     chart_args = commands.add_parser("chart", help="draw held-out score tables as one SVG of "
                                                    "pass rates with 95% intervals")
     chart_args.add_argument("tables", nargs="+", metavar="TABLE",

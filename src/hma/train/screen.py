@@ -20,9 +20,7 @@ from hma.train.turn import TurnScene, _heading
 BASELINE = "baseline: scripted tracker, no stability aid"
 TRAINED = "trained controller"
 CALIBRATED = "calibrated base alone, no trained correction"
-CALIBRATED_TRAINED = "calibrated base with a trained correction"
-TITLES = {BASELINE: "baseline", TRAINED: "trained controller", CALIBRATED: "calibrated base",
-          CALIBRATED_TRAINED: "calibrated base and correction"}
+TITLES = {BASELINE: "baseline", TRAINED: "trained controller", CALIBRATED: "calibrated base"}
 FONT = mujoco.mjtFont.mjFONT_NORMAL
 GRID = mujoco.mjtGridPos
 CARD = (("avg valve delay", "delay", 1000.0, " ms"), ("avg valve lag", "lag", 1000.0, " ms"),
@@ -33,7 +31,7 @@ CARD = (("avg valve delay", "delay", 1000.0, " ms"), ("avg valve lag", "lag", 10
 LINES = (("commanded", (1.0, 1.0, 1.0)), ("measured tilt", (1.0, 0.55, 0.1)),
          ("", (1.0, 1.0, 1.0)), ("measured heading", (0.2, 0.9, 0.5)))
 PLAN_WRAP, RESULT_WRAP = 24, 30
-FIGURES = ((0.285, 0.012, 0.40, 0.31), (0.30, 0.50, 0.32, 0.485))
+FIGURES = ((0.31, 0.012, 0.42, 0.31), (0.30, 0.50, 0.32, 0.485))
 
 
 @dataclass(frozen=True)
@@ -72,9 +70,7 @@ class Trace:
 
 
 def labels(trained: bool, calibrated: bool = False) -> tuple[str, str]:
-    if calibrated:
-        return BASELINE, CALIBRATED_TRAINED if trained else CALIBRATED
-    return BASELINE, TRAINED if trained else BASELINE
+    return BASELINE, TRAINED if trained else CALIBRATED if calibrated else BASELINE
 
 
 def card_values(scene: PropScene) -> dict[str, float]:

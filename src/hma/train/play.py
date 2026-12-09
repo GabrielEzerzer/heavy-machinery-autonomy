@@ -17,12 +17,13 @@ from hma.machine.model import MACHINE_SPACING, machine_prefix
 from hma.machine.render import draw_hydraulics, set_up_viewer
 from hma.train.frames import caption, write_frames
 from hma.train.scene import PropScene
-from hma.train.screen import TITLES, Briefing, Screen, speed_text
+from hma.train.screen import BASELINE, CALIBRATED, TRAINED, Briefing, Screen, speed_text
 from hma.train.task import HELD_OUT_BASE, Settings, Task
 from hma.train.turn import TASKS
 
 SIZES = {int(mujoco.mjtJoint.mjJNT_FREE): 7, int(mujoco.mjtJoint.mjJNT_BALL): 4}
 BASELINE_RUN = (None, "residual", None)
+NAMES = {BASELINE: "baseline", TRAINED: "trained", CALIBRATED: "calibrated base"}
 
 
 def episodes(rung: str, seed: int, controllers: list[tuple] | tuple = (BASELINE_RUN,),
@@ -121,7 +122,7 @@ def watch(rung: str, seed: int, policy=None, mode: str = "residual",
             viewer.set_figures(screen.plots(viewer.viewport))
             viewer.sync()
             if running and None not in outcomes:
-                report([TITLES[label] for label in screen.labels], scenes, outcomes)
+                report([NAMES[label] for label in screen.labels], scenes, outcomes)
             frames += 1
             ahead = start + frames * scenes[0].period - time.perf_counter()
             if ahead > 0:
