@@ -1,6 +1,6 @@
 """Mass, centre of mass and inertia of each body, summed from the components in PARTS. Each part is
 a solid or thin-walled box, a ring, a rod, a point, a track loop or a mesh surface in its body's
-frame; the README gives the source or estimate behind every mass and position."""
+frame; docs/machine.md gives the source or estimate behind every mass and position."""
 
 from __future__ import annotations
 
