@@ -1,6 +1,6 @@
 # The six checks between the model's output and the machine, in order; the first failure stops.
 # Every limit lives in trusted code; neither the instruction nor the model's output can change it.
-# Each limit's source is listed in the README under "Language step".
+# Each limit's source is listed in docs/language-step.md.
 from __future__ import annotations
 
 import math
