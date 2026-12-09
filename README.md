@@ -82,3 +82,5 @@ python -m hma.train play --checkpoint ../runs/prop/checkpoint
 ## Licence
 
 The code is under the [PolyForm Noncommercial License 1.0.0](LICENSE.md): you may read, run and change it for noncommercial purposes. Third-party files keep their own licences and are credited where they are added. The machine model is converted from [pwri-opera/zx120_ros](https://github.com/pwri-opera/zx120_ros) under Apache-2.0; its [notice](src/hma/machine/assets/NOTICE) lists the changes.
+
+Required Notice: Copyright 2026 Gabriel Ezerzer
