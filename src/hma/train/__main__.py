@@ -234,9 +234,17 @@ def train(args) -> None:
         for key in CONFIG:
             setattr(args, key, config.get(key))
         args.task = task
+        if args.calibrated_base:
+            raise SystemExit(f"{found} holds the calibrated base, which would run the whole "
+                             "calibration routine for every new machine, so it is not resumed; "
+                             "train on the told base and score or play on the calibrated base")
+        if args.lr is None:
+            args.lr = config.get("lr", EGLI_HUTTER["learning_rate"])
     else:
         args.task = pick_task(args)
         args.smoothing = TASKS[args.task].settings_type().smoothing
+    if args.lr is None:
+        args.lr = EGLI_HUTTER["learning_rate"]
     for key in OPTIONS:
         setattr(args, key, bool(getattr(args, key)))
     if args.task != "prop" and args.settle_pay:
@@ -247,16 +255,13 @@ def train(args) -> None:
     if args.tracks_in_turn and args.mode != "residual":
         raise SystemExit("--tracks-in-turn is built for residual mode only: it zeroes the "
                          "policy's correction to the track commands outside the turn")
-    for key in ("centred_base", "told_base", "calibrated_base"):
+    for key in ("centred_base", "told_base"):
         if getattr(args, key) and args.mode != "residual":
             raise SystemExit(f"--{key.replace('_', '-')} is built for residual mode only: in "
                              "direct mode no base controller adds to the policy's action")
     if args.told_base and args.centred_base:
         raise SystemExit("--told-base and --centred-base each replace the base controller, so "
                          "only one of them can be on")
-    if args.calibrated_base and (args.told_base or args.centred_base):
-        raise SystemExit("--calibrated-base, --told-base and --centred-base each replace the base "
-                         "controller, so only one of them can be on")
     if args.end_term and not args.time_to_go:
         raise SystemExit("--end-term needs --time-to-go: without time to go in the observation "
                          "the controller cannot see how far off the end it pays at is")
@@ -305,7 +310,7 @@ def train(args) -> None:
 
         def save() -> None:
             save_checkpoint(checkpoint, model, venv, envs,
-                            {key: getattr(args, key) for key in CONFIG})
+                            {**{key: getattr(args, key) for key in CONFIG}, "lr": args.lr})
 
         seconds = args.minutes * 60.0 if args.minutes else None
         learn(model, args.steps, _curve_callback(out, seconds, args.every, save, args.end_term),
@@ -492,6 +497,7 @@ def main(argv: list[str] | None = None) -> None:
         sub.add_argument("--task", choices=sorted(TASKS), default=None,
                          help="prop (the default) or turn; a checkpoint keeps its own")
     train_args = commands.choices["train"]
+    train_args.set_defaults(calibrated_base=False)
     train_args.add_argument("--mode", choices=("residual", "direct"), default="residual")
     train_args.add_argument("--steps", type=int, default=10_000_000, help="total control steps")
     train_args.add_argument("--n-steps", type=int, default=None,
@@ -515,9 +521,10 @@ def main(argv: list[str] | None = None) -> None:
     train_args.add_argument("--gamma", type=float, default=EGLI_HUTTER["gamma"],
                             help="discount of future rewards, between 0 and 1 "
                                  f"(default {EGLI_HUTTER['gamma']})")
-    train_args.add_argument("--lr", type=float, default=EGLI_HUTTER["learning_rate"],
-                            help="learning rate of this run, also when resuming (default "
-                                 f"{EGLI_HUTTER['learning_rate']})")
+    train_args.add_argument("--lr", type=float, default=None,
+                            help="learning rate of this run (default "
+                                 f"{EGLI_HUTTER['learning_rate']}); a resumed run keeps the rate "
+                                 "kept in its checkpoint unless given one")
     train_args.add_argument("--time-to-go", action="store_true",
                             help="add the time left to each event of the task's schedule to "
                                  "the observation")
@@ -561,12 +568,6 @@ def main(argv: list[str] | None = None) -> None:
                                  "instead of the one tuned to the nominal machine; it reads the "
                                  "simulator's truth, so it measures a ceiling for a calibrated "
                                  "controller; the scored baseline stays the nominal one")
-    train_args.add_argument("--calibrated-base", action="store_true",
-                            help="residual: add the policy's correction to the told base, told "
-                                 "instead the parameters a calibration routine estimates from "
-                                 "the sensed readings of scripted test moves run on the drawn "
-                                 "machine before the task; the scored baseline stays the nominal "
-                                 "one")
     train_args.add_argument("--fused-heading", action="store_true",
                             help="turn: build the heading estimate from the gyro, less its bias "
                                  "taken before the turn, and the swing angle sensor, instead of "

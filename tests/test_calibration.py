@@ -284,16 +284,18 @@ def test_the_calibrated_base_told_the_truth_scores_as_the_told_base(monkeypatch)
 
 @pytest.mark.train_extra
 @pytest.mark.parametrize("task", [[], ["--task", "turn"]])
-def test_train_refuses_the_calibrated_base_in_direct_mode_or_with_another_base(tmp_path, task):
+def test_train_refuses_the_calibrated_base_and_a_checkpoint_that_holds_it(tmp_path, task):
     from hma.train.__main__ import main
 
-    with pytest.raises(SystemExit, match="residual mode only"):
-        main(["train", "--out", str(tmp_path / "run"), *task, "--mode", "direct",
-              "--calibrated-base", "--smoke"])
-    for other in ("--told-base", "--centred-base"):
-        with pytest.raises(SystemExit, match="only one"):
-            main(["train", "--out", str(tmp_path / "run"), *task, "--calibrated-base", other,
-                  "--smoke"])
+    run = tmp_path / "run"
+    with pytest.raises(SystemExit) as refused:
+        main(["train", "--out", str(run), *task, "--calibrated-base", "--smoke"])
+    assert refused.value.code == 2
+    (run / "checkpoint").mkdir(parents=True)
+    config = {"task": task[-1] if task else "prop", "mode": "residual", "calibrated_base": True}
+    (run / "checkpoint" / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(SystemExit, match="holds the calibrated base"):
+        main(["train", "--out", str(run), "--resume", "--smoke"])
 
 
 def test_the_estimate_tells_a_machine_the_told_base_can_run(recovered):

@@ -12,7 +12,7 @@ def saved_rates(checkpoint):
 
 
 @pytest.mark.train_extra
-def test_a_new_run_trains_at_its_rate_and_a_resumed_run_at_the_rate_it_is_given(tmp_path):
+def test_a_resumed_run_trains_at_the_rate_it_is_given_or_else_the_rate_it_kept(tmp_path):
     from hma.train.__main__ import main
 
     run, rollout = tmp_path / "run", ["--procs", "1", "--machines", "1", "--batch", "70"]
@@ -20,11 +20,16 @@ def test_a_new_run_trains_at_its_rate_and_a_resumed_run_at_the_rate_it_is_given(
     checkpoint = run / "checkpoint"
     assert saved_rates(checkpoint) == (0.0005, {0.0005})
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
-    assert "lr" not in config
+    assert config["lr"] == 0.0005
     main(["train", "--out", str(run), "--resume", "--steps", "700", "--lr", "0.0002", *rollout])
-    assert json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))["timesteps"] == 700
+    config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
+    assert (config["timesteps"], config["lr"]) == (700, 0.0002)
     assert saved_rates(checkpoint) == (0.0002, {0.0002})
     main(["train", "--out", str(run), "--resume", "--steps", "1050", *rollout])
+    assert saved_rates(checkpoint) == (0.0002, {0.0002})
+    del config["lr"]
+    (checkpoint / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    main(["train", "--out", str(run), "--resume", "--steps", "1400", *rollout])
     assert saved_rates(checkpoint) == (0.001, {0.001})
 
 
