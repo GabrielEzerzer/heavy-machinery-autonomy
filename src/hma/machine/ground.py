@@ -433,10 +433,10 @@ def stand(model: mujoco.MjModel, data: mujoco.MjData, index: int, seed: int, x: 
     key = model.key(HOME_KEY).id
     for attempt in range(DRAWS):
         data.qpos[own] = start
-        ground = draw_ground(seed, attempt)
         try:
+            ground = draw_ground(seed, attempt)
             apply_ground(model, index, ground)
-        except ValueError:
+        except (ValueError, RuntimeError):
             continue
         for q, n in ((load, 7), (ring, 3)):
             data.qpos[q:q + n] = model.key_qpos[key, q:q + n]

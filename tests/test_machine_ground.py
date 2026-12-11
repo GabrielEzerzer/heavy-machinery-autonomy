@@ -690,6 +690,26 @@ def test_a_refused_draw_leaves_no_drift_for_the_next_draw_to_start_from():
     assert np.abs(data.qpos[joints] - HOME_POSE).max() < 1e-2
 
 
+
+def test_a_ground_draw_that_does_not_fit_the_field_counts_as_a_failed_attempt(monkeypatch):
+    from hma.machine import ground as ground_module
+
+    draw, failed, drawn = ground_module.draw_ground, [], []
+
+    def first_does_not_fit(seed, attempt=0):
+        if attempt == 0:
+            failed.append(seed)
+            raise RuntimeError("a drawn feature does not fit in the field")
+        drawn.append(draw(seed, attempt))
+        return drawn[-1]
+
+    model = load_scene(1)
+    data = mujoco.MjData(model)
+    mujoco.mj_resetDataKeyframe(model, data, model.key(HOME_KEY).id)
+    monkeypatch.setattr(ground_module, "draw_ground", first_does_not_fit)
+    assert stand(model, data, 0, 425) is drawn[-1]
+    assert failed == [425]
+
 def test_restoring_the_integration_state_repeats_bit_for_bit():
     model, data = machine(draw_ground(4))
     data.ctrl[travel(model)] = [TRAVEL_SPEED, 0.3]
