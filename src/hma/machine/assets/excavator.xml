@@ -1,8 +1,7 @@
 <mujoco model="excavator_12t">
   <compiler angle="radian" discardvisual="false" />
   <asset>
-    <texture name="zx120" type="2d" file="zx120.png" />
-    <material name="paint" texture="zx120" specular="0.3" shininess="0.35" />
+    <material name="paint" rgba="0.8 0.81 0.83 1" specular="0.3" shininess="0.35" />
     <material name="steel" rgba="0.78 0.8 0.82 1" specular="0.9" shininess="0.9" reflectance="0.15" />
     <mesh name="crawler" file="crawler.obj" inertia="convex" />
     <mesh name="body" file="body.obj" inertia="convex" />

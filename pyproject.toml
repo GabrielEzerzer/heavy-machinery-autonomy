@@ -21,6 +21,7 @@ dependencies = [
 train = [
     "gymnasium>=1.0",
     "stable-baselines3>=2.9",
+    "torch>=2.8",
 ]
 dev = [
     "pytest>=8.0",
