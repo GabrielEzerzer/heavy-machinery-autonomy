@@ -1,5 +1,5 @@
 """Rebuild the machine assets from a checkout of github.com/pwri-opera/zx120_ros.
-Reads the URDF, COLLADA meshes and texture; writes OBJ meshes, a PNG texture and excavator.xml.
+Reads the URDF and COLLADA meshes; writes OBJ meshes and excavator.xml.
 Usage: python -I -m hma.machine.convert <path to zx120_ros checkout>"""
 
 from __future__ import annotations
@@ -12,8 +12,6 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
-
-from hma.machine.render import write_png
 
 ASSETS = Path(__file__).parent / "assets"
 DAE_NS = {"c": "http://www.collada.org/2005/11/COLLADASchema"}
@@ -40,9 +38,7 @@ CYLINDERS = {
 }
 LINKAGE = {"side_link": ("zx120-p1.dae", (0.25, -0.42), 0.0455),
            "bucket_link": ("zx120-p2.dae", (0.41, 0.23), 0.065)}
-TEXTURE = "zx120.png"
-TEXTURE_SIZE = 1024
-PAINT = {"specular": "0.3", "shininess": "0.35"}
+PAINT = {"rgba": "0.8 0.81 0.83 1", "specular": "0.3", "shininess": "0.35"}
 STEEL = {"rgba": "0.78 0.8 0.82 1", "specular": "0.9", "shininess": "0.9", "reflectance": "0.15"}
 COUNTERWEIGHT_DEPTH = 0.6
 COUNTERWEIGHT_HEIGHT = 1.0
@@ -52,11 +48,10 @@ COUNTERWEIGHT_HEIGHT = 1.0
 class Mesh:
     verts: np.ndarray
     normals: np.ndarray
-    uvs: np.ndarray
     corners: np.ndarray
 
     def transformed(self, rot: np.ndarray, shift: np.ndarray) -> Mesh:
-        return Mesh(self.verts @ rot.T + shift, self.normals @ rot.T, self.uvs, self.corners)
+        return Mesh(self.verts @ rot.T + shift, self.normals @ rot.T, self.corners)
 
 
 def rpy_matrix(rpy: tuple[float, float, float]) -> np.ndarray:
@@ -85,8 +80,8 @@ def read_dae(path: Path) -> Mesh:
         raise ValueError(f"{path.name}: unsupported up axis {up}")
     sources = {s.get("id"): s for s in root.iter(f"{{{DAE_NS['c']}}}source")}
     geometries = {g.get("id"): g for g in root.iter(f"{{{DAE_NS['c']}}}geometry")}
-    parts: dict[str, list[np.ndarray]] = {"v": [], "n": [], "t": [], "c": []}
-    count = np.zeros(3, int)
+    parts: dict[str, list[np.ndarray]] = {"v": [], "n": [], "c": []}
+    count = np.zeros(2, int)
 
     def floats(source_id: str, width: int) -> np.ndarray:
         src = sources[source_id.lstrip("#")]
@@ -106,30 +101,28 @@ def read_dae(path: Path) -> Mesh:
             vin = mesh.find("c:vertices/c:input[@semantic='POSITION']", DAE_NS)
             pos = floats(vin.get("source"), 3)
             pos = (np.c_[pos, np.ones(len(pos))] @ world.T)[:, :3] * scale
-            normals = uvs = None
+            normals = None
             for tri in mesh.findall("c:triangles", DAE_NS):
                 inputs = {i.get("semantic"): i for i in tri.findall("c:input", DAE_NS)}
-                if not {"VERTEX", "NORMAL", "TEXCOORD"} <= inputs.keys():
-                    raise ValueError(f"{path.name}: triangles need positions, normals and UVs")
+                if not {"VERTEX", "NORMAL"} <= inputs.keys():
+                    raise ValueError(f"{path.name}: triangles need positions and normals")
                 if normals is None:
                     normals = floats(inputs["NORMAL"].get("source"), 3) @ normal_map.T
                     normals /= np.linalg.norm(normals, axis=1, keepdims=True)
-                    uvs = floats(inputs["TEXCOORD"].get("source"), 2)
                 stride = max(int(i.get("offset")) for i in inputs.values()) + 1
                 idx = np.array(tri.find("c:p", DAE_NS).text.split(), int).reshape(-1, stride)
-                offsets = [int(inputs[s].get("offset")) for s in ("VERTEX", "NORMAL", "TEXCOORD")]
-                parts["c"].append(idx[:, offsets].reshape(-1, 3, 3) + count)
+                offsets = [int(inputs[s].get("offset")) for s in ("VERTEX", "NORMAL")]
+                parts["c"].append(idx[:, offsets].reshape(-1, 3, 2) + count)
             parts["v"].append(pos)
             parts["n"].append(normals)
-            parts["t"].append(uvs)
-            count = count + [len(pos), len(normals), len(uvs)]
+            count = count + [len(pos), len(normals)]
         for child in node.findall("c:node", DAE_NS):
             visit(child, world)
 
     for scene in root.iter(f"{{{DAE_NS['c']}}}visual_scene"):
         for node in scene.findall("c:node", DAE_NS):
             visit(node, np.eye(4))
-    return Mesh(*(np.vstack(parts[k]) for k in ("v", "n", "t", "c")))
+    return Mesh(*(np.vstack(parts[k]) for k in ("v", "n", "c")))
 
 
 def write_obj(path: Path, mesh: Mesh) -> None:
@@ -140,10 +133,9 @@ def write_obj(path: Path, mesh: Mesh) -> None:
         number[v] = index.setdefault(tuple(points[v]), len(index) + 1)
     lines = ["# converted from COLLADA"]
     lines += [f"v {x:.9g} {y:.9g} {z:.9g}" for x, y, z in index]
-    lines += [f"vt {u:.6f} {v:.6f}" for u, v in mesh.uvs]
     lines += [f"vn {x:.5f} {y:.5f} {z:.5f}" for x, y, z in mesh.normals]
     for tri in mesh.corners:
-        lines.append("f " + " ".join(f"{number[v]}/{t + 1}/{n + 1}" for v, n, t in tri))
+        lines.append("f " + " ".join(f"{number[v]}//{n + 1}" for v, n in tri))
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
@@ -239,8 +231,7 @@ def build_mjcf(urdf: ET.Element, meshes: dict[str, Mesh], parts: list[str]) -> E
     root = ET.Element("mujoco", model="excavator_12t")
     ET.SubElement(root, "compiler", angle="radian", discardvisual="false")
     asset = ET.SubElement(root, "asset")
-    ET.SubElement(asset, "texture", name="zx120", type="2d", file=TEXTURE)
-    ET.SubElement(asset, "material", name="paint", texture="zx120", **PAINT)
+    ET.SubElement(asset, "material", name="paint", **PAINT)
     ET.SubElement(asset, "material", name="steel", **STEEL)
     for _, mesh in LINKS.values():
         ET.SubElement(asset, "mesh", name=mesh, file=f"{mesh}.obj", inertia="convex")
@@ -292,17 +283,6 @@ def cutting_edge_ends(bucket: np.ndarray, tip: np.ndarray) -> tuple[np.ndarray, 
     return (tip + [0.0, near_edge[:, 1].min(), 0.0], tip + [0.0, near_edge[:, 1].max(), 0.0])
 
 
-def write_texture(source: Path, target: Path) -> None:
-    spec = mujoco.MjSpec()
-    spec.add_texture(name="t", type=mujoco.mjtTexture.mjTEXTURE_2D, file=str(source))
-    model = spec.compile()
-    h, w, c = int(model.tex_height[0]), int(model.tex_width[0]), int(model.tex_nchannel[0])
-    k = h // TEXTURE_SIZE
-    pixels = model.tex_data.reshape(h, w, c)[:, :, :3].astype(float)
-    small = pixels.reshape(TEXTURE_SIZE, k, w // k, k, 3).mean(axis=(1, 3))
-    write_png(target, np.round(small).astype(np.uint8))
-
-
 def convert(source: Path) -> None:
     desc = source / "zx120_description"
     urdf = ET.parse(desc / "urdf" / "zx120.urdf").getroot()
@@ -313,7 +293,6 @@ def convert(source: Path) -> None:
         write_obj(ASSETS / f"{LINKS[link][1]}.obj", mesh)
     for name, mesh in parts.items():
         write_obj(ASSETS / f"{name}.obj", mesh)
-    write_texture(desc / "meshes" / TEXTURE, ASSETS / TEXTURE)
     tree = ET.ElementTree(build_mjcf(urdf, meshes, list(parts)))
     ET.indent(tree)
     tree.write(ASSETS / "excavator.xml", encoding="unicode")

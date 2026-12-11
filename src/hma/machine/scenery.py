@@ -19,8 +19,6 @@ GRID_DARK = (0.33, 0.34, 0.36)
 GRID_SQUARE = 1.0
 GRID_TILE = 2.0 * GRID_SQUARE
 GRID_PIXELS = 256
-MACHINE_GREY = (0.80, 0.81, 0.83, 1.0)
-PAINT = "paint"
 GROUND_SHAPE = "ground_shape"
 PLAIN_LINKS = ("base", "upper")
 PLAIN_CELL = 0.05
@@ -55,16 +53,6 @@ def plain_mesh(link: str) -> tuple[tuple[float, ...], tuple[int, ...]]:
 
 
 def plain_look(scene: mujoco.MjSpec) -> None:
-    rgb = mujoco.mjtTextureRole.mjTEXROLE_RGB
-    used = set()
-    for material in scene.materials:
-        if material.name.split("/")[-1] == PAINT:
-            used.add(material.textures[rgb])
-            material.textures[rgb] = ""
-            material.rgba = list(MACHINE_GREY)
-    for texture in scene.textures:
-        if texture.name in used:
-            scene.delete(texture)
     detailed = {mesh: link for link, mesh in LINK_MESH.items() if link in PLAIN_LINKS}
     for geom in list(scene.geoms):
         link = detailed.get(geom.meshname.split("/")[-1])
