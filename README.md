@@ -14,7 +14,7 @@ The machine model is a hydraulic one, not a robot arm with torque motors. The co
 
 I trained PPO controllers on top of a scripted baseline, one per task. On 500 held-out machines they got propping to 87.2% and turning to 73.0%, where the baseline passes 6.0% and 3.0%. Better, but a long way from reliable.
 
-The failures gathered on particular machines: for propping, those with long valve delays; for turning, those with long valve delays or high sensor latency. That made me wonder whether the problem was control at all, or just not knowing the machine. To check, I gave a base controller the drawn machine's true parameters, something no real controller gets. On its own, with no learning, it passed 93.4% of propping and 97.3% of turning development seeds.
+The failures gathered on particular machines: for propping, those with long valve delays; for turning, those with long valve delays or high sensor latency, on both the development and the held-out seeds. That made me wonder whether the problem was control at all, or just not knowing the machine. To check, I gave a base controller the drawn machine's true parameters, something no real controller gets. On its own, with no learning, it passed 93.4% of propping and 97.3% of turning development seeds.
 
 So the last piece is a calibration routine. Before the task, the machine runs 28 scripted test moves on a level pad, and an estimator works out its delays, dead zones, valve sizes, sensor latency, pressure offsets and track dead bands from its own sensor readings, nothing else. The base controller then runs on those estimates. For propping, a small trained correction on top still helps; for turning, both corrections I trained made it worse, so the calibrated base runs alone.
 
