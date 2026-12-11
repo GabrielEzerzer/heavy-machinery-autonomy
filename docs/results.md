@@ -2,7 +2,7 @@
 
 ## After calibration: seeds 20,000,500 to 20,000,999
 
-Four controllers were chosen on the 1024 development seeds from 10,000,000 of `machines` and then scored once each on the 500 held-out seeds from 20,000,500, the first seeds no earlier score had used: propping and turning after calibration, and the best propping and turning controllers without it. Every seed draws its own task and its own machine. The baseline is the scripted tracker with no stability aid, on the same seeds. A pass is the task's whole pass rule, unchanged, which includes setting the front down slower than 0.3 m/s. The calibration routine and its time come before the task and are not counted in it (see *Training option: calibrated base* under Propping environment).
+Four controllers were chosen on the 1024 development seeds from 10,000,000 of `machines` and then scored once each on the 500 held-out seeds from 20,000,500, the first seeds no earlier score had used: propping and turning after calibration, and the best propping and turning controllers without it. Every seed draws its own task and its own machine. The baseline is the scripted tracker with no stability aid, on the same seeds. A pass is the task's whole pass rule, unchanged, which includes setting the front down slower than 0.3 m/s. The calibration routine and its time come before the task and are not counted in it (see *Calibrated base* under Propping environment).
 
 | Task | Controller | Baseline pass | Controller pass | 95% interval | Passes gained and lost against the baseline | On the development seeds |
 |---|---|---|---|---|---|---|
