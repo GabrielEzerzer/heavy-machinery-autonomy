@@ -31,7 +31,7 @@ CARD = (("avg valve delay", "delay", 1000.0, " ms"), ("avg valve lag", "lag", 10
 LINES = (("commanded", (1.0, 1.0, 1.0)), ("measured tilt", (1.0, 0.55, 0.1)),
          ("", (1.0, 1.0, 1.0)), ("measured heading", (0.2, 0.9, 0.5)))
 PLAN_WRAP, RESULT_WRAP = 24, 30
-FIGURES = ((0.31, 0.012, 0.42, 0.31), (0.30, 0.50, 0.32, 0.485))
+FIGURES = ((0.33, 0.012, 0.30, 0.31), (0.30, 0.50, 0.32, 0.485))
 
 
 @dataclass(frozen=True)
