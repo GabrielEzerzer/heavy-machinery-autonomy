@@ -2,7 +2,7 @@
 
 Can one controller run an excavator it has never seen? I built a simulated 12-tonne hydraulic excavator where every run draws a different machine: slower or faster valves, worn pumps, slack in the joints, different weights, late and noisy sensors. It has to prop itself up on its bucket, and turn its tracks to a new heading while it's up there, on all of them without retuning.
 
-Learning alone got most of the way. What closed the gap was letting the machine measure itself first.
+Learning alone got most of the way. What closed the gap was letting the machine measure itself first. The project is finished.
 
 <img src="docs/demo.gif" width="800" alt="Four copies of the same drawn excavator propping on its bucket, each run by a different controller, with a plot of commanded and measured tilt beside each: the baseline and the controller after 0.4M steps of training lift late and fail, the controller after 6.7M steps overshoots and fails, and the controller after calibration follows the command and passes">
 
@@ -12,7 +12,7 @@ One machine with slow valves, four controllers: the scripted baseline, two train
 
 500 held-out machines (seeds 20,000,500 to 20,000,999), scored once after everything was tuned on development seeds.
 
-| Task | Baseline | Trained | Calibrated | 95% interval |
+| Task | Baseline | Trained | Calibrated | Calibrated, 95% interval |
 |---|---|---|---|---|
 | Prop | 6.0% | 87.2% | **97.0%** | 95.1 to 98.2% |
 | Turn | 3.0% | 73.0% | **96.2%** | 94.1 to 97.6% |
@@ -51,6 +51,6 @@ The demo opens a viewer and runs the arm through its range. `--smoke` runs in se
 
 *Know the machine first: calibrating a simulated hydraulic excavator before learning to prop and turn on its bucket* (2026). [doi:10.5281/zenodo.25092020](https://doi.org/10.5281/zenodo.25092020)
 
-The code is under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). The machine model is converted from [pwri-opera/zx120_ros](https://github.com/pwri-opera/zx120_ros) under Apache-2.0; its [notice](src/hma/machine/assets/NOTICE) lists the changes.
+The code is under the [PolyForm Noncommercial License 1.0.0](LICENSE.md): you may read, run and change it for noncommercial purposes. Third-party files keep their own licences and are credited where they are added. The machine model is converted from [pwri-opera/zx120_ros](https://github.com/pwri-opera/zx120_ros) under Apache-2.0; its [notice](src/hma/machine/assets/NOTICE) lists the changes.
 
 Required Notice: Copyright 2026 Gabriel Ezerzer
