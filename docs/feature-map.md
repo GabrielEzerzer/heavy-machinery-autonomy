@@ -1,6 +1,6 @@
 # Feature map
 
-The project has stopped. Statuses are as they stood then: anything "In progress" or "Planned" will not be finished.
+This table records the end of V1. Entries marked "In progress" or "Planned" were left unfinished. [V2 has its own goals](../design/direction.md).
 
 A feature is **done** when it runs from a clean checkout and its checks pass.
 
