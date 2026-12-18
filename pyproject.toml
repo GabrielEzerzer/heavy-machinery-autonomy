@@ -18,6 +18,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+gpu = [
+    "mujoco-warp==4.0.1",
+    "warp-lang==1.20.1",
+]
 train = [
     "gymnasium>=1.0",
     "stable-baselines3>=2.9",
