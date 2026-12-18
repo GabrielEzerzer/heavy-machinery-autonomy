@@ -1,0 +1,211 @@
+"""Interactive playback of a fixed-step MuJoCo world."""
+
+import time
+
+import glfw
+import mujoco as mj
+
+_SPEEDS = (0.125, 0.25, 0.5, 1, 2, 4)
+_PANEL = (0.09, 0.11, 0.14)
+
+
+def _home():
+    camera = mj.MjvCamera()
+    camera.lookat[:] = (0, 0, 0.55)
+    camera.distance, camera.azimuth, camera.elevation = 7, 118, -27
+    return camera
+
+
+class _Viewer:
+    def __init__(self, world):
+        self.world = world
+        self.camera = _home()
+        self.playing = self.help = False
+        self.speed = _SPEEDS.index(1)
+        self.last = None
+        self.fraction = 0.0
+        self.drag = None
+        self.rects = []
+
+    def advance(self, now):
+        if self.playing and self.last is not None:
+            elapsed = min(now - self.last, 0.1)
+            self.fraction += elapsed * _SPEEDS[self.speed] / self.world.model.opt.timestep
+            count = int(self.fraction + 1e-9)
+            if count:
+                self.world.step(count)
+                self.fraction -= count
+        self.last = now
+
+    def command(self, key):
+        if key == glfw.KEY_SPACE:
+            self.playing = not self.playing
+        elif key == glfw.KEY_RIGHT:
+            self.playing = False
+            self.world.step()
+        elif key == glfw.KEY_R:
+            self.playing = False
+            self.world.reset()
+        elif key in (glfw.KEY_MINUS, glfw.KEY_KP_SUBTRACT):
+            self.speed = max(0, self.speed - 1)
+        elif key in (glfw.KEY_EQUAL, glfw.KEY_KP_ADD):
+            self.speed = min(len(_SPEEDS) - 1, self.speed + 1)
+        elif key == glfw.KEY_HOME:
+            self.camera = _home()
+            return
+        elif key == glfw.KEY_F1:
+            self.help = not self.help
+            return
+        else:
+            return
+        self.last = None
+        self.fraction = 0.0
+
+    def key(self, window, key, scancode, action, mods):
+        if action == glfw.PRESS:
+            if key == glfw.KEY_ESCAPE:
+                glfw.set_window_should_close(window, True)
+            else:
+                self.command(key)
+
+    def hit(self, window):
+        x, y = glfw.get_cursor_pos(window)
+        w, h = glfw.get_window_size(window)
+        width, height = glfw.get_framebuffer_size(window)
+        if w and h:
+            x, y = x * width / w, (h - y) * height / h
+            for key, rect, _ in self.rects:
+                if 0 <= x - rect.left < rect.width and 0 <= y - rect.bottom < rect.height:
+                    return key
+        return None
+
+    def mouse(self, window, button, action, mods):
+        if action == glfw.RELEASE:
+            self.drag = None
+            return
+        if button == glfw.MOUSE_BUTTON_LEFT:
+            key = self.hit(window)
+            if key is not None:
+                self.command(key)
+                return
+            motion = mj.mjtMouse.mjMOUSE_ROTATE_V
+        elif button in (glfw.MOUSE_BUTTON_RIGHT, glfw.MOUSE_BUTTON_MIDDLE):
+            motion = mj.mjtMouse.mjMOUSE_MOVE_V
+        else:
+            return
+        self.drag = motion, *glfw.get_cursor_pos(window)
+
+    def move(self, window, x, y):
+        if self.drag:
+            motion, x0, y0 = self.drag
+            height = max(1, glfw.get_window_size(window)[1])
+            self.drag = motion, x, y
+            mj.mjv_moveCamera(
+                self.world.model, motion, (x - x0) / height, (y - y0) / height, self.camera
+            )
+            self.camera.elevation = min(-5, self.camera.elevation)
+            self.camera.lookat[2] = max(0, self.camera.lookat[2])
+
+    def scroll(self, window, dx, dy):
+        mj.mjv_moveCamera(self.world.model, mj.mjtMouse.mjMOUSE_ZOOM, 0, 0.04 * dy, self.camera)
+        self.camera.distance = min(25, max(0.25, self.camera.distance))
+
+    def toolbar(self, window, viewport, context):
+        state = "Playing" if self.playing else "Paused"
+        controls = (
+            (glfw.KEY_UNKNOWN, 176, f"{state}   {self.world.data.time:.3f} s"),
+            (glfw.KEY_SPACE, 72, "Pause" if self.playing else "Play"),
+            (glfw.KEY_RIGHT, 60, "Step"),
+            (glfw.KEY_R, 64, "Reset"),
+            (glfw.KEY_MINUS, 36, "-"),
+            (glfw.KEY_UNKNOWN, 60, f"{_SPEEDS[self.speed]}x"),
+            (glfw.KEY_EQUAL, 36, "+"),
+            (glfw.KEY_HOME, 64, "Home"),
+            (glfw.KEY_F1, 56, "Keys"),
+        )
+        width = sum(size for _, size, _ in controls)
+        scale = min(
+            glfw.get_window_content_scale(window)[0],
+            viewport.width / (width + 16),
+            viewport.height / 320,
+        )
+        font = 50 * max(2, min(6, int(2 * scale)))
+        if font != context.fontScale:
+            mj.mjr_changeFont(font, context)
+        left = (viewport.width - round(width * scale)) // 2
+        bottom, height = round(16 * scale), round(36 * scale)
+        mj.mjr_rectangle(mj.MjrRect(left, bottom, round(width * scale), height), *_PANEL, 1)
+        self.rects.clear()
+        offset = 0
+        for key, size, label in controls:
+            start = left + round(offset * scale)
+            offset += size
+            rect = mj.MjrRect(start, bottom, left + round(offset * scale) - start - 1, height)
+            self.rects.append((key, rect, label))
+        hover = self.hit(window)
+        for key, rect, label in self.rects:
+            color = _PANEL
+            if key != glfw.KEY_UNKNOWN:
+                color = (0.23, 0.29, 0.35) if key == hover else (0.15, 0.18, 0.22)
+                if key == glfw.KEY_SPACE:
+                    color = (0.06, 0.47, 0.37) if key == hover else (0.04, 0.38, 0.3)
+            mj.mjr_label(rect, mj.mjtFont.mjFONT_NORMAL, label, *color, 1, 1, 1, 1, context)
+        if self.help:
+            mj.mjr_overlay(
+                mj.mjtFont.mjFONT_NORMAL,
+                mj.mjtGridPos.mjGRID_TOPLEFT,
+                viewport,
+                "Space\nRight arrow\nR\n- / +\nHome\nLeft drag\nRight drag\nWheel\nF1\nEsc",
+                "Play / pause\nStep\nReset\nSpeed\nCamera home\nOrbit\nPan\nZoom\nKeys\nClose",
+                context,
+            )
+
+
+def run(world) -> None:
+    if not glfw.init():
+        raise RuntimeError("Could not initialise GLFW")
+    try:
+        glfw.window_hint(glfw.SAMPLES, 4)
+        window = glfw.create_window(1280, 800, "HMA World", None, None)
+        if not window:
+            raise RuntimeError("Could not open the MuJoCo viewer")
+        glfw.set_window_size_limits(window, 640, 360, glfw.DONT_CARE, glfw.DONT_CARE)
+        glfw.make_context_current(window)
+        glfw.swap_interval(1)
+        viewer = _Viewer(world)
+        glfw.set_key_callback(window, viewer.key)
+        glfw.set_mouse_button_callback(window, viewer.mouse)
+        glfw.set_cursor_pos_callback(window, viewer.move)
+        glfw.set_scroll_callback(window, viewer.scroll)
+        scene = mj.MjvScene(world.model, maxgeom=world.model.ngeom + 100)
+        options = mj.MjvOption()
+        context = mj.MjrContext(world.model, mj.mjtFontScale.mjFONTSCALE_100)
+        try:
+            while not glfw.window_should_close(window):
+                width, height = glfw.get_framebuffer_size(window)
+                if not width or not height or glfw.get_window_attrib(window, glfw.ICONIFIED):
+                    viewer.last = None
+                    glfw.wait_events()
+                    continue
+                viewer.advance(time.monotonic())
+                viewport = mj.MjrRect(0, 0, width, height)
+                mj.mjv_updateScene(
+                    world.model,
+                    world.data,
+                    options,
+                    None,
+                    viewer.camera,
+                    mj.mjtCatBit.mjCAT_ALL,
+                    scene,
+                )
+                mj.mjr_render(viewport, scene, context)
+                viewer.toolbar(window, viewport, context)
+                glfw.swap_buffers(window)
+                if viewer.playing:
+                    glfw.poll_events()
+                else:
+                    glfw.wait_events()
+        finally:
+            context.free()
+    finally:
+        glfw.terminate()
