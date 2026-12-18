@@ -187,7 +187,7 @@ def run(world) -> None:
                     viewer.last = None
                     glfw.wait_events()
                     continue
-                viewer.advance(time.monotonic())
+                viewer.advance(time.perf_counter())
                 viewport = mj.MjrRect(0, 0, width, height)
                 mj.mjv_updateScene(
                     world.model,

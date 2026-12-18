@@ -25,7 +25,7 @@ def test_empty_is_only_a_ground_plane(device):
     assert m.nbody == 1 and m.ngeom == 1 and m.nv == 0
     ground = m.geom("ground")
     assert ground.type[0] == mujoco.mjtGeom.mjGEOM_PLANE
-    np.testing.assert_array_equal(ground.pos, [0, 0, 0])
+    np.testing.assert_array_equal(ground.pos, [0.5, 0.5, 0])
     np.testing.assert_array_equal(ground.quat, [1, 0, 0, 0])
     world.step()
     world.step(7)

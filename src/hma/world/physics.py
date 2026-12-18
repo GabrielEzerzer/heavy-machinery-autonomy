@@ -68,7 +68,7 @@ def _model(scene: str) -> mujoco.MjModel:
       <worldbody>
         <light type="directional" pos="-3 -4 6" dir="3 4 -6" diffuse=".55 .54 .52"
                castshadow="true"/>
-        <geom name="ground" type="plane" size="0 0 .1" material="floor" condim="1"/>
+        <geom name="ground" type="plane" pos=".5 .5 0" size="0 0 .1" material="floor" condim="1"/>
         {bodies}
       </worldbody>
       <keyframe><key {velocity}/></keyframe>
