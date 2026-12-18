@@ -1,6 +1,6 @@
 # V2 simulation environment
 
-Open an empty ground plane or load one of three small scenes to check motion and contact. The excavator in the [V1 demo](../README.md) runs separately.
+Open an empty ground plane or load one of three small scenes to check motion and contact. The excavator in the [V1 demo](../README.md) runs separately. The [V2 geometry specification](excavator-geometry.md) compares its parts with the ZX120 drawings.
 
 ## Run
 
