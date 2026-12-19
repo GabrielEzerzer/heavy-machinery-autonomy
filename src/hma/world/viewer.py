@@ -170,6 +170,44 @@ class _Viewer:
             mj.mjr_label(rect, mj.mjtFont.mjFONT_NORMAL, label, *color, 1, 1, 1, 1, context)
 
 
+class _Cycle(_Viewer):
+    def home(self):
+        camera = mj.MjvCamera()
+        camera.lookat[:] = (3.0, 1.3, 1.9)
+        camera.distance, camera.azimuth, camera.elevation = 11, 135, -18
+        return camera
+
+    def advance(self, now):
+        super().advance(now)
+        if self.world.finished:
+            self.playing = False
+
+    def command(self, key):
+        if key == glfw.KEY_SPACE and self.world.finished:
+            self.world.reset()
+        super().command(key)
+
+    def toolbar(self, window, viewport, context):
+        from hma.world.cycle import NEAR_LIFT_KG, command
+
+        super().toolbar(window, viewport, context)
+        if self.help:
+            return
+        d = self.world.data
+        phase = command(d.time)[0]
+        source = "Replay" if self.world.trace is not None else self.world.device
+        load = "Overload" if self.world.payload == NEAR_LIFT_KG else "Retained load"
+        mj.mjr_overlay(
+            mj.mjtFont.mjFONT_NORMAL,
+            mj.mjtGridPos.mjGRID_TOPLEFT,
+            viewport,
+            f"ZX120    {source}\n{load}\nBase speed\nSwing\nTip height",
+            f"{phase}\n{self.world.payload} kg\n{np.linalg.norm(d.qvel[:3]):.2f} m/s\n"
+            f"{np.degrees(d.qpos[7]):.1f} deg\n{d.site('bucket_tip').xpos[2]:.2f} m",
+            context,
+        )
+
+
 class _Support(_Viewer):
     def home(self):
         camera = mj.MjvCamera()
@@ -328,6 +366,8 @@ def run(world) -> None:
             viewer = _Inspector(world)
         elif world.scene == "support":
             viewer = _Support(world)
+        elif world.scene == "cycle":
+            viewer = _Cycle(world)
         else:
             viewer = _Viewer(world)
         glfw.set_key_callback(window, viewer.key)
@@ -354,7 +394,7 @@ def run(world) -> None:
                     mj.mjtCatBit.mjCAT_ALL,
                     scene,
                 )
-                if isinstance(viewer, (_Inspector, _Support)):
+                if isinstance(viewer, (_Inspector, _Support, _Cycle)):
                     lighting(scene)
                 if isinstance(viewer, _Inspector):
                     inset = round(
