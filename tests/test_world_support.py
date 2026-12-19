@@ -140,14 +140,23 @@ def _drop(device, side_reach, hz):
     return np.array(trajectory), penetration, loads
 
 
-@pytest.mark.parametrize("side_reach", [False, True])
-def test_drop_and_timestep_refinement(side_reach):
-    coarse, depth, loads = _drop("cpu", side_reach, 256)
-    fine, fine_depth, fine_loads = _drop("cpu", side_reach, 512)
+@pytest.fixture(scope="module", params=[False, True], ids=["ready", "side-reach"])
+def cpu_drops(request):
+    return request.param, {hz: _drop("cpu", request.param, hz) for hz in (256, 512)}
+
+
+def test_drop_and_timestep_refinement(cpu_drops):
+    _, drops = cpu_drops
+    coarse, depth, loads = drops[256]
+    fine, fine_depth, fine_loads = drops[512]
     assert abs(depth - fine_depth) < G * IMPACT / 256
     np.testing.assert_allclose(coarse[-2:], fine[-2:], atol=1e-4)
     np.testing.assert_allclose(loads, fine_loads, atol=FORCE_TOL)
-    if os.environ.get("HMA_TEST_CUDA") == "1":
-        for hz, cpu in ((256, coarse), (512, fine)):
-            gpu, _, _ = _drop("cuda:0", side_reach, hz)
-            np.testing.assert_allclose(gpu, cpu, atol=1e-4)
+
+
+@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+def test_cuda_matches_cpu_during_release(cpu_drops):
+    side_reach, drops = cpu_drops
+    for hz, (cpu, _, _) in drops.items():
+        gpu, _, _ = _drop("cuda:0", side_reach, hz)
+        np.testing.assert_allclose(gpu, cpu, atol=1e-4)

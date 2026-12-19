@@ -77,7 +77,9 @@ The [ZX120 specification, printed page 5](https://machineryline.info/img/pdf/2/0
 
 The [machine mass sources](machine.md#machine-on-the-ground) explain the proxy split and fluid estimates. The 9,500 kg basic machine leaves 280 kg after fitting the front equipment to reach 12,000 kg. This model allocates that allowance to fuel and an operator. Adding separate oil and coolant estimates would exceed the stated operating mass by 147 kg. The allocation and internal equipment locations remain uncertain.
 
-The model distributes mass over thin surfaces for the boom and arm, through the volume of the bucket plates and counterweight, and over simple shapes for internal equipment. It rotates each part's inertia into the base frame and combines them about the common centre of mass. Treating the counterweight as a thin shell instead shifts the whole machine's balance point about 15 mm rearward in Ready. No measured centre of mass or inertia was available.
+The model distributes mass over thin surfaces for the boom and arm, through the volume of the bucket plates and counterweight, and over simple shapes for internal equipment. It rotates each part's inertia into the base frame and combines them about the common centre of mass. No measured centre of mass or inertia was available.
+
+Two [sensitivity checks](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/151) illustrate the uncertainty in Ready. Treating the counterweight as a thin shell shifts the balance point about 15 mm rearward. Moving the pumps, tanks and batteries 200 mm toward the centre shifts it 10 mm left and transfers about 0.56 kN from the right track to the left. Neither experiment bounds the actual error.
 
 ## Inspect motion
 
