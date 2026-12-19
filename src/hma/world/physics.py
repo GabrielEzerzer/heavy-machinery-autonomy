@@ -43,11 +43,11 @@ _SCENES = {
 }
 
 
-def _model(scene: str) -> mujoco.MjModel:
+def scene_xml(scene: str) -> str:
     if scene not in _SCENES:
         raise ValueError(f"Unknown scene {scene!r}, expected one of {tuple(_SCENES)}")
     bodies, velocity = _SCENES[scene]
-    return mujoco.MjModel.from_xml_string(f"""
+    return f"""
     <mujoco>
       <option timestep="{1 / 256}" gravity="0 0 -9.81" cone="elliptic"/>
       <statistic center="0 0 .75" extent="4.7"/>
@@ -73,7 +73,7 @@ def _model(scene: str) -> mujoco.MjModel:
       </worldbody>
       <keyframe><key {velocity}/></keyframe>
     </mujoco>
-    """)
+    """
 
 
 class _Cuda:
@@ -128,7 +128,7 @@ class World:
     def __init__(self, scene: str = "empty", *, device: str = "cuda:0"):
         if device != "cpu" and not re.fullmatch(r"cuda:[0-9]+", device):
             raise ValueError("Expected cpu or cuda:<index>")
-        self.model = _model(scene)
+        self.model = mujoco.MjModel.from_xml_string(scene_xml(scene))
         self.data = mujoco.MjData(self.model)
         self._cuda = None if device == "cpu" else _Cuda(self.model, device)
         self.reset()

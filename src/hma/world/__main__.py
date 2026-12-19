@@ -1,4 +1,4 @@
-"""Open the V2 world or one of its physics checks."""
+"""Open the V2 world, inspect the excavator or run a physics check."""
 
 import argparse
 
@@ -7,15 +7,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m hma.world", description=__doc__)
     parser.add_argument(
         "--scene",
-        choices=("empty", "drop", "slide", "collision"),
+        choices=("empty", "drop", "slide", "collision", "excavator"),
         default="empty",
-        help="start on the empty ground plane or load a test scene",
+        help="excavator opens the stationary joint inspector",
     )
     parser.add_argument(
         "--device",
         choices=("cuda:0", "cpu"),
-        default="cuda:0",
-        help="use the first CUDA GPU (default, requires the gpu extra) or CPU reference physics",
+        help="dynamics backend (default cuda:0). The joint inspector uses native MuJoCo.",
     )
     args = parser.parse_args()
 
@@ -23,7 +22,14 @@ def main() -> None:
     from hma.world.viewer import run
 
     try:
-        world = World(args.scene, device=args.device)
+        if args.scene == "excavator":
+            from hma.world.excavator import Excavator
+
+            if args.device == "cuda:0":
+                parser.error("Excavator inspection has no dynamics. Omit --device.")
+            world = Excavator()
+        else:
+            world = World(args.scene, device=args.device or "cuda:0")
         run(world)
     except RuntimeError as error:
         parser.exit(1, f"{parser.prog}: {error}\n")

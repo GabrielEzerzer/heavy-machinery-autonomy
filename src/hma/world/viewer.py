@@ -1,9 +1,11 @@
 """Interactive playback of a fixed-step MuJoCo world."""
 
+import math
 import time
 
 import glfw
 import mujoco as mj
+import numpy as np
 
 _SPEEDS = (0.125, 0.25, 0.5, 1, 2, 4)
 _PANEL = (0.09, 0.11, 0.14)
@@ -19,6 +21,7 @@ def _home():
 class _Viewer:
     def __init__(self, world):
         self.world = world
+        self.options = mj.MjvOption()
         self.camera = _home()
         self.playing = self.help = False
         self.speed = _SPEEDS.index(1)
@@ -104,7 +107,9 @@ class _Viewer:
                 self.world.model, motion, (x - x0) / height, (y - y0) / height, self.camera
             )
             self.camera.elevation = min(-5, self.camera.elevation)
-            self.camera.lookat[2] = max(0, self.camera.lookat[2])
+            self.camera.lookat[2] = max(self.min_height, self.camera.lookat[2])
+
+    min_height = 0
 
     def scroll(self, window, dx, dy):
         mj.mjv_moveCamera(self.world.model, mj.mjtMouse.mjMOUSE_ZOOM, 0, 0.04 * dy, self.camera)
@@ -123,33 +128,7 @@ class _Viewer:
             (glfw.KEY_HOME, 64, "Home"),
             (glfw.KEY_F1, 56, "Keys"),
         )
-        width = sum(size for _, size, _ in controls)
-        scale = min(
-            glfw.get_window_content_scale(window)[0],
-            viewport.width / (width + 16),
-            viewport.height / 320,
-        )
-        font = 50 * max(2, min(6, int(2 * scale)))
-        if font != context.fontScale:
-            mj.mjr_changeFont(font, context)
-        left = (viewport.width - round(width * scale)) // 2
-        bottom, height = round(16 * scale), round(36 * scale)
-        mj.mjr_rectangle(mj.MjrRect(left, bottom, round(width * scale), height), *_PANEL, 1)
-        self.rects.clear()
-        offset = 0
-        for key, size, label in controls:
-            start = left + round(offset * scale)
-            offset += size
-            rect = mj.MjrRect(start, bottom, left + round(offset * scale) - start - 1, height)
-            self.rects.append((key, rect, label))
-        hover = self.hit(window)
-        for key, rect, label in self.rects:
-            color = _PANEL
-            if key != glfw.KEY_UNKNOWN:
-                color = (0.23, 0.29, 0.35) if key == hover else (0.15, 0.18, 0.22)
-                if key == glfw.KEY_SPACE:
-                    color = (0.06, 0.47, 0.37) if key == hover else (0.04, 0.38, 0.3)
-            mj.mjr_label(rect, mj.mjtFont.mjFONT_NORMAL, label, *color, 1, 1, 1, 1, context)
+        self.panel(window, viewport, context, controls)
         if self.help:
             mj.mjr_overlay(
                 mj.mjtFont.mjFONT_NORMAL,
@@ -159,6 +138,149 @@ class _Viewer:
                 "Play / pause\nStep\nReset\nSpeed\nCamera home\nOrbit\nPan\nZoom\nKeys\nClose",
                 context,
             )
+
+    def panel(self, window, viewport, context, *rows):
+        width = max(sum(size for _, size, _ in row) for row in rows)
+        scale = min(
+            glfw.get_window_content_scale(window)[0],
+            viewport.width / (width + 16),
+            viewport.height / 320,
+        )
+        font = 50 * max(2, min(6, int(2 * scale)))
+        if font != context.fontScale:
+            mj.mjr_changeFont(font, context)
+        self.rects.clear()
+        for i, controls in enumerate(rows):
+            span = round(sum(size for _, size, _ in controls) * scale)
+            left = (viewport.width - span) // 2
+            bottom, height = round((16 + 38 * i) * scale), round(36 * scale)
+            mj.mjr_rectangle(mj.MjrRect(left, bottom, span, height), *_PANEL, 1)
+            offset = 0
+            for key, size, label in controls:
+                start = left + round(offset * scale)
+                offset += size
+                rect = mj.MjrRect(start, bottom, left + round(offset * scale) - start - 1, height)
+                self.rects.append((key, rect, label))
+        hover = self.hit(window)
+        for key, rect, label in self.rects:
+            color = _PANEL
+            if key != glfw.KEY_UNKNOWN:
+                color = (0.23, 0.29, 0.35) if key == hover else (0.15, 0.18, 0.22)
+                if key == glfw.KEY_SPACE:
+                    color = (0.06, 0.47, 0.37) if key == hover else (0.04, 0.38, 0.3)
+            mj.mjr_label(rect, mj.mjtFont.mjFONT_NORMAL, label, *color, 1, 1, 1, 1, context)
+
+
+class _Inspector(_Viewer):
+    min_height = -6
+    pairs = (
+        (glfw.KEY_A, glfw.KEY_Q),
+        (glfw.KEY_S, glfw.KEY_W),
+        (glfw.KEY_D, glfw.KEY_E),
+        (glfw.KEY_G, glfw.KEY_T),
+    )
+
+    def __init__(self, world):
+        from hma.world.excavator import POSES
+
+        super().__init__(world)
+        self.poses = POSES
+        self.options.sitegroup[:] = 0
+        self.select("Ready")
+
+    def select(self, name):
+        if not self.world.pose(np.radians(self.poses[name])):
+            raise RuntimeError(f"Preset {name} has insufficient clearance")
+        self.grade()
+        self.label = name
+        self.frame()
+
+    def grade(self):
+        below = self.world.below_grade
+        self.options.geomgroup[2] = not below
+        self.options.geomgroup[4] = below
+
+    def frame(self):
+        data = self.world.data
+        points = np.vstack(
+            ([-2.2, -1.3, 0], [2.2, 1.3, 3.5], data.xpos, data.site("bucket_tip").xpos)
+        )
+        low, high = points.min(axis=0), points.max(axis=0)
+        self.camera.lookat[:] = (high + low) / 2
+        self.camera.lookat[2] -= 0.035 * (high[2] - low[2])
+        self.camera.distance = max(
+            10, (high[2] - low[2] + 1) * 1.65, np.linalg.norm((high - low)[:2]) * 1.28
+        )
+        self.camera.azimuth = math.degrees(data.qpos[0]) - (118 if self.label == "Ready" else 90)
+        self.camera.elevation = -16 if self.label == "Ready" else -7
+
+    def command(self, key):
+        if glfw.KEY_1 <= key < glfw.KEY_1 + len(self.poses):
+            self.select(tuple(self.poses)[key - glfw.KEY_1])
+        elif key == glfw.KEY_R:
+            self.select("Ready")
+        elif key == glfw.KEY_HOME:
+            self.frame()
+        elif key == glfw.KEY_F1:
+            self.help = not self.help
+        else:
+            for i, (minus, plus) in enumerate(self.pairs):
+                if key in (minus, plus):
+                    q = self.world.data.qpos.copy()
+                    q[i] += math.radians(1 if key == plus else -1)
+                    if i:
+                        q[i] = np.clip(q[i], *self.world.model.jnt_range[i])
+                    else:
+                        q[i] = math.remainder(q[i], math.tau)
+                    if self.world.pose(q):
+                        self.grade()
+                        self.label = "Manual"
+                    else:
+                        self.label = "Clearance limit"
+                    break
+
+    def key(self, window, key, scancode, action, mods):
+        if action == glfw.REPEAT and any(key in pair for pair in self.pairs):
+            self.command(key)
+        else:
+            super().key(window, key, scancode, action, mods)
+
+    def toolbar(self, window, viewport, context):
+        data = self.world.data
+        joints = []
+        for i, (minus, plus) in enumerate(self.pairs):
+            name = self.world.model.joint(i).name.title()
+            joints.extend(
+                (
+                    (minus, 28, "-"),
+                    (glfw.KEY_UNKNOWN, 94, f"{name} {math.degrees(data.qpos[i]):.0f}"),
+                    (plus, 28, "+"),
+                )
+            )
+        presets = [(glfw.KEY_1 + i, 78, f"{i + 1} {label}") for i, label in enumerate(self.poses)]
+        presets.extend(((glfw.KEY_HOME, 74, "Frame"), (glfw.KEY_F1, 58, "Keys")))
+        self.panel(window, viewport, context, joints, presets)
+        x, y, z = data.site("bucket_tip").xpos
+        left, right = (
+            f"ZX120    {self.label}\nTip radius\nTip height",
+            (f"Kinematics\n{math.hypot(x, y):.3f} m\n{z:+.3f} m"),
+        )
+        if not self.options.geomgroup[2]:
+            left += "\nBelow grade"
+            right += "\nGrid hidden"
+        if self.help:
+            left += "\nA/Q   S/W\nD/E   G/T\n1 to 6   R\nDrag L/R   Wheel\nHome   Esc"
+            right += "\nSwing   Boom\nArm   Bucket\nPoses   Reset\nOrbit/Pan   Zoom\nFrame   Close"
+        mj.mjr_overlay(
+            mj.mjtFont.mjFONT_NORMAL, mj.mjtGridPos.mjGRID_TOPLEFT, viewport, left, right, context
+        )
+
+
+def lighting(scene):
+    """Let the grid receive shadows without casting one onto itself."""
+    for geom in scene.geoms[: scene.ngeom]:
+        if geom.type == mj.mjtGeom.mjGEOM_PLANE:
+            geom.castshadow = 0
 
 
 def run(world) -> None:
@@ -172,13 +294,12 @@ def run(world) -> None:
         glfw.set_window_size_limits(window, 640, 360, glfw.DONT_CARE, glfw.DONT_CARE)
         glfw.make_context_current(window)
         glfw.swap_interval(1)
-        viewer = _Viewer(world)
+        viewer = _Inspector(world) if hasattr(world, "pose") else _Viewer(world)
         glfw.set_key_callback(window, viewer.key)
         glfw.set_mouse_button_callback(window, viewer.mouse)
         glfw.set_cursor_pos_callback(window, viewer.move)
         glfw.set_scroll_callback(window, viewer.scroll)
         scene = mj.MjvScene(world.model, maxgeom=world.model.ngeom + 100)
-        options = mj.MjvOption()
         context = mj.MjrContext(world.model, mj.mjtFontScale.mjFONTSCALE_100)
         try:
             while not glfw.window_should_close(window):
@@ -192,13 +313,22 @@ def run(world) -> None:
                 mj.mjv_updateScene(
                     world.model,
                     world.data,
-                    options,
+                    viewer.options,
                     None,
                     viewer.camera,
                     mj.mjtCatBit.mjCAT_ALL,
                     scene,
                 )
-                mj.mjr_render(viewport, scene, context)
+                if isinstance(viewer, _Inspector):
+                    lighting(scene)
+                    inset = round(
+                        100
+                        * min(glfw.get_window_content_scale(window)[0], width / 616, height / 320)
+                    )
+                    mj.mjr_render(mj.MjrRect(0, inset, width, height - inset), scene, context)
+                    mj.mjr_rectangle(mj.MjrRect(0, 0, width, inset), *_PANEL, 1)
+                else:
+                    mj.mjr_render(viewport, scene, context)
                 viewer.toolbar(window, viewport, context)
                 glfw.swap_buffers(window)
                 if viewer.playing:

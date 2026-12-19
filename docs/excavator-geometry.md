@@ -4,7 +4,35 @@ Use the 12,000 kg ZX120 configuration with a 4.60 m boom, 2.52 m arm, 500 mm tri
 
 The [Hitachi ZX120 brochure KA-EN200ID, printed pages 4–5][parts] specifies the configuration and components. [Page 6][drawing] gives the dimensioned front and side views, transport pose and working ranges. The [PWRI model][pwri] supplies the detailed joint geometry. The two sources describe different geometry in places. Use the brochure for the selected machine's dimensions. Treat the PWRI pivots and stops as provisional wherever the brochure gives no measurement.
 
-## What to keep
+## V2 inspection results
+
+Open the [joint inspector](world.md#inspect-the-excavator) to reproduce these poses. The comparison uses the [2.52 m arm drawing][drawing]. Dimensions are in millimetres. Positive differences mean the model reaches farther.
+
+| Preset and measurement | Drawing | V2 | Difference |
+| --- | ---: | ---: | ---: |
+| 2 · maximum horizontal reach | 8,270 | 8,269 | −1 |
+| 3 · maximum cutting height | 8,570 | 8,542 | −28 |
+| 4 · dump height with the wrist directly over the tooth | 6,160 | 6,136 | −24 |
+| 5 · maximum digging depth | 5,570 | 5,520 | −50 |
+| 6 · reach at ground contact | 8,140 | 8,145 | +5 |
+
+These are centre-tooth measurements. Raising the boom fully with the arm at minimum bend puts the bucket wrist at 7,366. The dump preset points the wrist-to-tooth line straight down. This is an assumed dump orientation. The drawing does not define the exact tooth angle or show when material leaves the bucket. No lifting capacity follows from the wrist height. In the ground pose the underside of the tooth touches first, leaving the measured reference point 9 above ground. Placing that point at zero would bury the bevel.
+
+### Changes from the V1 meshes
+
+- The [foundation](../src/hma/world/foundation.py) refits the two track runs, repositions the wheel centres, trims the rear corners and separates the glass, rails and engine covers. The wheels and shoes stay fixed. The model omits the separate roof equipment. It keeps 44 shoes, seven lower rollers and one carrier per side. The [compiled mesh checks](../tests/test_world_foundation.py) measure the 3,580 by 2,490 footprint, 2,880 tumbler spacing, 1,990 gauge, 2,130 tail radius and 2,740 cab height. Track height includes the visible lugs, unlike the drawing. The component selections rely on the V1 triangle ordering.
+- The [bucket](../src/hma/world/bucket.py) has a curved open shell, two cheeks, mounting ears, a cutting edge, five teeth and side cutters. The [width and opening checks](../tests/test_world_bucket.py) measure 850 bare and 970 with cutters. The 20 shell thickness, 18 side thickness, 177 tooth spacing, profiles and bearing details are estimates. The heaped capacity, material retention and structural strength are unverified.
+- The [linkage](../src/hma/world/linkage.py) retains the boom and arm outlines, adds visible pins and separates the side plates from the old through-pins. The H-link has two cheeks to clear the rod eye. The bucket tube and end fitting are rebuilt. Across the model stops the boom, arm and bucket strokes are 953, 1,159 and 855. At maximum extension the rods still overlap their seals by 103, 78 and 62 respectively. The [travel tests](../tests/test_world_linkage.py) sample 10,001 angles per joint and check the assembled shafts at the ends and midpoint. The calculated strokes depend on fitted mounts and provisional joint stops.
+
+### Clearance limits
+
+The [inspector](../src/hma/world/excavator.py) checks convex sections of the boom against track and chassis boxes. It also checks the arm, tool and bucket mechanism against those boxes and the upper body's envelope. It rejects a pose with less than 1 mm clearance and restores the previous pose. These conservative boxes can reject a pose that fits the visual surfaces. The [integrated tests](../tests/test_world_excavator.py) cover rejected combinations, independent motion, resets and reference poses.
+
+A separate surface check used the Flexible Collision Library (python-fcl 0.7.0.11) on 185 visual shapes. It compared triangles and primitives on different bodies at six presets, 1,029 grid cases and 1,536 mixed cases. The grid used swing angles of 0°, 45° and 90° and seven equally spaced values per other joint including both stops. Mixed cases used NumPy `default_rng(20261219)` with uniform angles over ±180° swing and the listed joint ranges. The inspector rejected 164 of 2,571 requests. All reported intersections in the remaining 2,407 were between connected parts at mounts, joints or telescoping assemblies.
+
+This samples static configurations. It does not test the continuous path between poses, parts on the same body, every fit inside a joint or physical contact forces. The pins pass through several closed visual faces. A clearance check cannot establish tolerances for machined bores. No real machine was measured.
+
+## V1 reuse assessment
 
 All dimensions below are in millimetres unless stated otherwise. The decisions apply to the [13 V1 visual meshes][assets]. Repair means a local change to the visible shape or a mounting point. Open edges alone do not rule out visual reuse. Every part needs separate collision and mass properties. Keep the [source attribution and licence][notice] with derived geometry.
 
