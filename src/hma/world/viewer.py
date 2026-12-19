@@ -196,13 +196,12 @@ class _Cycle(_Viewer):
         d = self.world.data
         phase = command(d.time)[0]
         source = "Replay" if self.world.trace is not None else self.world.device
-        if self.world.payload == NEAR_LIFT_KG:
-            source = "Overload"
+        load = "Overload" if self.world.payload == NEAR_LIFT_KG else "Retained load"
         mj.mjr_overlay(
             mj.mjtFont.mjFONT_NORMAL,
             mj.mjtGridPos.mjGRID_TOPLEFT,
             viewport,
-            f"ZX120    {source}\nRetained load\nBase speed\nSwing\nTip height",
+            f"ZX120    {source}\n{load}\nBase speed\nSwing\nTip height",
             f"{phase}\n{self.world.payload} kg\n{np.linalg.norm(d.qvel[:3]):.2f} m/s\n"
             f"{np.degrees(d.qpos[7]):.1f} deg\n{d.site('bucket_tip').xpos[2]:.2f} m",
             context,

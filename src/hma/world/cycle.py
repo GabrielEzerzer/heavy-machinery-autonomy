@@ -49,6 +49,8 @@ class Cycle:
         self.device = device
         self.trace = None
         if replay is not None:
+            if near_lift:
+                raise ValueError("Replay takes the load from the recording. Omit near_lift.")
             try:
                 archive = np.load(replay, allow_pickle=False)
                 if not isinstance(archive, np.lib.npyio.NpzFile):
@@ -60,7 +62,7 @@ class Cycle:
                     if self.payload not in (PAYLOAD_KG, NEAR_LIFT_KG):
                         raise ValueError("Unexpected bucket mass")
                     signature = archive["model_sha256"].item()
-            except (BadZipFile, EOFError, KeyError) as error:
+            except (AttributeError, BadZipFile, EOFError, KeyError) as error:
                 raise ValueError("Incomplete cycle recording") from error
         if type(hz) is not int or hz not in (256, 512):
             raise ValueError("Expected 256 or 512 Hz")

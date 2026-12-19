@@ -1,6 +1,7 @@
 """Event checks for a loaded cycle. Compare trajectories only during the first second."""
 
 import os
+from zipfile import ZipFile
 
 import glfw
 import mujoco as mj
@@ -40,6 +41,7 @@ def _events(world, path):
     for pose in q:
         snapshot.qpos[:] = pose
         mj.mj_fwdPosition(m, snapshot)
+        assert snapshot.ncon > 0
         assert all(c.geom[0] == ground and c.geom[1] in rollers for c in snapshot.contact)
     loads = np.zeros(2)
     for i, contact in enumerate(d.contact):
@@ -129,6 +131,13 @@ def test_near_lift_during_lowering(device, tmp_path):
 
 
 def test_replay_controls_and_invalid_frames(reference, tmp_path):
+    with pytest.raises(ValueError, match="near_lift"):
+        Cycle(replay=reference[1], near_lift=True)
+    raw = tmp_path / "raw.zip"
+    with ZipFile(raw, "x") as archive:
+        archive.writestr("hz", b"256")
+    with pytest.raises(ValueError, match="Incomplete cycle recording"):
+        Cycle(replay=raw)
     replay = Cycle(replay=reference[1])
     assert replay._cuda is None
     view = _Cycle(replay)
