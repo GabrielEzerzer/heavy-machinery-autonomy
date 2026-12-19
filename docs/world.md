@@ -53,18 +53,24 @@ python -m hma.world --scene cycle
 python -m hma.world --scene cycle --device cpu
 python -m hma.world --scene cycle --record cycle.npz
 python -m hma.world --scene cycle --replay cycle.npz
+python -m hma.world --scene cycle --near-lift --record overload.npz
+python -m hma.world --scene cycle --replay overload.npz
 ```
 
-Recording runs without a window. Supply a new filename outside the checkout. The archive stores the rate, payload, device, package versions and one row per step including the initial state. Each row contains MuJoCo positions, velocities and the previous step's motor commands, in that order. Replay draws those states on the same revision without advancing physics. A new GPU run can differ slightly.
+Recording runs without a window. Supply a new filename outside the checkout. The archive stores the rate, payload, device, package versions, compiled model hash and one row per step including the initial state. Each row contains MuJoCo positions, velocities and the previous step's motor commands, in that order. Replay draws those states without advancing physics. It rejects a different compiled model, so use the same revision and compatible platform and packages. A new GPU run can differ slightly.
 
 The [cycle tests](../tests/test_world_cycle.py) compare the first second, braking distance, final attitude, work, resting loads and replay at 256 and 512 Hz. At both rates on CPU and CUDA the base travelled about 1.57 m before braking and 0.226 m while stopping. The tip descended 0.992 m. The final left and right reactions were about 71 and 49 kN. Positive motor work was 29.6 kJ, summing positive torque times angular displacement per motor using midpoint speeds. This excludes losses in the power source.
+
+### When a track lifts
+
+`--near-lift` repeats the same commands with a deliberately excessive 2,600 kg point load. With the attachment raised at 90°, the empty machine's centre is 0.044 m left of centre and the load is 5.200 m left. The left roller line is at 0.995 m. Balancing moments gives 12,000 × (0.995 − 0.044) / (5.200 − 0.995) ≈ 2,714 kg. At 12 s the right track still carried 2.22 kN. Lowering increased the reach. The entire right track cleared the pad by 10 mm at 12.645–12.647 s on CPU and CUDA at both rates. The tool later struck the ground. This is a simulated failure with artificial supports and independent motors. It gives no safe load rating.
 
 ### What moves and what can collide
 
 - The [arm controller](../src/hma/world/articulation.py) limits force using piston and annulus areas at 34.3 MPa. The derivative of pin distance with respect to joint angle converts force into torque, including the bucket linkage. Swing torque is limited to 34 kN m. These are independent limits. The rate targets, damping and actuator response are provisional. No shared pump, oil dynamics or engine budget is enforced across functions.
 - The [mass model](#mass-and-balance) assigns cylinder and linkage inertia to neighbouring bodies at the Ready pose. The visible parts follow their pins. Their changing mass distribution, hose motion, joint compliance and pin loads remain unverified. The loaded machine has a free base and four powered joints.
 - Boom, arm and bucket meshes can contact the plane. The tooth bevel can bear weight while the tip marker is still above ground. A separate [loaded contact test](../tests/test_world_articulation.py) exercises simultaneous tooth and roller contact on CUDA. An allocation of 64 constraint rows caused a false bounce. The driven scene reserves 400 rows and stops on a reported GPU overflow.
-- The plane and rollers carry the moving base. The visible shoes stay fixed to the chassis. Pins, rails, cylinders, track frames, linkage and other visual parts do not produce collision forces. A separate triangle screen of 23,044 states from four loaded cycles found only known mounting, joint and telescoping overlaps between bodies. It excluded parts on the same body. It cannot rule out interference between samples or in other motions. See [clearance limits](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/142).
+- The plane and rollers carry the moving base. The visible shoes stay fixed to the chassis. Pins, rails, cylinders, track frames, linkage and other visual parts do not produce collision forces. The [sampled clearance check](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/142#issuecomment-7872493505) excludes parts on the same body and cannot rule out interference between samples or in other motions.
 
 ### Travel and stability limits
 

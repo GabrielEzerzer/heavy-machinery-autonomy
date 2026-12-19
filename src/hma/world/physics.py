@@ -125,7 +125,7 @@ class _Cuda:
                 self.data.ctrl.assign(ctrl[None, :].astype(np.float32))
             for _ in range(count):
                 wp.capture_launch(self.graph)
-            if ctrl is not None and (flags := int(self.data.overflow.numpy()[0])):
+            if flags := int(self.data.overflow.numpy()[0]):
                 raise RuntimeError(f"CUDA dynamics overflow (flags {flags}). Discard this run.")
             return self.state.numpy()[0].astype(np.float64)
 

@@ -1,4 +1,4 @@
-"""ZX120 roller contacts and provisional travel limits from KA-EN200ID p. 3.
+"""ZX120 roller contacts and provisional travel limits from KA-EN200ID, printed page 5.
 Each side gets half the traction and half the assumed 70% efficient travel power.
 """
 

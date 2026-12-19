@@ -25,7 +25,7 @@ def _check_release(row):
     assert (row.lifted.kg + row.held.kg) / 2 == pytest.approx(row.discrete_kg, rel=0.02)
 
 
-@pytest.mark.parametrize("pose", ["Ready", "Reach"])
+@pytest.mark.parametrize("pose", ["Ready", "Reach", "High"])
 @pytest.mark.parametrize("side", [False, True])
 def test_flat_pad_moments_and_refinement(rig, pose, side):
     coarse, fine = (bracket(Case(pose, side, hz=hz), rig=rig) for hz in (256, 512))
@@ -41,7 +41,6 @@ def test_flat_pad_moments_and_refinement(rig, pose, side):
     total = empty.mass + coarse.predicted_kg
     first = empty.mass * empty.com[axis] + coarse.predicted_kg * coarse.load_m[axis]
     assert first / total == pytest.approx(1.245 if side else 1.44)
-    assert coarse.centred_kg == pytest.approx(coarse.predicted_kg)
     shift = (coarse.shell_kg - coarse.predicted_kg) * (coarse.load_m[axis] - coarse.case.edge)
     assert shift / empty.mass == pytest.approx(0.0154, abs=0.0001)
 

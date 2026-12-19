@@ -188,7 +188,7 @@ class _Cycle(_Viewer):
         super().command(key)
 
     def toolbar(self, window, viewport, context):
-        from hma.world.cycle import PAYLOAD_KG, command
+        from hma.world.cycle import NEAR_LIFT_KG, command
 
         super().toolbar(window, viewport, context)
         if self.help:
@@ -196,12 +196,14 @@ class _Cycle(_Viewer):
         d = self.world.data
         phase = command(d.time)[0]
         source = "Replay" if self.world.trace is not None else self.world.device
+        if self.world.payload == NEAR_LIFT_KG:
+            source = "Overload"
         mj.mjr_overlay(
             mj.mjtFont.mjFONT_NORMAL,
             mj.mjtGridPos.mjGRID_TOPLEFT,
             viewport,
             f"ZX120    {source}\nRetained load\nBase speed\nSwing\nTip height",
-            f"{phase}\n{PAYLOAD_KG} kg\n{np.linalg.norm(d.qvel[:3]):.2f} m/s\n"
+            f"{phase}\n{self.world.payload} kg\n{np.linalg.norm(d.qvel[:3]):.2f} m/s\n"
             f"{np.degrees(d.qpos[7]):.1f} deg\n{d.site('bucket_tip').xpos[2]:.2f} m",
             context,
         )

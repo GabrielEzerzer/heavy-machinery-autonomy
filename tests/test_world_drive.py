@@ -1,5 +1,6 @@
 """Drive the locked inspection mass on an inclined plane in ground coordinates."""
 
+import os
 import xml.etree.ElementTree as ET
 from functools import cache
 
@@ -11,7 +12,7 @@ from hma.machine.mass import GAUGE, TRACK_CHAINS, full_inertia
 from hma.world.balance import locked_mass
 from hma.world.drive import FRICTION, RADIUS, SPEED, add_tracks, drive_torques
 from hma.world.excavator import POSES, Excavator
-from hma.world.physics import scene_xml
+from hma.world.physics import _STATE, _Cuda, scene_xml
 
 
 @cache
@@ -236,3 +237,39 @@ def test_step_outcome(side, height):
             assert x > 4 and z == pytest.approx(height, abs=0.002)
         else:
             assert 0.7 < x < 0.8 and abs(z) < 0.005
+
+
+@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.parametrize("side, angle", [(False, 0), (True, 10)])
+@pytest.mark.parametrize("hz", [256, 512])
+def test_device_drive_and_turn(side, angle, hz):
+    m = drive_model(side, hz, np.radians(angle))
+    cuda = _Cuda(m, "cuda:0")
+
+    def run(gpu, turn):
+        d = mj.MjData(m)
+        if gpu:
+            cuda.reset()
+
+        def advance(m, d):
+            if gpu:
+                mj.mj_setState(m, d, cuda.step(1, d.ctrl), _STATE)
+            else:
+                mj.mj_step(m, d)
+            mj.mj_forward(m, d)
+
+        drive_trace(m, d, 0, 0, 0.5, advance)
+        if turn:
+            trace = drive_trace(m, d, -1, 1, 2, advance)
+            yaw = trace[-hz // 2 :, 12].mean()
+            assert yaw > 0.02
+            return yaw, d.qpos[0]
+        drive_trace(m, d, 1, 1, 1, advance)
+        speed = d.qvel[0]
+        drive_trace(m, d, None, None, 0.25, advance)
+        before = d.qpos[0]
+        drive_trace(m, d, 0, 0, 1, advance)
+        return speed, d.qpos[0] - before, d.qvel[0]
+
+    for turn in (False, True):
+        np.testing.assert_allclose(run(False, turn), run(True, turn), atol=0.025 if turn else 0.005)

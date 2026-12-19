@@ -74,7 +74,6 @@ class Bracket:
     last_support_m: float
     discrete_kg: float
     shell_kg: float
-    centred_kg: float
     held: Release
     lifted: Release
 
@@ -131,13 +130,13 @@ def _release(case, supports, solid, kg, device):
     return Release(kg, data.time, gap, False)
 
 
-def _shifts(rig, axis):
-    """Changes to first moments (kg m) for two hypothetical upper structure variants."""
+def _shell_shift(rig, axis):
+    """Change in first moment (kg m) for a uniform counterweight shell."""
     tail = _triangles(rig.model, rig.model.geom("counterweight"))
     shell = _mesh_mass(mass.COUNTERWEIGHT_MASS, tail)
     filled = _mesh_mass(mass.COUNTERWEIGHT_MASS, tail, volume=True)
     along = rig.data.body("upper").xmat.reshape(3, 3)[axis]
-    return shell.mass * (along @ (shell.com - filled.com)), 608 * 0.2 * along[1]
+    return shell.mass * (along @ (shell.com - filled.com))
 
 
 def bracket(case: Case, *, device="cpu", rig=None) -> Bracket:
@@ -160,13 +159,15 @@ def bracket(case: Case, *, device="cpu", rig=None) -> Bracket:
         return float((empty.mass * (edge - empty.com[axis]) - shift) / (load[axis] - edge))
 
     predicted = predict(case.edge)
-    shell, centred = _shifts(rig, axis)
+    shell = _shell_shift(rig, axis)
 
     def release(kg):
         solid = mass.combine([empty, mass.point(kg, load)])
         return _release(case, supports, solid, kg, device)
 
     low, high = release(0), release(8192)
+    while not high.lifted and high.kg < 32768:
+        high = release(2 * high.kg)
     if low.lifted or not high.lifted:
         raise RuntimeError(f"No bracket for {case} on {device}: {low}, {high}")
     while high.kg - low.kg > 4:
@@ -183,7 +184,6 @@ def bracket(case: Case, *, device="cpu", rig=None) -> Bracket:
         float(last),
         predict(last),
         predict(case.edge, shell),
-        predict(case.edge, centred),
         low,
         high,
     )
