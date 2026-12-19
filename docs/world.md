@@ -1,6 +1,6 @@
 # V2 simulation environment
 
-Inspect the articulated excavator, open an empty ground plane or load one of three small scenes to check motion and contact. The [V1 demo](../README.md) runs separately.
+Inspect the articulated excavator, check its weight on the tracks, open an empty ground plane or run a small contact experiment. The [V1 demo](../README.md) runs separately.
 
 ## Inspect the excavator
 
@@ -43,6 +43,41 @@ For the CPU reference, install the base package and select the device explicitly
 python -m pip install -e .
 python -m hma.world --device cpu --scene drop
 ```
+
+## Check track support
+
+Run the same release on the GPU or the CPU.
+
+```sh
+python -m hma.world --scene support
+python -m hma.world --scene support --side-reach
+python -m hma.world --scene support --device cpu
+```
+
+The empty machine starts 20 mm above a level pad. Its joints are locked in the Ready pose by default. Use `--side-reach` to repeat the experiment at full reach over the left track. The whole assembly can translate and rotate freely. Press Right to advance a single step or press `-` three times and Space to watch at one eighth speed. R repeats the release.
+
+Watch the base height and the upward force on each track. Both forces start at zero. At rest their sum should approach 117.72 kN, the weight of 12,000 kg at 9.81 m/s². The split depends on where the mass sits. On either backend the viewer calculates these forces in native MuJoCo from the displayed state. A displayed force can differ from the force used to advance the previous step, especially at impact.
+
+The [ground reference](excavator-geometry.md#ground-reference) is the bottom of the track lugs. Only two 2.88 m by 0.50 m flat soles contact the pad. A small negative base height represents contact compression in the model. The level-pad approximation cannot establish individual shoe pressures, tipping at an edge, traction or digging performance.
+
+The [release tests](../tests/test_world_support.py) check free fall, contact timing, force and moment balance, drift and reset at 256 and 512 steps per second. The GPU check also reads the solver's contact forces directly at rest. The two step sizes give similar resting loads, but the maximum penetration during impact changes from about 1.2 to 2.6 mm. Contact begins at different points in the numerical step. Do not infer real impact forces from this experiment.
+
+### Mass and balance
+
+The [ZX120 specification, printed page 5](https://machineryline.info/img/pdf/2/0/1734418340714314963/KA-EN200ID_ZX120.pdf#page=3) gives the operating mass with 500 mm shoes. The [mass calculation](../src/hma/world/balance.py) uses the posed V2 geometry. The mass of a cylinder counts once even when its barrel and rod move with different parts.
+
+| Assembly | kg | Basis |
+| --- | ---: | --- |
+| Lower frame and tracks | 3,629 | Estimated split of the basic machine |
+| Upper structure, fuel and operator | 5,911 | Includes the 2,450 kg counterweight |
+| Twin boom cylinders | 240 | Estimated from a similar machine |
+| Boom including arm cylinder | 1,220 | Published total, 160 kg assigned to the cylinder |
+| Arm including bucket cylinder and linkage | 600 | Published total, 100 kg assigned to the cylinder and 65 kg to the links |
+| Empty bucket | 400 | Published |
+
+The [machine mass sources](machine.md#machine-on-the-ground) explain the proxy split and fluid estimates. The 9,500 kg basic machine leaves 280 kg after fitting the front equipment to reach 12,000 kg. This model allocates that allowance to fuel and an operator. Adding separate oil and coolant estimates would exceed the stated operating mass by 147 kg. The allocation and internal equipment locations remain uncertain.
+
+The model distributes mass over thin surfaces for the boom and arm, through the volume of the bucket plates and counterweight, and over simple shapes for internal equipment. It rotates each part's inertia into the base frame and combines them about the common centre of mass. Treating the counterweight as a thin shell instead shifts the whole machine's balance point about 15 mm rearward in Ready. No measured centre of mass or inertia was available.
 
 ## Inspect motion
 

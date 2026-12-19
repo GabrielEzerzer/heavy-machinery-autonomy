@@ -18,6 +18,12 @@ Open the [joint inspector](world.md#inspect-the-excavator) to reproduce these po
 
 These are centre-tooth measurements. Raising the boom fully with the arm at minimum bend puts the bucket wrist at 7,366. The dump preset points the wrist-to-tooth line straight down. This is an assumed dump orientation. The drawing does not define the exact tooth angle or show when material leaves the bucket. No lifting capacity follows from the wrist height. In the ground pose the underside of the tooth touches first, leaving the measured reference point 9 above ground. Placing that point at zero would bury the bevel.
 
+### Ground reference
+
+The inspector and [track support scene](world.md#check-track-support) put the tips of the track lugs at ground level. The drawing excludes lugs from the working ranges and dimensions C, G and N. Each model lug is 24 mm tall. Track height is 790 mm over the lugs and 742 mm between the outer faces of the flat shoes. From the bottom shoe face, the model has 416 mm of centre clearance and 866 mm under the counterweight.
+
+Using that same face as zero reduces the cutting and dump heights to 8,518 and 6,112 mm and increases the digging depth to 5,544 mm. Moving the boom to −0.667455° in the ground preset places the tooth bevel on that plane at a reach of 8,149 mm. Changing the reference leaves maximum horizontal reach unchanged.
+
 ### Changes from the V1 meshes
 
 - The [foundation](../src/hma/world/foundation.py) refits the two track runs, repositions the wheel centres, trims the rear corners and separates the glass, rails and engine covers. The wheels and shoes stay fixed. The model omits the separate roof equipment. It keeps 44 shoes, seven lower rollers and one carrier per side. The [compiled mesh checks](../tests/test_world_foundation.py) measure the 3,580 by 2,490 footprint, 2,880 tumbler spacing, 1,990 gauge, 2,130 tail radius and 2,740 cab height. Track height includes the visible lugs, unlike the drawing. The component selections rely on the V1 triangle ordering.

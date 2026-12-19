@@ -7,16 +7,23 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m hma.world", description=__doc__)
     parser.add_argument(
         "--scene",
-        choices=("empty", "drop", "slide", "collision", "excavator"),
+        choices=("empty", "drop", "slide", "collision", "excavator", "support"),
         default="empty",
-        help="excavator opens the stationary joint inspector",
+        help="excavator inspects joints, support releases the locked machine under gravity",
     )
     parser.add_argument(
         "--device",
         choices=("cuda:0", "cpu"),
         help="dynamics backend (default cuda:0). The joint inspector uses native MuJoCo.",
     )
+    parser.add_argument(
+        "--side-reach",
+        action="store_true",
+        help="release the support scene with the arm extended over the left track",
+    )
     args = parser.parse_args()
+    if args.side_reach and args.scene != "support":
+        parser.error("--side-reach requires --scene support")
 
     from hma.world.physics import World
     from hma.world.viewer import run
@@ -29,7 +36,7 @@ def main() -> None:
                 parser.error("Excavator inspection has no dynamics. Omit --device.")
             world = Excavator()
         else:
-            world = World(args.scene, device=args.device or "cuda:0")
+            world = World(args.scene, device=args.device or "cuda:0", side_reach=args.side_reach)
         run(world)
     except RuntimeError as error:
         parser.exit(1, f"{parser.prog}: {error}\n")

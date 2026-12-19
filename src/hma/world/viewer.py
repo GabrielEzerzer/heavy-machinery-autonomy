@@ -11,18 +11,17 @@ _SPEEDS = (0.125, 0.25, 0.5, 1, 2, 4)
 _PANEL = (0.09, 0.11, 0.14)
 
 
-def _home():
-    camera = mj.MjvCamera()
-    camera.lookat[:] = (0, 0, 0.55)
-    camera.distance, camera.azimuth, camera.elevation = 7, 118, -27
-    return camera
-
-
 class _Viewer:
+    def home(self):
+        camera = mj.MjvCamera()
+        camera.lookat[:] = (0, 0, 0.55)
+        camera.distance, camera.azimuth, camera.elevation = 7, 118, -27
+        return camera
+
     def __init__(self, world):
         self.world = world
         self.options = mj.MjvOption()
-        self.camera = _home()
+        self.camera = self.home()
         self.playing = self.help = False
         self.speed = _SPEEDS.index(1)
         self.last = None
@@ -54,7 +53,7 @@ class _Viewer:
         elif key in (glfw.KEY_EQUAL, glfw.KEY_KP_ADD):
             self.speed = min(len(_SPEEDS) - 1, self.speed + 1)
         elif key == glfw.KEY_HOME:
-            self.camera = _home()
+            self.camera = self.home()
             return
         elif key == glfw.KEY_F1:
             self.help = not self.help
@@ -169,6 +168,37 @@ class _Viewer:
                 if key == glfw.KEY_SPACE:
                     color = (0.06, 0.47, 0.37) if key == hover else (0.04, 0.38, 0.3)
             mj.mjr_label(rect, mj.mjtFont.mjFONT_NORMAL, label, *color, 1, 1, 1, 1, context)
+
+
+class _Support(_Viewer):
+    def home(self):
+        camera = mj.MjvCamera()
+        if self.world.side_reach:
+            camera.lookat[:] = (0, 3.2, 1.35)
+            camera.distance, camera.azimuth, camera.elevation = 14.5, -28, -16
+        else:
+            camera.lookat[:] = (1.25, 0, 1.5)
+            camera.distance, camera.azimuth, camera.elevation = 10, -118, -14
+        return camera
+
+    def toolbar(self, window, viewport, context):
+        from hma.world.support import reactions
+
+        super().toolbar(window, viewport, context)
+        if self.help:
+            return
+        model, data = self.world.model, self.world.data
+        left, right = reactions(model, data)
+        height = data.body("base").xpos[2] * 1000
+        mj.mjr_overlay(
+            mj.mjtFont.mjFONT_NORMAL,
+            mj.mjtGridPos.mjGRID_TOPRIGHT,
+            viewport,
+            "ZX120    Locked joints\nBase height\nLeft track\nRight track\nTotal support",
+            f"CPU snapshot\n{height:+.2f} mm\n{left / 1000:.2f} kN\n"
+            f"{right / 1000:.2f} kN\n{(left + right) / 1000:.2f} kN",
+            context,
+        )
 
 
 class _Inspector(_Viewer):
@@ -294,7 +324,12 @@ def run(world) -> None:
         glfw.set_window_size_limits(window, 640, 360, glfw.DONT_CARE, glfw.DONT_CARE)
         glfw.make_context_current(window)
         glfw.swap_interval(1)
-        viewer = _Inspector(world) if hasattr(world, "pose") else _Viewer(world)
+        if hasattr(world, "pose"):
+            viewer = _Inspector(world)
+        elif world.scene == "support":
+            viewer = _Support(world)
+        else:
+            viewer = _Viewer(world)
         glfw.set_key_callback(window, viewer.key)
         glfw.set_mouse_button_callback(window, viewer.mouse)
         glfw.set_cursor_pos_callback(window, viewer.move)
@@ -319,8 +354,9 @@ def run(world) -> None:
                     mj.mjtCatBit.mjCAT_ALL,
                     scene,
                 )
-                if isinstance(viewer, _Inspector):
+                if isinstance(viewer, (_Inspector, _Support)):
                     lighting(scene)
+                if isinstance(viewer, _Inspector):
                     inset = round(
                         100
                         * min(glfw.get_window_content_scale(window)[0], width / 616, height / 320)
