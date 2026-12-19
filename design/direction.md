@@ -35,6 +35,12 @@ Start with simplified scoop outcomes to isolate planning. Compare a fixed sequen
 - **Soil.** A cut must resist the tool and change the terrain. Account for mass in the ground, bucket, spill and truck even when bulk density changes. Test sideways spill and a second pass over disturbed ground. [NASA's small-bin experiment](https://ntrs.nasa.gov/citations/20200003063) used a 21.6 cm bucket in lightly compacted GRC-3B lunar soil simulant. Hold out rake angles to test the force law. Full-scale construction soil needs separate evidence.
 - **Compute.** Compare a local GPU implementation with an independent reference using the same commands and initial conditions. Measure short-term errors and compare event outcomes over longer runs. Track memory, complete training steps per second and time to a fixed skill level. Include sensors, resets, soil and learning updates.
 
+## Rigid ground acceptance test
+
+Drive with 250 kg fixed inside the bucket, brake, raise, slew a quarter turn and lower. Run the same targets on CPU and CUDA at 256 and 512 Hz. Compare the first second within 20 mm of base travel and one degree of joint rotation at equal times. Require motion of at least one metre, less than 10 mm/s of base speed before swinging, a final swing within two degrees and a drop of at least half a metre from the raised position. Both sides must carry load at rest. Check total resting support within 1% of weight. No part of the tool may touch the pad during this sequence.
+
+Flag differences above 50 mm in brake travel, two degrees in final attitude or 10% in positive mechanical work between runs. Log slip separately from forward progress. In a separate locked-pose test, bracket the first loss of support against moments about the actual outer contact. Report the error against the intended edge as well. These are engineering checks on a simulated machine. They cannot establish a safe working load.
+
 ## Evidence
 
 Set tolerances and intervention rules before evaluation. Score unseen sites for completion without assistance, false finishes, stops, collisions, time, energy and spillage. Measure untouched material and excess excavation separately so they cannot cancel. Preserve revisions, configurations, seeds, checkpoints, per-run measurements and replays.
