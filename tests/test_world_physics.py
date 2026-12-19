@@ -116,6 +116,11 @@ def test_rejects_bad_inputs_before_advancing():
         World("unknown")
     with pytest.raises(ValueError, match="cuda"):
         World(device="auto")
+    with pytest.raises(ValueError, match="support"):
+        World("drop", device="cpu", side_reach=True)
+    for timestep in (True, "0.01", 1j, 0, -1, np.inf, np.nan):
+        with pytest.raises(ValueError, match="timestep"):
+            World(device="cpu", timestep=timestep)
     world = World(device="cpu")
     for count in (0, -1, 1.5, True):
         with pytest.raises(ValueError, match="positive integer"):

@@ -6,17 +6,23 @@ The [Hitachi ZX120 brochure KA-EN200ID, printed pages 4–5][parts] specifies th
 
 ## V2 inspection results
 
-Open the [joint inspector](world.md#inspect-the-excavator) to reproduce these poses. The comparison uses the [2.52 m arm drawing][drawing]. Dimensions are in millimetres. Positive differences mean the model reaches farther.
+Open the [joint inspector](world.md#inspect-the-excavator) to reproduce these poses. The inspector uses the lug tips as ground. The difference compares V2 with the [2.52 m arm drawing][drawing] using the flat shoe face for both. Dimensions are in millimetres.
 
-| Preset and measurement | Drawing | V2 | Difference |
-| --- | ---: | ---: | ---: |
-| 2 · maximum horizontal reach | 8,270 | 8,269 | −1 |
-| 3 · maximum cutting height | 8,570 | 8,542 | −28 |
-| 4 · dump height with the wrist directly over the tooth | 6,160 | 6,136 | −24 |
-| 5 · maximum digging depth | 5,570 | 5,520 | −50 |
-| 6 · reach at ground contact | 8,140 | 8,145 | +5 |
+| Preset and measurement | Inspector | V2 at shoe face | Drawing | Difference |
+| --- | ---: | ---: | ---: | ---: |
+| 2 · maximum horizontal reach | 8,269 | 8,269 | 8,270 | −1 |
+| 3 · maximum cutting height | 8,542 | 8,518 | 8,570 | −52 |
+| 4 · dump height with the wrist directly over the tooth | 6,136 | 6,112 | 6,160 | −48 |
+| 5 · maximum digging depth | 5,520 | 5,544 | 5,570 | −26 |
+| 6 · reach at ground contact | 8,145 | 8,149 | 8,140 | +9 |
 
 These are centre-tooth measurements. Raising the boom fully with the arm at minimum bend puts the bucket wrist at 7,366. The dump preset points the wrist-to-tooth line straight down. This is an assumed dump orientation. The drawing does not define the exact tooth angle or show when material leaves the bucket. No lifting capacity follows from the wrist height. In the ground pose the underside of the tooth touches first, leaving the measured reference point 9 above ground. Placing that point at zero would bury the bevel.
+
+### Ground reference
+
+The inspector and [track support scene](world.md#check-track-support) put the tips of the track lugs at ground level. The drawing excludes lugs from the working ranges and dimensions C, G and N. Each model lug is 24 mm tall. Track height is 790 mm over the lugs and 742 mm between the outer faces of the flat shoes. From the bottom shoe face, the model has 416 mm of centre clearance and 866 mm under the counterweight.
+
+Using that same face as zero reduces cutting and dump heights by 24 mm and increases digging depth by 24 mm. Moving the boom to −0.667455° in the ground preset places the tooth bevel on that plane. Changing the reference leaves maximum horizontal reach unchanged.
 
 ### Changes from the V1 meshes
 

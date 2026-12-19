@@ -42,7 +42,7 @@ def _clearance_shapes(asset, base, upper, boom):
         ET.SubElement(boom, "geom", type="mesh", mesh=name, **hidden)
 
 
-def _model() -> mj.MjModel:
+def inspector_xml() -> tuple[ET.Element, dict[str, bytes]]:
     root = ET.fromstring(scene_xml("empty"))
     root.remove(root.find("keyframe"))
     root.find("statistic").attrib.update(center="2 0 1.8", extent="11")
@@ -120,12 +120,13 @@ def _model() -> mj.MjModel:
     linkage(asset, world, files)
     _clearance_shapes(asset, base, upper, upper.find("body[@name='boom']"))
     ET.SubElement(root, "compiler", angle="radian")
-    return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"), assets=files)
+    return root, files
 
 
 class Excavator:
-    def __init__(self):
-        self.model = _model()
+    def __init__(self, *, source=None):
+        root, files = source or inspector_xml()
+        self.model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"), assets=files)
         self.data = mj.MjData(self.model)
         m = self.model
         guards = np.flatnonzero((m.geom_group == 3) & (m.geom_bodyid == m.body("base").id))

@@ -1,6 +1,8 @@
 """Fixed-step rigid bodies with a native MuJoCo snapshot for the viewer."""
 
+import math
 import re
+from numbers import Real
 
 import mujoco
 import numpy as np
@@ -45,7 +47,7 @@ _SCENES = {
 
 def scene_xml(scene: str) -> str:
     if scene not in _SCENES:
-        raise ValueError(f"Unknown scene {scene!r}, expected one of {tuple(_SCENES)}")
+        raise ValueError(f"Unknown scene {scene!r}")
     bodies, velocity = _SCENES[scene]
     return f"""
     <mujoco>
@@ -125,10 +127,35 @@ class _Cuda:
 class World:
     """Advance on CUDA by default. The CPU reference runs only with device="cpu"."""
 
-    def __init__(self, scene: str = "empty", *, device: str = "cuda:0"):
+    def __init__(
+        self,
+        scene: str = "empty",
+        *,
+        device: str = "cuda:0",
+        side_reach: bool = False,
+        timestep: float | None = None,
+    ):
         if device != "cpu" and not re.fullmatch(r"cuda:[0-9]+", device):
             raise ValueError("Expected cpu or cuda:<index>")
-        self.model = mujoco.MjModel.from_xml_string(scene_xml(scene))
+        if timestep is not None and (
+            isinstance(timestep, bool)
+            or not isinstance(timestep, Real)
+            or not math.isfinite(timestep)
+            or timestep <= 0
+        ):
+            raise ValueError("Expected a positive finite timestep")
+        self.scene = scene
+        self.side_reach = side_reach
+        if scene == "support":
+            from hma.world.support import support_model
+
+            self.model = support_model(side_reach=side_reach)
+        else:
+            if side_reach:
+                raise ValueError("Side reach requires the support scene")
+            self.model = mujoco.MjModel.from_xml_string(scene_xml(scene))
+        if timestep is not None:
+            self.model.opt.timestep = timestep
         self.data = mujoco.MjData(self.model)
         self._cuda = None if device == "cpu" else _Cuda(self.model, device)
         self.reset()
