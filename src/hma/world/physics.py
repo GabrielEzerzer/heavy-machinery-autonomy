@@ -99,7 +99,9 @@ class _Cuda:
             ) from error
         with wp.ScopedDevice(self.device):
             self.model = mjw.put_model(model)
-            self.data = mjw.make_data(model)
+            self.data = (
+                mjw.make_data(model, nconmax=128, njmax=400) if model.nu else mjw.make_data(model)
+            )
             self.state = wp.empty((1, mujoco.mj_stateSize(model, _STATE)), dtype=float)
             with wp.ScopedCapture() as capture:
                 mjw.step(self.model, self.data)
@@ -115,12 +117,16 @@ class _Cuda:
         with wp.ScopedDevice(self.device):
             mjw.reset_data_keyframe(self.model, self.data, 0)
 
-    def step(self, count: int) -> np.ndarray:
+    def step(self, count: int, ctrl: np.ndarray | None = None) -> np.ndarray:
         import warp as wp
 
         with wp.ScopedDevice(self.device):
+            if ctrl is not None:
+                self.data.ctrl.assign(ctrl[None, :].astype(np.float32))
             for _ in range(count):
                 wp.capture_launch(self.graph)
+            if ctrl is not None and (flags := int(self.data.overflow.numpy()[0])):
+                raise RuntimeError(f"CUDA dynamics overflow (flags {flags}). Discard this run.")
             return self.state.numpy()[0].astype(np.float64)
 
 

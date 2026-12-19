@@ -16,7 +16,7 @@ Open the [joint inspector](world.md#inspect-the-excavator) to reproduce these po
 | 5 · maximum digging depth | 5,520 | 5,544 | 5,570 | −26 |
 | 6 · reach at ground contact | 8,145 | 8,149 | 8,140 | +9 |
 
-These are centre-tooth measurements. Raising the boom fully with the arm at minimum bend puts the bucket wrist at 7,366. The dump preset points the wrist-to-tooth line straight down. This is an assumed dump orientation. The drawing does not define the exact tooth angle or show when material leaves the bucket. No lifting capacity follows from the wrist height. In the ground pose the underside of the tooth touches first, leaving the measured reference point 9 above ground. Placing that point at zero would bury the bevel.
+These are centre-tooth measurements. Raising the boom fully with the arm at minimum bend puts the bucket wrist at 7,366 above the lug tips. The dump preset points the wrist-to-tooth line straight down. This is an assumed dump orientation. The drawing does not define the exact tooth angle or show when material leaves the bucket. No lifting capacity follows from the wrist height. In the ground pose the underside of the tooth touches first, leaving the measured reference point 9 above ground. Placing that point at zero would bury the bevel.
 
 ### Ground reference
 

@@ -10,6 +10,8 @@ import numpy as np
 from hma.machine import cylinders, mass
 from hma.machine.mass import Solid, box, combine
 
+PAYLOAD_CENTRE = (-0.4, 0, 0.55)
+
 
 def _triangles(model, geom):
     mesh = model.mesh(geom.dataid[0])

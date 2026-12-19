@@ -1,6 +1,6 @@
 # V2 simulation environment
 
-Inspect the articulated excavator, check its weight on the tracks, open an empty ground plane or run a small contact experiment. The [V1 demo](../README.md) runs separately.
+Watch a loaded excavator drive and swing on rigid ground, inspect its geometry or run the contact tests. The [V1 demo](../README.md) runs separately.
 
 ## Inspect the excavator
 
@@ -43,6 +43,50 @@ For the CPU reference, install the base package and select the device explicitly
 python -m pip install -e .
 python -m hma.world --device cpu --scene drop
 ```
+
+## Drive and swing with a retained load
+
+Press Space to start. After a short settling period the machine accelerates to 0.8 m/s, brakes, raises the attachment, turns the upper body 90° and lowers it. The scene stops at 15 simulated seconds. Space runs it again. A point mass of 250 kg stays fixed inside the bucket. There is no visible soil. The targets follow a schedule. Feedback changes the torques needed to reach them.
+
+```sh
+python -m hma.world --scene cycle
+python -m hma.world --scene cycle --device cpu
+python -m hma.world --scene cycle --record cycle.npz
+python -m hma.world --scene cycle --replay cycle.npz
+```
+
+Recording runs without a window. Supply a new filename outside the checkout. The archive stores the rate, payload, device, package versions and one row per step including the initial state. Each row contains MuJoCo positions, velocities and the previous step's motor commands, in that order. Replay draws those states on the same revision without advancing physics. A new GPU run can differ slightly.
+
+The [cycle tests](../tests/test_world_cycle.py) compare the first second, braking distance, final attitude, work, resting loads and replay at 256 and 512 Hz. At both rates on CPU and CUDA the base travelled about 1.57 m before braking and 0.226 m while stopping. The tip descended 0.992 m. The final left and right reactions were about 71 and 49 kN. Positive motor work was 29.6 kJ, summing positive torque times angular displacement per motor using midpoint speeds. This excludes losses in the power source.
+
+### What moves and what can collide
+
+- The [arm controller](../src/hma/world/articulation.py) limits force using piston and annulus areas at 34.3 MPa. The derivative of pin distance with respect to joint angle converts force into torque, including the bucket linkage. Swing torque is limited to 34 kN m. These are independent limits. The rate targets, damping and actuator response are provisional. No shared pump, oil dynamics or engine budget is enforced across functions.
+- The [mass model](#mass-and-balance) assigns cylinder and linkage inertia to neighbouring bodies at the Ready pose. The visible parts follow their pins. Their changing mass distribution, hose motion, joint compliance and pin loads remain unverified. The loaded machine has a free base and four powered joints.
+- Boom, arm and bucket meshes can contact the plane. The tooth bevel can bear weight while the tip marker is still above ground. A separate [loaded contact test](../tests/test_world_articulation.py) exercises simultaneous tooth and roller contact on CUDA. An allocation of 64 constraint rows caused a false bounce. The driven scene reserves 400 rows and stops on a reported GPU overflow.
+- The plane and rollers carry the moving base. The visible shoes stay fixed to the chassis. Pins, rails, cylinders, track frames, linkage and other visual parts do not produce collision forces. A separate triangle screen of 23,044 states from four loaded cycles found only known mounting, joint and telescoping overlaps between bodies. It excluded parts on the same body. It cannot rule out interference between samples or in other motions. See [clearance limits](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/142).
+
+### Travel and stability limits
+
+The [travel approximation](../src/hma/world/drive.py) couples five hidden rollers per side. The [ZX120 specification](https://machineryline.info/img/pdf/2/0/1734418340714314963/KA-EN200ID_ZX120.pdf) gives 102 kN traction, 5.5 km/h travel and 65 kW engine power. Each side gets half the traction and 22.75 kW assuming 70% efficiency. Friction of 0.565 is assumed. The [travel tests](../tests/test_world_drive.py) use the locked mass in two poses. A zero command brakes, while `None` lets a side coast.
+
+On level ground both poses stopped in about 0.13 m after coasting at 1 m/s. On a 10° slope the brake crept downhill at about 11 mm/s. With the arm extended sideways and opposite 1 m/s demands, the simulated machine slid about 1.66 m downhill in two seconds and turned at only 0.03 rad/s near the end. Step climbing depends on the artificial roller radius and spacing. These outcomes do not establish gradeability or obstacle clearance.
+
+The separate [first-lift experiment](../src/hma/world/stability.py) locks the joints and varies retained mass. It tests the moment about the front idler line or the outside shoe edge. Lift requires a growing gap above 10 mm at the opposite supports, checked every quarter second for three seconds. Compare the last hold and first lift with the moment prediction.
+
+```python
+from hma.world.stability import Case, bracket, chart, sweep
+
+print(bracket(Case("Reach", side=True)))
+print(bracket(Case("Reach", side=False, ledge=1.395, divisions=1), device="cuda:0"))
+print(max(abs(row.error) for row in sweep()))
+print(max(abs(row.error) for row in sweep(clip=False)))
+print(*chart(), sep="\n")
+```
+
+With fixed samples a ledge can lie between contacts. The worst bracket midpoint missed the intended edge prediction by 64%. Clipping the support grid to the known rectangle placed the last sample on the edge and reduced the worst discrepancy below 1.2% across 240 CPU cases. This correction applies only to the locked experiment with a known edge. It does not repair travel over arbitrary terrain.
+
+The [lift chart](https://machineryline.info/img/pdf/2/0/1734418340714314963/KA-EN200ID_ZX120.pdf#page=4) is a separate check at the bucket pin without the bucket. Use 75% of the tipping moment divided by the load arm. The ten unstarred maximum-reach entries were transcribed in V1 and excluded from fitting here. Using lug tips for ground, the four front predictions are 1.3–2.9% low. The six side predictions are 8.1–12.4% low at the travelling roller centres and 16.7–18.8% high at the outer shoe edge. [ISO 10567 §4.1.4](https://cdn.standards.iteh.ai/samples/32386/fd71a5e30af04543a91dd12cf1f22459/ISO-10567-2007.pdf#page=9) uses the roller-to-link pivot. Its location on this machine is unverified. Neither calculation gives a safe working load.
 
 ## Check track support
 
