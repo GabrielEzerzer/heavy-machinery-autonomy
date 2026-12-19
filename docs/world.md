@@ -1,8 +1,32 @@
 # V2 simulation environment
 
-Open an empty ground plane or load one of three small scenes to check motion and contact. The excavator in the [V1 demo](../README.md) runs separately. The [V2 geometry specification](excavator-geometry.md) compares its parts with the ZX120 drawings.
+Inspect the articulated excavator, open an empty ground plane or load one of three small scenes to check motion and contact. The [V1 demo](../README.md) runs separately.
 
-## Run
+## Inspect the excavator
+
+Use Python 3.12 or newer in a virtual environment with desktop OpenGL.
+
+```sh
+python -m pip install -e .
+python -m hma.world --scene excavator
+```
+
+Click the six poses or press 1 through 6. Click the minus and plus buttons to move one joint by one degree, or hold the keys below. The angles are in degrees. The readout shows the centre tooth's distance from the swing axis and its height above the ground in metres.
+
+| Joint | Decrease / increase | Model travel |
+| --- | --- | --- |
+| Swing | A / Q | Continuous |
+| Boom | S / W | −70° to 44° |
+| Arm | D / E | 30° to 152° |
+| Bucket | G / T | −33° to 143° |
+
+Drag with the left button to orbit, right or middle to pan, and scroll to zoom. Home reframes the current pose. R restores the starting pose. F1 shows the keys and Esc closes the viewer.
+
+The tracks stay fixed. A clearance warning means the requested pose was rejected and the last pose remains on screen. Below ground, a small reference platform replaces the grid so the tool stays visible. There is no material to dig. The [geometry checks and limits](excavator-geometry.md#v2-inspection-results) explain how the presets relate to the drawings.
+
+Inspection uses native MuJoCo to position the parts directly. It never advances time. Joint masses and inertias are unit placeholders required by the compiler. Contact response, hydraulics, traction, balance and autonomous control are outside this model.
+
+## Run a dynamics scene
 
 Use Python 3.12 or newer in a virtual environment. From the repository root, install the GPU extra and open the viewer.
 
@@ -53,7 +77,7 @@ Install the test dependencies and run the CPU checks without opening a window.
 
 ```sh
 python -m pip install -e ".[dev]"
-python -m pytest -q tests/test_world_physics.py tests/test_world_viewer.py
+python -m pytest -q tests -k test_world
 ```
 
 With the GPU extra installed, set `HMA_TEST_CUDA=1` in the environment and repeat the command to run the same checks on CUDA and compare the trajectories. In PowerShell, use `$env:HMA_TEST_CUDA = "1"`.
