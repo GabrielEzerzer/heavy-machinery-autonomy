@@ -5,7 +5,7 @@ import mujoco as mj
 import pytest
 
 from hma.world.physics import World
-from hma.world.viewer import _Viewer
+from hma.world.viewer import _Support, _Viewer
 
 
 class _World:
@@ -102,6 +102,27 @@ def test_toolbar_clicks_and_camera_drags_in_window_coordinates(monkeypatch):
     assert view.camera.azimuth == azimuth
     assert view.camera.lookat == pytest.approx(target)
     assert view.camera.distance == 7
+
+
+def test_support_readout_and_camera_reset(monkeypatch):
+    view = _Support(World("support", device="cpu", side_reach=True))
+    overlays = []
+    monkeypatch.setattr(view, "panel", lambda *args: None)
+    monkeypatch.setattr(mj, "mjr_overlay", lambda *args: overlays.append(args[4].splitlines()))
+    view.toolbar(None, None, None)
+    assert overlays[-1][1:] == ["+20.00 mm", "0.00 kN", "0.00 kN", "0.00 kN"]
+    view.world.step(256)
+    view.toolbar(None, None, None)
+    left, right, total = overlays[-1][-3:]
+    assert total == "117.72 kN"
+    assert float(left.split()[0]) > float(right.split()[0])
+    view.command(glfw.KEY_F1)
+    view.toolbar(None, None, None)
+    assert len(overlays) == 3 and "Reset" in overlays[-1]
+    target = view.camera.lookat.copy()
+    view.camera.lookat[:] = 0
+    view.command(glfw.KEY_HOME)
+    assert view.camera.lookat == pytest.approx(target)
 
 
 def test_camera_keeps_ground_in_view_at_extreme_inputs(monkeypatch):

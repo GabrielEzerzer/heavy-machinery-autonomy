@@ -1,6 +1,8 @@
 """Fixed-step rigid bodies with a native MuJoCo snapshot for the viewer."""
 
+import math
 import re
+from numbers import Real
 
 import mujoco
 import numpy as np
@@ -135,7 +137,12 @@ class World:
     ):
         if device != "cpu" and not re.fullmatch(r"cuda:[0-9]+", device):
             raise ValueError("Expected cpu or cuda:<index>")
-        if timestep is not None and (not np.isfinite(timestep) or timestep <= 0):
+        if timestep is not None and (
+            isinstance(timestep, bool)
+            or not isinstance(timestep, Real)
+            or not math.isfinite(timestep)
+            or timestep <= 0
+        ):
             raise ValueError("Expected a positive finite timestep")
         self.scene = scene
         self.side_reach = side_reach
