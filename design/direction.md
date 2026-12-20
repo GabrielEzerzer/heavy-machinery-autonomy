@@ -49,6 +49,14 @@ Use the [ZX120 specification, printed pages 4–5](https://machineryline.info/im
 
 Account for energy at the shaft, in stored pressure, at the motors and in losses. Flag a cycle energy discrepancy above 2% of shaft input and report the worst shorter interval too. Require finite, bounded pressures, nonnegative losses and volume balance to within 1 mL over each run. Test fixed valve requests separately from target tracking. Apply the rigid-ground comparison limits to the ordinary run at 256 and 512 Hz on CPU and CUDA. Under overload compare the order of lift, stall and contact events, flagging event shifts over 0.1 s. Retain the failures. Check reset, independent instances and replay. Report timings and memory for the tested configuration.
 
+## Two cuts on deformable ground
+
+Keep the Phase 4 CPU reference and its acceptance limits. Move the entire control and physics step to the GPU before adding ground. Test fixed port requests separately from target tracking. Drive two worlds differently, clear one, then check the other against uninterrupted motion. Reject solver overflow, non-finite states and any contact with a hidden rigid floor.
+
+Use one assumed dry material. Start with a loaded plate, a track and a straight cutting edge. Require support to settle within 1% of the weight on level soil, permanent settlement without loss of mass, traction opposing slip and cutting resistance opposing the cut. In the full test, dig, raise, swing, empty and return twice. Cross the disturbed ground. Require two measurable cuts and deposits, retained mass to reach the dump, and a response at the hydraulic ports compared with the same motion through air. Count material in the ground and bucket exactly once. Compare the net ground change with the load still carried, and cumulative cuts with load, spill and discharge. Flag discrepancies above 0.1% of excavated mass or 0.1 kg, whichever is larger.
+
+Compare 256 and 512 Hz and 100 and 50 mm cells. Flag lost events, changes above 10% in total cut mass or positive work, and shifts above 20% in peak resistance. Report failures alongside results. Display the actual surface used for contact and verify it after a cut and reset. Measure throughput again with soil, including observation, reset and update costs. As a planning budget, allow one hour per million decisions at 32 decisions per simulated second on the local 8 GB GPU. Report shortfalls. This scripted test cannot establish skill acquisition, soil accuracy or a safe load.
+
 ## Evidence
 
 Set tolerances and intervention rules before evaluation. Score unseen sites for completion without assistance, false finishes, stops, collisions, time, energy and spillage. Measure untouched material and excess excavation separately so they cannot cancel. Preserve revisions, configurations, seeds, checkpoints, per-run measurements and replays.
