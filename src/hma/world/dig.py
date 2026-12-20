@@ -2,6 +2,7 @@
 Snapshots at 32 Hz include changed columns and the last substep of hydraulic and contact data.
 """
 
+from importlib.metadata import version
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -221,9 +222,15 @@ class Dig:
             if self.finished:
                 break
             self.step()
+        packages = ["mujoco", "numpy", "warp-lang"]
+        if self.batch is not None:
+            packages.append("mujoco-warp")
+        versions = [f"{p}=={version(p)}" for p in packages]
         with open(path, "xb") as f:
             np.savez_compressed(
                 f,
+                device=self.device,
+                versions=versions,
                 dx=self._dx,
                 hz=self.hz,
                 model_sha256=self._signature,
