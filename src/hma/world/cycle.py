@@ -63,7 +63,7 @@ class Cycle:
         self.hydraulic = hydraulic
         self.combined = combined
         self.power = power
-        self.priority = np.zeros((6, 2), dtype=bool) if priority is None else np.asarray(priority)
+        self.priority = np.zeros((6, 2), dtype=bool) if priority is None else np.array(priority)
         if self.priority.shape != (6, 2) or self.priority.dtype != bool:
             raise ValueError("Expected a priority mask for twelve ports")
         if combined and near_lift:

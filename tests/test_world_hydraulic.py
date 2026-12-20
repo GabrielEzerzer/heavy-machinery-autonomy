@@ -1,0 +1,229 @@
+"""Shared-shaft acceptance on rigid ground, with independent oil and motor balances."""
+
+import os
+
+import mujoco as mj
+import numpy as np
+import pytest
+
+from hma.world.cycle import Cycle, command
+from hma.world.drive import RADIUS
+from hma.world.hydraulic import COMPLIANCE, track_loads
+from hma.world.transmission import LIMIT, volume
+from hma.world.viewer import _Cycle
+
+CUDA = pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+
+
+def _balance(replay):
+    hz, frames = replay.hz, replay.trace
+    s = replay.oil_trace[1:]
+    speed = (frames[1:, 27:41] + frames[:-1, 27:41]) / 2
+    work = frames[1:, -14:] * speed / hz
+    np.testing.assert_allclose(work.sum(1), s["work"], atol=1e-10)
+    flow = s["flow"].sum((1, 2))
+    assert np.all(flow <= 210 / 60_000 + 1e-12)
+    assert np.all(s["flow"] <= s["request"] + 1e-12)
+    np.testing.assert_allclose(3000 + flow * s["rail"] / 0.85, s["shaft"])
+    assert np.all(s["shaft"] <= replay.power + 1e-6)
+    assert np.all(s["pressure"] <= LIMIT)
+    stored = (0.5 * COMPLIANCE * replay.oil_trace["pressure"] ** 2).sum((1, 2))
+    error = (s["shaft"] - s["loss"]) / hz - work.sum(1) - np.diff(stored)
+    np.testing.assert_allclose(error, s["residual"], atol=1e-10)
+    assert abs(error.sum()) < 0.02 * s["shaft"].sum() / hz
+    net = (s["flow"] + s["makeup"] - s["relief"] - s["return_flow"]).sum(0) / hz
+    inventory = COMPLIANCE * (s["pressure"][-1] - replay.oil_trace["pressure"][0])
+    swept = volume(frames[-1, :21]) - volume(frames[0, :21])
+    assert abs(net - inventory - swept).sum() < 1e-6
+    assert s["volume_error"].sum() < 1e-6
+    return work.clip(min=0).sum()
+
+
+def _events(w):
+    m, d, h = w.model, w.data, w.hz
+    roller = {m.geom(f"{side}_{i}").id for side in ("left", "right") for i in range(5)}
+    right = [m.geom(f"right_{i}").id for i in range(5)]
+    lift = contact = None
+    for i, pose in enumerate(w.trace[:, :21]):
+        d.qpos[:] = pose
+        mj.mj_fwdPosition(m, d)
+        assert d.ncon > 0
+        if lift is None and d.geom_xpos[right, 2].min() > RADIUS + 0.01:
+            lift = i / h
+        if contact is None and any(c.geom[1] not in roller for c in d.contact):
+            contact = i / h
+    w.step(12 * h)
+    top = d.site("bucket_tip").xpos[2]
+    w.step(3 * h)
+    return lift, contact, top - d.site("bucket_tip").xpos[2]
+
+
+def _run(path, device, hz, case):
+    w = Cycle(
+        device=device, hz=hz, hydraulic=True, near_lift=case == "over", combined=case == "mix"
+    )
+    w.record(path)
+    replay = Cycle(hydraulic=True, replay=path)
+    work = _balance(replay)
+    lift, contact, drop = _events(replay)
+    np.testing.assert_array_equal(replay.reading, w.reading)
+    np.testing.assert_array_equal(replay.data.qpos, w.data.qpos)
+    f = replay.trace
+    if case == "over":
+        assert 12 < lift < contact < 15
+        return np.array([lift, contact])
+    assert lift is None and contact is None
+    assert f[int(2.5 * hz), 0] > 1 and drop > 0.5
+    assert np.degrees(f[-1, 7]) == pytest.approx(90, abs=2)
+    assert np.linalg.norm(f[-1, 21:24]) < 0.01
+    loads = track_loads(w.model, w.data)
+    assert loads.min() > 0 and loads.sum() == pytest.approx(12250 * 9.81, rel=0.01)
+    if case == "mix":
+        assert replay.oil_trace["limited"].sum() > hz
+    else:
+        assert np.linalg.norm(f[int(6.5 * hz), 21:24]) < 0.01
+        assert np.linalg.norm(f[4 * hz, 21:24]) < 0.01
+    brake = f[4 * hz, 0] - f[int(2.5 * hz), 0]
+    return f[: hz + 1 : hz // 256, :11], f[-1, 3:7], brake, work
+
+
+@pytest.fixture(scope="module", params=["normal", "mix", "over"])
+def reference(request, tmp_path_factory):
+    path = tmp_path_factory.mktemp("hydraulic") / "cpu.npz"
+    return request.param, path, _run(path, "cpu", 256, request.param)
+
+
+@pytest.mark.parametrize(
+    "device,hz",
+    [
+        ("cpu", 512),
+        pytest.param("cuda:0", 256, marks=CUDA),
+        pytest.param("cuda:0", 512, marks=CUDA),
+    ],
+)
+def test_device_and_rate(reference, device, hz, tmp_path):
+    case, _, base = reference
+    result = _run(tmp_path / "cycle.npz", device, hz, case)
+    if case == "over":
+        np.testing.assert_allclose(result, base, rtol=0, atol=0.1)
+        return
+    q, attitude, brake, work = result
+    assert np.linalg.norm(q[:, :3] - base[0][:, :3], axis=1).max() < 0.02
+    assert np.abs(q[:, 7:] - base[0][:, 7:]).max() < np.radians(1)
+    assert abs(attitude @ base[1]) > np.cos(np.radians(1))
+    assert abs(brake - base[2]) < 0.05
+    assert work == pytest.approx(base[3], rel=0.1)
+
+
+def test_pressure_commands_repeat_after_reset_and_independent_world_steps():
+    a = Cycle(hydraulic=True, device="cpu", combined=True)
+    b = Cycle(hydraulic=True, device="cpu")
+    for _ in range(256):
+        a.step()
+        b.drive(None, None, None, valves=a.reading["command"])
+    np.testing.assert_array_equal(a.data.qpos, b.data.qpos)
+    np.testing.assert_array_equal(a.reading, b.reading)
+    a.reset()
+    a.step(256)
+    np.testing.assert_array_equal(a.reading, b.reading)
+    with pytest.raises(ValueError):
+        b.drive(None, None, None, valves=LIMIT * np.ones((6, 2)) + 1)
+
+
+def test_stalled_boom_charges_then_destrokes():
+    w = Cycle(device="cpu", hydraulic=True)
+    valves = np.zeros((6, 2))
+    valves[1, 0] = 34.3e6
+    for _ in range(w.hz // 2):
+        w.oil.apply(w.data, command=valves)
+        w.oil.settle(w.data)
+    assert w.reading["pressure"][1, 0] == pytest.approx(34.3e6)
+    assert abs(w.data.ctrl[1]) > 100_000
+    assert w.reading["shaft"] == pytest.approx(3000)
+    assert w.reading["work"] == 0
+
+
+def test_competing_flow_slows_travel_and_recovers():
+    def run(power=65_000, priority=None):
+        w = Cycle(hydraulic=True, device="cpu", combined=True, power=power, priority=priority)
+        flow = np.zeros(6)
+        for _ in range(384):
+            w.step()
+            flow += w.reading["flow"].sum(1)
+            assert w.reading["shaft"] <= power + 1e-6
+        x, angle = w.data.qpos[[0, 8]]
+        w.step(512)
+        assert not w.reading["limited"]
+        assert np.degrees(w.data.qpos[8]) == pytest.approx(-45, abs=0.1)
+        return x, angle, flow
+
+    priority = np.zeros((6, 2), dtype=bool)
+    priority[1] = True
+    rated, weak, first = run(), run(40_000), run(priority=priority)
+    assert weak[0] < rated[0] and weak[2][4] < rated[2][4]
+    assert first[1] < rated[1] and first[2][1] > rated[2][1]
+    assert first[0] < rated[0] and first[2][4] < rated[2][4]
+
+
+@pytest.mark.parametrize("turn", [False, True])
+def test_travel_alone_paired_and_simultaneous(turn):
+    w = Cycle(device="cpu", hydraulic=True)
+    ready = command(0)[1]
+
+    def run(raise_arm, swing):
+        w.reset()
+        travel_flow = 0
+        for i in range(384):
+            _, goal, speed = command(i / w.hz, combined=True)
+            target = goal.copy()
+            if not raise_arm:
+                target[1:] = ready[1:]
+            if not swing:
+                target[0] = 0
+            w.drive(target, -speed if turn else speed, speed)
+            travel_flow += w.reading["flow"][4:].sum() / w.hz
+        assert track_loads(w.model, w.data).min() > 0
+        return w.data.qvel[5] if turn else w.data.qpos[0], travel_flow
+
+    travel = run(False, False)
+    combined = run(True, True)
+    assert 0 < combined[0] < travel[0]
+    assert 0 < combined[1] < travel[1]
+    if not turn:
+        assert combined[0] < run(True, False)[0] < travel[0]
+        assert combined[0] < run(False, True)[0] < travel[0]
+
+
+def test_track_coast_brake_and_reverse():
+    w = Cycle(hydraulic=True, device="cpu")
+    target = command(0)[1]
+    for speed in (1, None, 0, -1):
+        for _ in range(256):
+            w.drive(target, speed, speed)
+        assert w.data.qvel[0] == pytest.approx(1 if speed is None else speed, abs=0.02)
+        if speed is None:
+            assert not w.data.ctrl[4:].any()
+
+
+def test_pressure_display_and_replay_checks(reference, monkeypatch, tmp_path):
+    case, path, _ = reference
+    w = Cycle(hydraulic=True, replay=path)
+    view = _Cycle(w)
+    w.step(w.hz)
+    outputs = []
+    monkeypatch.setattr(view, "panel", lambda *a: None)
+    monkeypatch.setattr(mj, "mjr_overlay", lambda *a: outputs.append(a[3] + a[4]))
+    view.toolbar(None, None, None)
+    assert "Replay" in outputs[0]
+    assert f"{w.reading['shaft'] / 1000:.1f} kW" in outputs[-1]
+    assert f"{w.reading['flow'].sum() * 60000:.0f} L/min" in outputs[-1]
+    assert w.combined == (case == "mix")
+    with pytest.raises(ValueError, match="scene"):
+        Cycle(replay=path)
+    with np.load(path) as a:
+        fields = dict(a)
+    fields["oil"]["pressure"][1, 0, 0] = 34e6
+    invalid = tmp_path / "invalid.npz"
+    np.savez(invalid, **fields)
+    with pytest.raises(ValueError, match="hydraulic recording"):
+        Cycle(hydraulic=True, replay=invalid)

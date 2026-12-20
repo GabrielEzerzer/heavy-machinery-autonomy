@@ -32,6 +32,13 @@ def validate(oil, priority, power, count):
         or np.any(oil["shaft"] > power + 1e-6)
         or np.any(oil["rail"] > pumps.RELIEF)
         or np.any(oil["flow"].sum(axis=(1, 2)) > pumps.MAX_FLOW + 1e-12)
+        or np.any(oil["flow"] > oil["request"] + 1e-12)
+        or np.any(oil["request"] > INLET + 1e-12)
+        or not np.allclose(
+            oil["shaft"][1:],
+            pumps.AUXILIARY + oil["rail"][1:] * oil["flow"][1:].sum((1, 2)) / pumps.EFFICIENCY,
+            rtol=1e-10,
+        )
         or np.any(oil["pressure"] > transmission.LIMIT)
         or np.any(oil["command"] > transmission.LIMIT)
         or np.any(oil["limited"] != (oil["limited"] == 1))
@@ -83,6 +90,8 @@ class Circuit:
         jac = transmission.lever(data.qpos)
         if command is None:
             command = transmission.targets(jac, effort)
+        else:
+            command = np.asarray(command, dtype=float)
         if command.shape != (6, 2) or not ((command >= 0) & (command <= transmission.LIMIT)).all():
             raise ValueError("Expected twelve valve pressure requests within port limits")
         self.velocity = data.qvel[6:].copy()
