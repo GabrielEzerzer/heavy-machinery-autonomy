@@ -98,22 +98,25 @@ class Circuit:
         if command.shape != (6, 2) or not ((command >= 0) & (command <= transmission.LIMIT)).all():
             raise ValueError("Expected twelve valve pressure requests within port limits")
         self.qpos = data.qpos[7:].copy()
-        predicted = self.dt * jac * transmission.rates(data.qvel)[:, None]
+        rate = jac * transmission.rates(data.qvel)[:, None]
         self.open_return = command == 0
         s = self.sample
         old = s["pressure"]
-        rate = predicted / self.dt
         meter = rate + (command - old) * COMPLIANCE / RESPONSE
         request = np.where(self.open_return, 0, np.clip(meter, 0, INLET))
-        setting = np.minimum(
-            transmission.LIMIT, old + self.dt * np.maximum(request - rate, 0) / COMPLIANCE
-        )
-        supply = pumps.allocate(setting, request, power=self.power, priority=self.priority)
-        if supply.limited:
-            setting = np.minimum(
-                transmission.LIMIT, old + self.dt * np.maximum(supply.flow - rate, 0) / COMPLIANCE
+
+        def pressure_at_flow(flow):
+            return np.minimum(
+                transmission.LIMIT, old + self.dt * np.maximum(flow - rate, 0) / COMPLIANCE
             )
-            supply = pumps.allocate(setting, request, power=self.power, priority=self.priority)
+
+        supply = pumps.allocate(
+            pressure_at_flow(request),
+            request,
+            power=self.power,
+            priority=self.priority,
+            pressure_at_flow=pressure_at_flow,
+        )
         s["command"] = command
         s["request"] = request
         s["flow"] = supply.flow
@@ -122,23 +125,22 @@ class Circuit:
         s["loss"] = supply.shaft - supply.pressure * supply.flow.sum()
         self.start = np.where(self.open_return, 0, old)
         self.net = (supply.flow - s["return_flow"]) * self.dt
-        pressure = chambers.sweep(
-            self.start,
-            np.where(self.open_return, 0, predicted) - self.net,
-            COMPLIANCE,
-            transmission.LIMIT,
-        ).mean
-        data.ctrl[:] = transmission.torques(jac, pressure)
+        predicted, _ = self._sweep(rate * self.dt)
+        data.ctrl[:] = transmission.torques(jac, predicted.mean)
+
+    def _sweep(self, swept):
+        s = self.sample
+        capacity = np.maximum(0, swept + COMPLIANCE * (s["rail"] - self.start))
+        bypass = np.maximum(0, s["flow"] - capacity / self.dt)
+        change = np.where(self.open_return, 0, swept) - self.net + bypass * self.dt
+        return chambers.sweep(self.start, change, COMPLIANCE, transmission.LIMIT), bypass
 
     def settle(self, data):
         s = self.sample
         position = transmission.volume(data.qpos)
         swept = position - self.position
         self.position = position
-        capacity = np.maximum(0, swept + COMPLIANCE * (s["rail"] - self.start))
-        s["bypass"] = np.maximum(0, s["flow"] - capacity / self.dt)
-        change = np.where(self.open_return, 0, swept) - self.net + s["bypass"] * self.dt
-        result = chambers.sweep(self.start, change, COMPLIANCE, transmission.LIMIT)
+        result, s["bypass"] = self._sweep(swept)
         drain = s["pressure"] - self.start
         s["loss"] += np.sum(
             (s["rail"] - result.mean) * (s["flow"] - s["bypass"])

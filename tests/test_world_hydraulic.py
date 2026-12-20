@@ -195,6 +195,46 @@ def test_starved_turn_reprices_supply_after_curtailment():
     np.testing.assert_allclose(totals[0], totals[1], rtol=0.01)
 
 
+@pytest.mark.parametrize("hz", [256, 512])
+def test_pulsed_travel_cannot_draw_work_from_bypassed_oil(hz):
+    w = Cycle(device="cpu", hydraulic=True, hz=hz, power=6000)
+    w.data.qvel[0] = 0.8
+    w.data.qvel[10:] = 0.8 / RADIUS
+    valves = np.zeros((6, 2))
+    error = shaft = 0
+    for i in range(hz):
+        valves[4:, 0] = 0 if i % 2 else 34.3e6
+        w.drive(None, None, None, valves=valves)
+        s = w.reading
+        error += s["residual"]
+        shaft += s["shaft"] / hz
+        assert s["bypass"].sum() < 1e-10
+        if i == 0:
+            assert s["limited"] and s["shaft"] == pytest.approx(6000)
+    assert abs(error) < 0.02 * shaft
+
+
+def test_priority_leaves_a_feasible_rail_for_the_other_ports():
+    priority = np.zeros((6, 2), bool)
+    priority[1, 0] = True
+    w = Cycle(device="cpu", hydraulic=True, priority=priority)
+    s = w.reading
+    p = s["pressure"]
+    p.fill(0)
+    p[1, 0], p[4, 0] = 10e6, 15e6
+    s["stored"] = 0.5 * (COMPLIANCE * p**2).sum()
+    valves = p.copy()
+    valves[1, 0] += 165 / 60000 * 0.012 / COMPLIANCE[1, 0]
+    valves[4, 0] += 105 / 60000 * 0.012 / COMPLIANCE[4, 0]
+    w.oil.apply(w.data, command=valves)
+    w.oil.settle(w.data)
+    assert s["limited"] and s["shaft"] == pytest.approx(65_000)
+    assert s["flow"][1, 0] * 60000 == pytest.approx(165)
+    assert s["rail"] - p[4, 0] == pytest.approx(600_000, abs=200)
+    assert s["bypass"].sum() == 0
+    assert abs(s["residual"]) < 1e-8
+
+
 def test_unexpected_compression_above_supply_diverts_the_inlet_to_tank():
     w = Cycle(device="cpu", hydraulic=True)
     valves = np.zeros((6, 2))
