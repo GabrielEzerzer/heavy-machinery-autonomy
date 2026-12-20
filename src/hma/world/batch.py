@@ -1,0 +1,159 @@
+"""CUDA-resident hydraulic cycles with independent inputs and keyframe resets."""
+
+import mujoco_warp as mjw
+import numpy as np
+import warp as wp
+
+from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
+from hma.world import gpu_hydraulic as gpu
+from hma.world import hydraulic, pumps, transmission
+
+
+class Batch:
+    """Advance tracked machines together. A terrain hook enqueues its kernels during capture."""
+
+    def __init__(
+        self, model, count, *, device="cuda:0", terrain=None, power=hydraulic.RATED, priority=None
+    ):
+        if type(count) is not int or count < 1:
+            raise ValueError("Expected a positive world count")
+        if (model.nq, model.nv, model.nu) != (21, 20, 14) or not model.nkey:
+            raise ValueError("Expected a tracked machine model with a starting keyframe")
+        if not pumps.AUXILIARY < power <= hydraulic.RATED:
+            raise ValueError("Expected shaft power above auxiliaries and within the engine rating")
+        priority = np.zeros((6, 2), bool) if priority is None else np.asarray(priority)
+        if priority.shape != (6, 2) or priority.dtype != bool:
+            raise ValueError("Expected a priority mask for twelve ports")
+        self._priority = sum(1 << int(i) for i in np.flatnonzero(priority))
+        self._power = power
+        self.model = model
+        self.count = count
+        self.dt = model.opt.timestep
+        self.terrain = terrain
+        self.device = wp.get_device(device)
+        if not self.device.is_cuda:
+            raise ValueError("Batch requires a CUDA device")
+        with wp.ScopedDevice(self.device):
+            self.m = mjw.put_model(model)
+            self.m.opt.deterministic = mjw.DeterminismType.CONTACTS | mjw.DeterminismType.CONSTRAINT
+            self.d = mjw.make_data(model, nworld=count, nconmax=128, njmax=400)
+            self._cursor = wp.empty(count, dtype=int)
+            self._before = wp.empty_like(self.d.qpos)
+            self._acc = wp.zeros_like(self.d.qvel)
+            self._inertia = wp.empty_like(self.d.qvel)
+            self._position = wp.empty(count, dtype=gpu.Six)
+            self._samples = wp.empty(count, dtype=gpu.Sample)
+            packed = wp.types.vector(hydraulic.SAMPLE.itemsize // 8, wp.float64)
+            self.oil = self._samples.view(packed).view(wp.float64)
+            self._commands = None
+            self.reset()
+
+    def reset(self, mask=None):
+        """Restore keyframe zero, solver history and static-load pressures in selected worlds."""
+        if mask is not None and (
+            not isinstance(mask, np.ndarray) or mask.shape != (self.count,) or mask.dtype != bool
+        ):
+            raise ValueError("Expected a boolean reset mask with one entry per world")
+        with wp.ScopedDevice(self.device):
+            keys = np.zeros(self.count, np.int32)
+            if mask is not None:
+                keys[~mask] = -1
+            key = wp.array(keys, dtype=int)
+            mjw.reset_data_keyframe(self.m, self.d, key)
+            mjw.fwd_kinematics(self.m, self.d)
+            mjw.com_vel(self.m, self.d)
+            mjw.rne(self.m, self.d)
+            wp.launch(
+                gpu.initialize, self.count, [key, self.d.qpos, self.d.qfrc_bias, self._samples]
+            )
+            if self.terrain is not None:
+                self.terrain.reset(mask)
+
+    def _capture(self, commands):
+        d = self.d
+        with wp.ScopedCapture() as capture:
+            mjw.step1(self.m, d)
+            if self.terrain is not None:
+                d.qfrc_applied.zero_()
+                d.xfrc_applied.zero_()
+                self.terrain.apply(d)
+            if commands.shape[2] == 6:
+                wp.launch(
+                    gpu.acceleration,
+                    (self.count, 4),
+                    [self._cursor, commands, d.qpos, d.qvel, self._acc],
+                )
+                mjw.mul_m(self.m, d, self._inertia, self._acc)
+            wp.launch(
+                gpu.apply,
+                self.count,
+                [
+                    self.dt,
+                    self._power,
+                    self._priority,
+                    self._cursor,
+                    commands,
+                    d.qpos,
+                    d.qvel,
+                    d.qfrc_bias,
+                    d.qfrc_applied,
+                    self._inertia,
+                    self._samples,
+                    self._position,
+                    d.ctrl,
+                ],
+            )
+            wp.copy(self._before, d.qpos)
+            mjw.step2(self.m, d)
+            wp.launch(
+                gpu.settle,
+                self.count,
+                [
+                    self.dt,
+                    self._position,
+                    self._before,
+                    d.qpos,
+                    d.qvel,
+                    d.ctrl,
+                    self._samples,
+                    d.overflow,
+                ],
+            )
+        return capture.graph
+
+    def run(self, commands, *, valves=False):
+        """Upload one [steps, worlds, 6] target or [steps, worlds, 6, 2] valve block."""
+        data = np.asarray(commands, dtype=np.float64, order="C")
+        shape = (self.count, 6, 2) if valves else (self.count, 6)
+        if data.shape[1:] != shape or not len(data) or not np.isfinite(data).all():
+            raise ValueError(f"Expected one or more finite command frames of shape {shape}")
+        if valves:
+            if (data < 0).any() or (data > transmission.LIMIT).any():
+                raise ValueError("Expected valve pressures within port limits")
+        else:
+            lo, hi = np.array(list(JOINT_LIMITS.values())).T
+            angles = data[:, :, 1:4]
+            if (angles < lo - LIMIT_TOLERANCE).any() or (angles > hi + LIMIT_TOLERANCE).any():
+                raise ValueError("Expected joint targets within travel")
+        data = data.reshape(len(data), self.count, -1)
+        with wp.ScopedDevice(self.device):
+            buffer = self._commands
+            if buffer is None or buffer.shape[2] != data.shape[2] or buffer.shape[0] < len(data):
+                buffer = wp.empty(data.shape, dtype=wp.float64)
+                self._graph = self._capture(buffer)
+                self._commands = buffer
+            buffer[: len(data)].assign(data)
+            self._cursor.zero_()
+            for _ in range(len(data)):
+                wp.capture_launch(self._graph)
+            flags = self.d.overflow.numpy()
+            if flags.any():
+                raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
+
+    def snapshot(self):
+        """Copy the current poses, velocities, actuator torques and oil samples to the host."""
+        with wp.ScopedDevice(self.device):
+            q, v, ctrl = (
+                a.numpy().astype(np.float64) for a in (self.d.qpos, self.d.qvel, self.d.ctrl)
+            )
+            return q, v, ctrl, self.oil.numpy().view(hydraulic.SAMPLE).reshape(self.count)

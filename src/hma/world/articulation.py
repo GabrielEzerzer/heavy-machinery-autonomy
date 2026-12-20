@@ -76,7 +76,7 @@ def _soles(base):
         )
 
 
-def articulated_model(payload_kg=0.0, *, tracks=False) -> mj.MjModel:
+def articulated_model(payload_kg=0.0, *, tracks=False, soil_dx=None) -> mj.MjModel:
     """The retained load is a point fixed inside the bucket. Key 0 starts on grade."""
     if not np.isfinite(payload_kg) or payload_kg < 0:
         raise ValueError("Expected a finite nonnegative payload in kg")
@@ -101,7 +101,19 @@ def articulated_model(payload_kg=0.0, *, tracks=False) -> mj.MjModel:
         from hma.world.drive import add_tracks
 
         add_tracks(root, base)
+        if soil_dx is not None:
+            from hma.world.surface import add_surface
+
+            if payload_kg or soil_dx not in (0.1, 0.05):
+                raise ValueError("Digging requires an empty tool and 100 or 50 mm cells")
+            root.remove(root.find("contact"))
+            world.remove(world.find("geom[@name='ground']"))
+            for geom in world.iter("geom"):
+                geom.attrib.update(contype="0", conaffinity="0")
+            add_surface(root, soil_dx)
     else:
+        if soil_dx is not None:
+            raise ValueError("Deformable ground requires moving tracks")
         _soles(base)
     ET.SubElement(
         ET.SubElement(root, "keyframe"),
@@ -151,4 +163,4 @@ def joint_torques(model: mj.MjModel, data: mj.MjData, target) -> np.ndarray:
     acceleration[6:10] = np.clip(20 * (speed - data.qvel[6:10]), -_ACCELERATION, _ACCELERATION)
     effort = np.empty(model.nv)
     mj.mj_mulM(model, data, effort, acceleration)
-    return _bounded_torques(q, effort[6:10] + data.qfrc_bias[6:10])
+    return _bounded_torques(q, effort[6:10] + data.qfrc_bias[6:10] - data.qfrc_applied[6:10])

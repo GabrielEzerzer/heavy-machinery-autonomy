@@ -1,6 +1,6 @@
 # V2 simulation environment
 
-Watch a loaded excavator drive and swing on rigid ground, inspect its geometry or run the contact tests. The [V1 demo](../README.md) runs separately.
+Watch the ZX120 [dig twice and cross its trench](#dig-twice-and-cross-the-trench), inspect the machine or run the rigid ground checks. The [V1 demo](../README.md) runs separately.
 
 ## Inspect the excavator
 
@@ -43,6 +43,66 @@ For the CPU reference, install the base package and select the device explicitly
 python -m pip install -e .
 python -m hma.world --device cpu --scene drop
 ```
+
+## Dig twice and cross the trench
+
+Install the GPU extra above. The soil kernels use Warp even on the CPU. Press Space to start, Right to advance one display frame, R to reset the machine and soil, and Home to restore the camera. The 71 s script sends joint targets and belt speeds at 32 Hz. The six hydraulic functions share the engine. The bucket follows the resulting motion and carries its first load to the side before making a deeper pass.
+
+```sh
+python -m hma.world --scene dig
+python -m hma.world --scene dig --device cpu
+python -m hma.world --scene dig --record ../dig.npz
+python -m hma.world --scene dig --replay ../dig.npz
+```
+
+Recording runs without a window and requires a new path. Replay uses the base install with compatible model and package versions. It restores the machine and changed soil columns at 32 Hz. Forces and hydraulic readings come from the last physics step of each frame. Track loads are vertical reactions. Tool force includes the weight of the soil in the bucket. The brown shape in the bucket represents the carried mass. The ground mesh uses the contact heights at the cell centres. The flat border outside the 20 m square is scenery.
+
+### What changes on the second pass
+
+The [surface](../src/hma/world/terrain.py) starts with 2 m of soil at 1,600 kg/m³ and 30° friction. The [tracks](../src/hma/world/footprint.py) press on the columns under each sole. Permanent shortening lowers the surface without removing mass. Horizontal traction opposes slip up to the friction limit. There is no rigid support plane in this scene.
+
+The [cutting edge](../src/hma/world/cutting.py) sweeps a width of 850 mm. A column is cut when the lip crosses its centre. Drag uses passive earth pressure sampled over 130 mm ahead of the teeth. The tool load enters both the equations of motion and the controller's pressure request. The controller has perfect knowledge of that load. Retained soil adds weight at a fixed point, up to 720 kg. Excess goes to the sides. Tipping discharges soil directly onto the ground.
+
+| CUDA run | Cut | Spilled | Dumped | Positive motor work | Peak resistance without payload weight |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256 Hz, 100 mm | 1,280 kg | 73 kg | 1,208 kg | 178.7 kJ | 1.51 kN |
+| 512 Hz, 100 mm | 1,274 kg | 73 kg | 1,201 kg | 178.3 kJ | 1.51 kN |
+| 256 Hz, 50 mm | 1,274 kg | 74 kg | 1,200 kg | 178.5 kJ | 1.57 kN |
+| 512 Hz, 50 mm | 1,274 kg | 74 kg | 1,200 kg | 178.3 kJ | 1.57 kN |
+
+Values are rounded independently. At 256 Hz with 100 mm cells, the first pass carried 720 kg and the second 488 kg. Before travel, the deepest cut increased from 279 to 427 mm. The ground mass change plus the carried load stayed within 0.00006 kg of zero across the four runs and the matching 256 Hz CPU reference, sampled at 32 Hz. Count spill and discharge in the ground only.
+
+Two controls use the same commands. Removing soil ahead of the machine lowered boom inlet pressure at the start of the first swing from 10.62 to 7.10 MPa. Restoring the ground ahead of the tracks just before travel reduced peak absolute roll from 11.82° to 0.23° at 32 Hz. With the cut intact, the machine reached 8.02 m along the initial travel axis.
+
+**The crossing exposes a contact error.** Each column shortens by at most 10% of its available depth, up to 200 mm. All five runs reached this cap at the far rim. Vertical springs can push the sole up through a steep edge without a corresponding horizontal wall force. At 256 Hz on the 100 mm grid, support briefly reached 153 kN and forward speed reached 1.64 m/s against a 0.75 m/s command. Pitch ranged from −11.23° to +8.45° during travel. Both tracks stayed loaded. [Doubling the shortening limit](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/164#issuecomment-7887650012) increased peak roll to 12.42°. Do not use the crossing to infer obstacle clearance or stability on real ground.
+
+The largest hydraulic energy imbalance in a rolling 250 ms window was 0.22% of shaft input at 256 Hz and 0.055% at 512 Hz. Peak shaft demand was 47.3 kW. The cuts did not exhaust engine power. Cutting resistance was small compared with the full load's 7.06 kN weight. Weight alone misses inertial forces when the bucket accelerates. The assumed vertical edge resistance switches off when the edge moves upward.
+
+The independent columns can leave walls steeper than 75°. There is no slope failure, bucket shell or chassis contact, material in flight or change in payload inertia. A straight 45° pull overcounted mass by 14% on the 100 mm grid and 6.5% on the 50 mm grid. The base crept about 69 mm during digging. A separate drive into a 1.5 m drop produced an invalid state and stopped. Keep deep drops and the boundary of the grid outside the test. See the [soil limits](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/164) and [hydraulic assumptions](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/158).
+
+### Time a batch on CUDA
+
+The [batch](../src/hma/world/batch.py) keeps pressure control, pump allocation, chamber integration, soil and machine dynamics on the GPU. It sends commands and checks for solver errors once per block. The viewer reads one world back for display. To time a headless batch, run this from Python with the GPU extra installed.
+
+```python
+import numpy as np
+from hma.world.articulation import articulated_model
+from hma.world.batch import Batch
+from hma.world.dig import schedule
+from hma.world.terrain import Terrain
+from hma.world.throughput import measure
+
+n = 8
+model = articulated_model(tracks=True, soil_dx=0.1)
+soil = Terrain(model, n, 0.1, "cuda:0")
+batch = Batch(model, n, terrain=soil)
+steps = schedule()[0].repeat(8, axis=0)
+print(measure(batch, np.repeat(steps[:, None], n, axis=1), repeats=3))
+```
+
+On an 8 GB RTX 2060 Super, one world averaged 270 decisions/s across three warm runs, just over one hour per million decisions. Eight worlds reached 2,083 decisions/s and 64 reached 12,509 decisions/s in aggregate. The 64-world run sampled up to 1,352 MiB in use across the GPU. Samples can miss allocation peaks.
+
+The [timing code](../src/hma/world/throughput.py) includes masked resets, state observations, a small neural network forward pass each decision and one gradient update per complete schedule. Its outputs do not steer the machine. Rendering, camera processing, rewards and policy learning are excluded. This measures the cost of scripted simulation with a sample workload.
 
 ## Drive, raise and swing on shared hydraulic power
 
