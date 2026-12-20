@@ -18,8 +18,7 @@ CUDA = pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HM
 def _balance(replay):
     hz, frames = replay.hz, replay.trace
     s = replay.oil_trace[1:]
-    speed = (frames[1:, 27:41] + frames[:-1, 27:41]) / 2
-    work = frames[1:, -14:] * speed / hz
+    work = frames[1:, -14:] * np.diff(frames[:, 7:21], axis=0)
     np.testing.assert_allclose(work.sum(1), s["work"], atol=1e-10)
     flow = s["flow"].sum((1, 2))
     assert np.all(flow <= 210 / 60_000 + 1e-12)
@@ -31,7 +30,7 @@ def _balance(replay):
     error = (s["shaft"] - s["loss"]) / hz - work.sum(1) - np.diff(stored)
     np.testing.assert_allclose(error, s["residual"], atol=1e-10)
     assert abs(error.sum()) < 0.02 * s["shaft"].sum() / hz
-    net = (s["flow"] + s["makeup"] - s["relief"] - s["return_flow"]).sum(0) / hz
+    net = (s["flow"] - s["bypass"] + s["makeup"] - s["relief"] - s["return_flow"]).sum(0) / hz
     inventory = COMPLIANCE * (s["pressure"][-1] - replay.oil_trace["pressure"][0])
     swept = volume(frames[-1, :21]) - volume(frames[0, :21])
     assert abs(net - inventory - swept).sum() < 1e-6
@@ -128,6 +127,62 @@ def test_pressure_commands_repeat_after_reset_and_independent_world_steps():
     np.testing.assert_array_equal(a.reading, b.reading)
     with pytest.raises(ValueError):
         b.drive(None, None, None, valves=LIMIT * np.ones((6, 2)) + 1)
+
+
+@pytest.mark.parametrize("face", [0, 1])
+def test_tiny_pressure_request_at_speed_is_close_to_free_coasting(face):
+    w = Cycle(device="cpu", hydraulic=True)
+    target = command(0)[1]
+    for speed, count in ((1, 256), (None, 32)):
+        for _ in range(count):
+            w.drive(target, speed, speed)
+    initial = w.data.qvel[0]
+    valves = w.reading["command"].copy()
+    valves[4:, face] = 1.0
+    for _ in range(64):
+        w.drive(None, None, None, valves=valves)
+        assert abs(w.data.ctrl[4:]).max() < 1
+    assert w.data.qvel[0] == pytest.approx(initial, abs=0.005)
+
+
+def test_repeated_reversals_balance_pressure_work_at_actual_displacements():
+    w = Cycle(device="cpu", hydraulic=True)
+    shaft = error = 0
+    for i in range(512):
+        valves = np.zeros((6, 2))
+        valves[:, i // 64 % 2] = 20e6
+        w.drive(None, None, None, valves=valves)
+        shaft += w.reading["shaft"] / w.hz
+        error += w.reading["residual"]
+        assert w.reading["loss"] >= 0
+    assert abs(error) < 0.02 * shaft
+
+
+def test_starved_turn_reprices_supply_after_curtailment():
+    totals = []
+    for hz in (256, 512):
+        w = Cycle(device="cpu", hydraulic=True, power=15_000, hz=hz)
+        work = rail = 0
+        for _ in range(3 * hz):
+            w.drive(command(1, True)[1], 1.25, -1.25)
+            work += w.reading["work"]
+            rail += w.reading["rail"] / hz
+            assert w.reading["shaft"] <= 15_000 + 1e-6
+        totals.append([work, rail])
+    np.testing.assert_allclose(totals[0], totals[1], rtol=0.1)
+
+
+def test_unexpected_compression_above_supply_diverts_the_inlet_to_tank():
+    w = Cycle(device="cpu", hydraulic=True)
+    valves = np.zeros((6, 2))
+    valves[0, 0] = 10e6
+    w.oil.apply(w.data, command=valves)
+    w.data.qpos[7] -= 0.02
+    w.oil.settle(w.data)
+    s = w.reading
+    assert s["pressure"][0, 0] > s["rail"]
+    assert s["bypass"][0, 0] == s["flow"][0, 0] > 0
+    assert s["volume_error"] < 1e-12
 
 
 def test_stalled_boom_charges_then_destrokes():
