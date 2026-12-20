@@ -73,6 +73,10 @@ class Batch:
         d = self.d
         with wp.ScopedCapture() as capture:
             mjw.step1(self.m, d)
+            if self.terrain is not None:
+                d.qfrc_applied.zero_()
+                d.xfrc_applied.zero_()
+                self.terrain.apply(d)
             if commands.shape[2] == 6:
                 wp.launch(
                     gpu.acceleration,
@@ -92,16 +96,13 @@ class Batch:
                     d.qpos,
                     d.qvel,
                     d.qfrc_bias,
+                    d.qfrc_applied,
                     self._inertia,
                     self._samples,
                     self._position,
                     d.ctrl,
                 ],
             )
-            if self.terrain is not None:
-                d.qfrc_applied.zero_()
-                d.xfrc_applied.zero_()
-                self.terrain.apply(d)
             wp.copy(self._before, d.qpos)
             mjw.step2(self.m, d)
             wp.launch(

@@ -9,6 +9,11 @@ import numpy as np
 
 _SPEEDS = (0.125, 0.25, 0.5, 1, 2, 4)
 _PANEL = (0.09, 0.11, 0.14)
+_DIG_TARGET = (4.0, 1.1, 1.2)
+_DIG_VIEW = (16.5, 125, -29)
+_LOOSE, _HEAP = 1600, 0.5
+_MOUND, _MOUND_BACK, _MOUND_HEIGHT = np.array([0.45, 0.39, 0.32]), -0.75, 0.42
+_LOAD_RGBA = (0.46, 0.33, 0.21, 1)
 
 
 class _Viewer:
@@ -32,7 +37,8 @@ class _Viewer:
     def advance(self, now):
         if self.playing and self.last is not None:
             elapsed = min(now - self.last, 0.1)
-            self.fraction += elapsed * _SPEEDS[self.speed] / self.world.model.opt.timestep
+            dt = getattr(self.world, "frame_dt", self.world.model.opt.timestep)
+            self.fraction += elapsed * _SPEEDS[self.speed] / dt
             count = int(self.fraction + 1e-9)
             if count:
                 self.world.step(count)
@@ -109,6 +115,9 @@ class _Viewer:
             self.camera.lookat[2] = max(self.min_height, self.camera.lookat[2])
 
     min_height = 0
+
+    def decorate(self, scene, context):
+        pass
 
     def scroll(self, window, dx, dy):
         mj.mjv_moveCamera(self.world.model, mj.mjtMouse.mjMOUSE_ZOOM, 0, 0.04 * dy, self.camera)
@@ -221,6 +230,77 @@ class _Cycle(_Viewer):
                 f"{s['shaft'] / 1000:.1f} kW\n{left:.1f} / {right:.1f}",
                 context,
             )
+
+
+class _Dig(_Cycle):
+    def __init__(self, world):
+        super().__init__(world)
+        self.baseline = self.shown = None
+        self.clock = -1.0
+
+    def home(self):
+        camera = mj.MjvCamera()
+        camera.lookat[:] = _DIG_TARGET
+        camera.distance, camera.azimuth, camera.elevation = _DIG_VIEW
+        return camera
+
+    def decorate(self, scene, context):
+        from hma.world.surface import heights, paint
+
+        model, data = self.world.model, self.world.data
+        if self.baseline is None or data.time < self.clock:
+            self.baseline, self.shown = heights(model), None
+        self.clock = data.time
+        for geom in scene.geoms[: scene.ngeom]:
+            if geom.objtype == mj.mjtObj.mjOBJ_GEOM and model.geom_bodyid[geom.objid] == 0:
+                geom.castshadow = 0
+        if self.shown is None or not np.array_equal(self.shown, model.hfield_data):
+            paint(model, self.baseline)
+            mj.mjr_uploadHField(model, context, model.hfield("soil").id)
+            texture = model.mat_texid[model.mat("soil").id, mj.mjtTextureRole.mjTEXROLE_RGB]
+            mj.mjr_uploadTexture(model, context, texture)
+            self.shown = model.hfield_data.copy()
+        carried = float(self.world.inventory[1])
+        if carried <= 0 or scene.ngeom >= scene.maxgeom:
+            return
+        size = min(1.15, np.cbrt(carried / _LOOSE / _HEAP)) * _MOUND
+        bucket = data.body("bucket")
+        rotation = bucket.xmat.reshape(3, 3)
+        load = scene.geoms[scene.ngeom]
+        mj.mjv_initGeom(
+            load,
+            mj.mjtGeom.mjGEOM_ELLIPSOID,
+            size,
+            bucket.xpos + rotation @ (_MOUND_BACK + size[0], 0, _MOUND_HEIGHT),
+            rotation.ravel(),
+            np.array(_LOAD_RGBA, np.float32),
+        )
+        load.category, load.specular, load.shininess = mj.mjtCatBit.mjCAT_DECOR, 0.05, 0.1
+        scene.ngeom += 1
+
+    def toolbar(self, window, viewport, context):
+        _Viewer.toolbar(self, window, viewport, context)
+        if self.help:
+            return
+        w = self.world
+        excavated, carried, spill, dumped = w.inventory
+        left, right = np.asarray(w.loads) / 1000
+        mj.mjr_overlay(
+            mj.mjtFont.mjFONT_NORMAL,
+            mj.mjtGridPos.mjGRID_TOPLEFT,
+            viewport,
+            f"ZX120    {w.device}\nIn bucket\nDumped\nSpill\nExcavated",
+            f"{w.stage}\n{carried:,.0f} kg\n{dumped:,.0f} kg\n{spill:,.0f} kg\n{excavated:,.0f} kg",
+            context,
+        )
+        mj.mjr_overlay(
+            mj.mjtFont.mjFONT_NORMAL,
+            mj.mjtGridPos.mjGRID_TOPRIGHT,
+            viewport,
+            "Tracks L / R\nForce at tool\nShaft",
+            f"{left:.1f} / {right:.1f} kN\n{w.tool_force / 1000:.1f} kN\n{w.shaft / 1000:.1f} kW",
+            context,
+        )
 
 
 class _Support(_Viewer):
@@ -366,6 +446,73 @@ def lighting(scene):
             geom.castshadow = 0
 
 
+def _viewer(world):
+    if hasattr(world, "pose"):
+        return _Inspector(world)
+    return {"support": _Support, "cycle": _Cycle, "dig": _Dig}.get(world.scene, _Viewer)(world)
+
+
+def _draw(viewer, window, scene, context, viewport):
+    world = viewer.world
+    mj.mjv_updateScene(
+        world.model, world.data, viewer.options, None, viewer.camera, mj.mjtCatBit.mjCAT_ALL, scene
+    )
+    if isinstance(viewer, (_Inspector, _Support, _Cycle)):
+        lighting(scene)
+    viewer.decorate(scene, context)
+    if isinstance(viewer, _Inspector):
+        width, height = viewport.width, viewport.height
+        inset = round(
+            100 * min(glfw.get_window_content_scale(window)[0], width / 616, height / 320)
+        )
+        mj.mjr_render(mj.MjrRect(0, inset, width, height - inset), scene, context)
+        mj.mjr_rectangle(mj.MjrRect(0, 0, width, inset), *_PANEL, 1)
+    else:
+        mj.mjr_render(viewport, scene, context)
+    viewer.toolbar(window, viewport, context)
+
+
+class Offscreen:
+    """Render the interactive view and readouts of the current state from a hidden window."""
+
+    def __init__(self, world, width=1280, height=800):
+        if not glfw.init():
+            raise RuntimeError("Could not initialise GLFW")
+        glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
+        self.window = glfw.create_window(width, height, "HMA World", None, None)
+        if not self.window:
+            glfw.terminate()
+            raise RuntimeError("Could not create a hidden OpenGL window")
+        glfw.make_context_current(self.window)
+        self.viewer = _viewer(world)
+        self.scene = mj.MjvScene(world.model, maxgeom=world.model.ngeom + 100)
+        self.context = mj.MjrContext(world.model, mj.mjtFontScale.mjFONTSCALE_100)
+        mj.mjr_resizeOffscreen(width, height, self.context)
+        mj.mjr_setBuffer(mj.mjtFramebuffer.mjFB_OFFSCREEN, self.context)
+        self.viewport = mj.MjrRect(0, 0, width, height)
+
+    def frame(self) -> np.ndarray:
+        """Return the current state as top-down rows of RGB pixels."""
+        glfw.make_context_current(self.window)
+        _draw(self.viewer, self.window, self.scene, self.context, self.viewport)
+        rgb = np.empty((self.viewport.height, self.viewport.width, 3), np.uint8)
+        mj.mjr_readPixels(rgb, None, self.viewport, self.context)
+        return rgb[::-1]
+
+    def close(self):
+        if self.window:
+            self.context.free()
+            glfw.destroy_window(self.window)
+            glfw.terminate()
+            self.window = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
 def run(world) -> None:
     if not glfw.init():
         raise RuntimeError("Could not initialise GLFW")
@@ -377,14 +524,7 @@ def run(world) -> None:
         glfw.set_window_size_limits(window, 640, 360, glfw.DONT_CARE, glfw.DONT_CARE)
         glfw.make_context_current(window)
         glfw.swap_interval(1)
-        if hasattr(world, "pose"):
-            viewer = _Inspector(world)
-        elif world.scene == "support":
-            viewer = _Support(world)
-        elif world.scene == "cycle":
-            viewer = _Cycle(world)
-        else:
-            viewer = _Viewer(world)
+        viewer = _viewer(world)
         glfw.set_key_callback(window, viewer.key)
         glfw.set_mouse_button_callback(window, viewer.mouse)
         glfw.set_cursor_pos_callback(window, viewer.move)
@@ -399,28 +539,7 @@ def run(world) -> None:
                     glfw.wait_events()
                     continue
                 viewer.advance(time.perf_counter())
-                viewport = mj.MjrRect(0, 0, width, height)
-                mj.mjv_updateScene(
-                    world.model,
-                    world.data,
-                    viewer.options,
-                    None,
-                    viewer.camera,
-                    mj.mjtCatBit.mjCAT_ALL,
-                    scene,
-                )
-                if isinstance(viewer, (_Inspector, _Support, _Cycle)):
-                    lighting(scene)
-                if isinstance(viewer, _Inspector):
-                    inset = round(
-                        100
-                        * min(glfw.get_window_content_scale(window)[0], width / 616, height / 320)
-                    )
-                    mj.mjr_render(mj.MjrRect(0, inset, width, height - inset), scene, context)
-                    mj.mjr_rectangle(mj.MjrRect(0, 0, width, inset), *_PANEL, 1)
-                else:
-                    mj.mjr_render(viewport, scene, context)
-                viewer.toolbar(window, viewport, context)
+                _draw(viewer, window, scene, context, mj.MjrRect(0, 0, width, height))
                 glfw.swap_buffers(window)
                 if viewer.playing:
                     glfw.poll_events()

@@ -230,6 +230,7 @@ def apply(
     q: wp.array2d[float],
     v: wp.array2d[float],
     bias: wp.array2d[float],
+    load: wp.array2d[float],
     inertia: wp.array2d[float],
     oil: wp.array[Sample],
     position: wp.array[Six],
@@ -248,7 +249,7 @@ def apply(
         effort = F(0.0)
         if commands.shape[2] == 6:
             if j < 4:
-                effort = F(inertia[w, 6 + j]) + F(bias[w, 6 + j])
+                effort = F(inertia[w, 6 + j]) + F(bias[w, 6 + j]) - F(load[w, 6 + j])
             else:
                 target = wp.clamp(commands[t, w, j], -BELT, BELT)
                 effort = F(12000.0) * (target / RADIUS - speed)
@@ -333,4 +334,4 @@ def settle(
     for j in range(20):
         valid = valid and wp.isfinite(v[w, j])
     if not valid:
-        overflow[w] = overflow[w] | 256
+        overflow[w] = overflow[w] | (1 << 30)

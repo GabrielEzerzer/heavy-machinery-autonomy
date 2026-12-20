@@ -16,9 +16,10 @@ def main() -> None:
             "support",
             "cycle",
             "hydraulic",
+            "dig",
         ),
         default="empty",
-        help="cycle uses separate motors, hydraulic shares one engine across all motion",
+        help="cycle uses separate motors, hydraulic shares one engine, dig adds deformable soil",
     )
     parser.add_argument(
         "--device",
@@ -40,8 +41,8 @@ def main() -> None:
     files.add_argument("--replay", metavar="FILE", help="view a saved cycle without stepping")
     args = parser.parse_args()
     cycle = args.scene in ("cycle", "hydraulic")
-    if (args.record or args.replay) and not cycle:
-        parser.error("--record and --replay require --scene cycle or hydraulic")
+    if (args.record or args.replay) and not cycle and args.scene != "dig":
+        parser.error("--record and --replay require --scene cycle, hydraulic or dig")
     if args.replay and args.device:
         parser.error("Replay uses recorded states. Omit --device.")
     if args.near_lift and (not cycle or args.replay):
@@ -55,7 +56,11 @@ def main() -> None:
     from hma.world.viewer import run
 
     try:
-        if cycle:
+        if args.scene == "dig":
+            from hma.world.dig import Dig
+
+            world = Dig(device=args.device or "cuda:0", replay=args.replay)
+        elif cycle:
             from hma.world.cycle import Cycle
 
             world = Cycle(
@@ -65,9 +70,6 @@ def main() -> None:
                 hydraulic=args.scene == "hydraulic",
                 combined=args.combined,
             )
-            if args.record:
-                world.record(args.record)
-                return
         elif args.scene == "excavator":
             from hma.world.excavator import Excavator
 
@@ -76,6 +78,9 @@ def main() -> None:
             world = Excavator()
         else:
             world = World(args.scene, device=args.device or "cuda:0", side_reach=args.side_reach)
+        if args.record:
+            world.record(args.record)
+            return
         run(world)
     except (RuntimeError, ValueError, OSError, KeyError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")

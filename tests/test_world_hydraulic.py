@@ -67,10 +67,16 @@ def _run(path, device, hz, case):
     )
     w.record(path)
     replay = Cycle(hydraulic=True, replay=path)
-    work = _balance(replay)
-    lift, contact, drop = _events(replay)
+    result = _score(replay, case)
     np.testing.assert_array_equal(replay.reading, w.reading)
     np.testing.assert_array_equal(replay.data.qpos, w.data.qpos)
+    return result
+
+
+def _score(replay, case):
+    hz = replay.hz
+    work = _balance(replay)
+    lift, contact, drop = _events(replay)
     f = replay.trace
     if case == "over":
         assert 12 < lift < contact < 15
@@ -79,7 +85,7 @@ def _run(path, device, hz, case):
     assert f[int(2.5 * hz), 0] > 1 and drop > 0.5
     assert np.degrees(f[-1, 7]) == pytest.approx(90, abs=2)
     assert np.linalg.norm(f[-1, 21:24]) < 0.01
-    loads = track_loads(w.model, w.data)
+    loads = track_loads(replay.model, replay.data)
     assert loads.min() > 0 and loads.sum() == pytest.approx(12250 * 9.81, rel=0.01)
     if case == "mix":
         assert replay.oil_trace["limited"].sum() > hz
@@ -102,11 +108,32 @@ def reference(request, tmp_path_factory):
         ("cpu", 512),
         pytest.param("cuda:0", 256, marks=CUDA),
         pytest.param("cuda:0", 512, marks=CUDA),
+        pytest.param("batch", 256, marks=CUDA),
+        pytest.param("batch", 512, marks=CUDA),
     ],
 )
 def test_device_and_rate(reference, device, hz, tmp_path):
     case, _, base = reference
-    result = _run(tmp_path / "cycle.npz", device, hz, case)
+    if device == "batch":
+        from hma.world.batch import Batch
+        from hma.world.hydraulic import SAMPLE
+
+        w = Cycle(
+            device="cpu", hz=hz, hydraulic=True, near_lift=case == "over", combined=case == "mix"
+        )
+        batch = Batch(w.model, 1)
+        w.trace = np.empty((15 * hz + 1, 55))
+        w.oil_trace = np.empty(len(w.trace), dtype=SAMPLE)
+        for i in range(len(w.trace)):
+            if i:
+                _, q, speed = command((i - 1) / hz, w.combined)
+                batch.run(np.r_[q, speed, speed][None, None, :])
+            q, v, ctrl, oil = batch.snapshot()
+            w.trace[i] = np.concatenate((q[0], v[0], ctrl[0]))
+            w.oil_trace[i] = oil[0]
+        result = _score(w, case)
+    else:
+        result = _run(tmp_path / "cycle.npz", device, hz, case)
     if case == "over":
         np.testing.assert_allclose(result, base, rtol=0, atol=0.1)
         return

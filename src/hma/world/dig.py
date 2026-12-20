@@ -1,0 +1,302 @@
+"""Two scripted passes through a shared soil bed. Targets are angles, never imposed tool poses.
+Snapshots at 32 Hz include changed columns and the last substep of hydraulic and contact data.
+"""
+
+from pathlib import Path
+from zipfile import BadZipFile
+
+import mujoco as mj
+import numpy as np
+
+from hma.machine.kinematics import BOOM_PIVOT, inverse_kinematics
+from hma.world import hydraulic
+from hma.world.articulation import articulated_model, sync
+from hma.world.cycle import _signature
+from hma.world.excavator import POSES
+from hma.world.surface import update_surface
+
+FPS = 32
+
+
+def _target(swing, reach, height, pitch):
+    q = inverse_kinematics(np.array([reach, BOOM_PIVOT[1], height]), np.radians(pitch))
+    q[0] = np.radians(swing)
+    return q
+
+
+def schedule():
+    """Sample each joint ramp at the controller rate, with a deeper second pass."""
+    rows, stages = [], []
+    start = np.r_[np.radians(POSES["Ready"]), 0, 0]
+
+    def move(name, duration, q, speed=0.0):
+        nonlocal start
+        end = np.r_[q, speed, speed]
+        frames = round(duration * FPS)
+        rows.append(np.linspace(start, end, frames + 1)[1:])
+        stages.extend([name] * frames)
+        start = end
+
+    ready = start[:4]
+    move("Settle", 1, ready)
+    reach = _target(-10, 6, 0.4, 126)
+    carry = _target(-10, 3.4, 1.7, 167)
+    aside = _target(65, 3.4, 1.7, 167)
+    dump = _target(65, 5, 1.6, 90)
+    for i, depth in enumerate((0.16, 0.30), 1):
+        move(f"Reach {i}", 3.5, reach)
+        move(f"Enter {i}", 1.5, _target(-10, 6, -depth, 126))
+        move(f"Cut {i}", 1.75, _target(-10, 5, -depth, 130))
+        move(f"Cut {i}", 1.5, _target(-10, 4, -depth, 140))
+        move(f"Curl {i}", 1.25, _target(-10, 3.3, 0.15, 155))
+        move(f"Lift {i}", 2, carry)
+        move(f"Swing {i}", 4.5, aside)
+        move(f"Tip {i}", 2.5, dump)
+        move(f"Dump {i}", 1, dump)
+        move(f"Retract {i}", 2.5, aside)
+        move(f"Return {i}", 4.5, carry)
+    move("Stow", 4, _target(65, 2.4, 2.4, 167))
+    travel = start[:4]
+    move("Drive", 1, travel, 0.75)
+    move("Cross cut", 9.5, travel, 0.75)
+    move("Brake", 1, travel)
+    move("Hold", 1.5, travel)
+    return np.vstack(rows), stages
+
+
+class Dig:
+    scene = "dig"
+    frame_dt = 1 / FPS
+
+    def __init__(self, *, device="cuda:0", dx=0.1, hz=256, replay=None):
+        self.commands, self._stages = schedule()
+        self.device = device if replay is None else "Replay"
+        self._frames = None
+        self.batch = None
+        if replay is not None:
+            self._read(replay)
+            dx, hz = self._dx, self.hz
+        if dx not in (0.1, 0.05) or hz not in (256, 512):
+            raise ValueError("Expected 100 or 50 mm cells and a rate of 256 or 512 Hz")
+        self._dx, self.hz = dx, hz
+        self.model = model = articulated_model(tracks=True, soil_dx=dx)
+        model.opt.timestep = 1 / hz
+        self.data = mj.MjData(model)
+        self._signature = _signature(model)
+        if replay is None:
+            try:
+                from hma.world.terrain import Terrain
+
+                self.terrain = Terrain(model, 1, dx, device)
+                if device != "cpu":
+                    from hma.world.batch import Batch
+
+                    self.batch = Batch(model, 1, device=device, terrain=self.terrain)
+            except ModuleNotFoundError as e:
+                if e.name not in ("warp", "mujoco_warp"):
+                    raise
+                raise RuntimeError(
+                    'Install the simulation extra with pip install -e ".[gpu]"'
+                ) from e
+        else:
+            self._validate()
+        self.reset()
+
+    @property
+    def finished(self):
+        return self.index == len(self.commands)
+
+    @property
+    def stage(self):
+        return self._stages[max(self.index - 1, 0)]
+
+    @property
+    def shaft(self):
+        return self.oil["shaft"]
+
+    @property
+    def tool_force(self):
+        return np.linalg.norm(self.wrench[3:])
+
+    def reset(self):
+        self.index = 0
+        mj.mj_resetDataKeyframe(self.model, self.data, 0)
+        sync(self.model, self.data)
+        self.inventory = np.zeros(4)
+        self.loads = np.zeros(2)
+        self.wrench = np.zeros(6)
+        self.height = np.zeros((round(20 / self._dx),) * 2, dtype=np.float32)
+        self.compaction = np.zeros_like(self.height)
+        if self._frames is not None:
+            self._restore(0)
+        else:
+            if self.batch is not None:
+                self.batch.reset()
+            else:
+                self.terrain.reset()
+                self.circuit = hydraulic.Circuit(self.model, self.data)
+            self._sample()
+        update_surface(self.model, self.height)
+
+    def _sample(self):
+        if self.batch is not None:
+            q, v, ctrl, oil = self.batch.snapshot()
+            self.data.qpos[:], self.data.qvel[:], self.data.ctrl[:] = q[0], v[0], ctrl[0]
+            self.data.time = self.index / FPS
+            self.oil = oil[0]
+        else:
+            self.oil = self.circuit.sample.copy()
+        terrain = self.terrain
+        self.height[:] = terrain.height.numpy()[0]
+        self.compaction[:] = terrain.compaction.numpy()[0]
+        self.inventory[:] = terrain.tool.inventory.numpy()[0]
+        if self.index:
+            self.loads[:] = terrain.tracks.loads.numpy()[0]
+            self.wrench[:] = terrain.wrench.numpy()[0, 1]
+        if (
+            not np.isfinite(self.data.qpos).all()
+            or not np.isfinite(self.data.qvel).all()
+            or not np.isfinite(self.inventory).all()
+            or not np.isfinite(self.compaction).all()
+            or self.data.time != self.index / FPS
+        ):
+            raise RuntimeError("Invalid excavation dynamics")
+
+    def _cpu(self, commands):
+        m, d = self.model, self.data
+        for row in commands:
+            mj.mj_step1(m, d)
+            self.terrain.apply_cpu(m, d)
+            self.circuit.apply(d, hydraulic.demands(m, d, row[:4], *row[4:]))
+            mj.mj_step2(m, d)
+            self.circuit.settle(d)
+
+    def step(self, count=1):
+        if type(count) is not int or count < 1:
+            raise ValueError("Expected a positive number of frames")
+        before = self.index
+        self.index = min(before + count, len(self.commands))
+        if self.index == before:
+            return
+        if self._frames is not None:
+            self._restore(before)
+        else:
+            commands = self.commands[before : self.index].repeat(self.hz // FPS, axis=0)
+            if self.batch is None:
+                self._cpu(commands)
+            else:
+                self.batch.run(commands[:, None, :])
+            self._sample()
+        sync(self.model, self.data)
+        update_surface(self.model, self.height)
+
+    def record(self, path):
+        if self._frames is not None or Path(path).exists():
+            raise ValueError("Record a new run to an unused path")
+        self.reset()
+        frames, samples, cells, values = [], [], [], []
+        offsets = [0]
+        previous = np.zeros((2, self.height.size), dtype=np.float32)
+        d = self.data
+        while True:
+            frames.append(
+                np.concatenate(
+                    (
+                        d.qpos,
+                        d.qvel,
+                        d.ctrl,
+                        self.inventory,
+                        self.loads,
+                        self.wrench,
+                    )
+                )
+            )
+            samples.append(self.oil.copy())
+            surface = np.stack((self.height.ravel(), self.compaction.ravel()))
+            changed = np.flatnonzero(np.any(previous != surface, axis=0)).astype(np.int32)
+            cells.append(changed)
+            values.append(surface[:, changed].T)
+            offsets.append(offsets[-1] + len(changed))
+            previous = surface
+            if self.finished:
+                break
+            self.step()
+        with open(path, "xb") as f:
+            np.savez_compressed(
+                f,
+                dx=self._dx,
+                hz=self.hz,
+                model_sha256=self._signature,
+                commands=self.commands,
+                frames=frames,
+                oil=samples,
+                offsets=offsets,
+                cells=np.concatenate(cells),
+                values=np.vstack(values),
+            )
+
+    def _read(self, path):
+        try:
+            archive = np.load(path, allow_pickle=False)
+            if not isinstance(archive, np.lib.npyio.NpzFile):
+                raise ValueError("Expected an NPZ excavation recording")
+            with archive as a:
+                self._dx, self.hz = a["dx"].item(), a["hz"].item()
+                self._identity = a["model_sha256"].item()
+                if not np.array_equal(a["commands"], self.commands):
+                    raise ValueError("Recording uses different targets")
+                self._frames, self._oil = a["frames"], a["oil"]
+                self._offsets, self._cells, self._values = a["offsets"], a["cells"], a["values"]
+        except (AttributeError, BadZipFile, EOFError, KeyError) as e:
+            raise ValueError("Incomplete excavation recording") from e
+
+    def _validate(self):
+        count = len(self.commands) + 1
+        f, offsets, cells, values = self._frames, self._offsets, self._cells, self._values
+        if (
+            self._identity != self._signature
+            or type(self.hz) is not int
+            or not all(isinstance(a, np.ndarray) for a in (f, offsets, cells, values))
+            or f.shape != (count, self.model.nq + self.model.nv + self.model.nu + 12)
+            or f.dtype != np.float64
+            or not np.isfinite(f).all()
+            or not np.allclose(np.linalg.norm(f[:, 3:7], axis=1), 1, atol=1e-5)
+            or (f[:, -12:-8] < -1e-6).any()
+            or (f[:, -11] > 720.000001).any()
+            or np.any(np.diff(f[:, [-12, -10, -9]], axis=0) < -1e-6)
+            or not np.allclose(f[:, -12], f[:, -11:-8].sum(axis=1), atol=1e-5)
+            or offsets.shape != (count + 1,)
+            or offsets.dtype != np.int64
+            or offsets[0] != 0
+            or offsets[1] != 0
+            or np.any(offsets[1:] < offsets[:-1])
+            or cells.ndim != 1
+            or cells.dtype != np.int32
+            or offsets[-1] != cells.size
+            or np.any(cells < 0)
+            or np.any(cells >= round(20 / self._dx) ** 2)
+            or values.shape != (cells.size, 2)
+            or values.dtype != np.float32
+            or not np.isfinite(values).all()
+            or np.any(np.abs(values) > 2)
+            or np.any(values[:, 1] < 0)
+        ):
+            raise ValueError("Invalid excavation recording")
+        hydraulic.validate(self._oil, np.zeros((6, 2), bool), hydraulic.RATED, count)
+
+    def _restore(self, before):
+        f = self._frames[self.index]
+        m, d = self.model, self.data
+        d.time = self.index / FPS
+        d.qpos[:] = f[: m.nq]
+        d.qvel[:] = f[m.nq : m.nq + m.nv]
+        d.ctrl[:] = f[-12 - m.nu : -12]
+        self.inventory[:] = f[-12:-8]
+        self.loads[:] = f[-8:-6]
+        self.wrench[:] = f[-6:]
+        self.oil = self._oil[self.index]
+        for i in range(before + 1, self.index + 1):
+            change = slice(self._offsets[i], self._offsets[i + 1])
+            indices = self._cells[change]
+            self.height.ravel()[indices] = self._values[change, 0]
+            self.compaction.ravel()[indices] = self._values[change, 1]
