@@ -8,8 +8,8 @@ import pytest
 
 from hma.world.cycle import Cycle, command
 from hma.world.drive import RADIUS
-from hma.world.hydraulic import COMPLIANCE, track_loads
-from hma.world.transmission import LIMIT, volume
+from hma.world.hydraulic import COMPLIANCE, demands, track_loads
+from hma.world.transmission import LIMIT, lever, targets, volume
 from hma.world.viewer import _Cycle
 
 CUDA = pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
@@ -40,6 +40,10 @@ def _balance(replay):
 
 def _events(w):
     m, d, h = w.model, w.data, w.hz
+    requested = w.oil_trace["command"][1:, 1:4] >= 0.99 * LIMIT[1:4]
+    loaded = w.oil_trace["pressure"][1:, 1:4] >= 0.99 * LIMIT[1:4]
+    slow = abs(np.diff(w.trace[:, 8:11], axis=0)) * h < 0.01
+    assert not (requested & loaded & slow[:, :, None]).any()
     roller = {m.geom(f"{side}_{i}").id for side in ("left", "right") for i in range(5)}
     right = [m.geom(f"right_{i}").id for i in range(5)]
     lift = contact = None
@@ -185,17 +189,19 @@ def test_unexpected_compression_above_supply_diverts_the_inlet_to_tank():
     assert s["volume_error"] < 1e-12
 
 
-def test_stalled_boom_charges_then_destrokes():
+def test_bucket_at_curl_stop_holds_pressure_without_flow():
     w = Cycle(device="cpu", hydraulic=True)
-    valves = np.zeros((6, 2))
-    valves[1, 0] = 34.3e6
-    for _ in range(w.hz // 2):
-        w.oil.apply(w.data, command=valves)
-        w.oil.settle(w.data)
-    assert w.reading["pressure"][1, 0] == pytest.approx(34.3e6)
-    assert abs(w.data.ctrl[1]) > 100_000
-    assert w.reading["shaft"] == pytest.approx(3000)
-    assert w.reading["work"] == 0
+    ready = command(0)[1]
+    for _ in range(4 * w.hz):
+        effort = demands(w.model, w.data, ready, 0, 0)
+        valves = targets(lever(w.data.qpos), effort)
+        valves[3] = [34.3e6, 0]
+        w.drive(None, None, None, valves=valves)
+    assert np.degrees(w.data.qpos[10]) == pytest.approx(143, abs=0.2)
+    assert abs(w.data.qvel[9]) < 0.001
+    assert w.reading["pressure"][3, 0] == pytest.approx(34.3e6)
+    assert w.reading["flow"][3].sum() < 1e-8
+    assert w.reading["shaft"] == pytest.approx(3000, abs=1)
 
 
 def test_competing_flow_slows_travel_and_recovers():

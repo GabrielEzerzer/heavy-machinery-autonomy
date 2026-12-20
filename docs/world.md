@@ -69,7 +69,7 @@ The [ZX120 specification, printed pages 4–5](https://machineryline.info/img/pd
 
 ### What the checks show
 
-An [ideal bucket cylinder](../tests/test_world_chambers.py) at 60 L/min against 60 kN extended at 0.127 m/s and retracted at 0.250 m/s. Each 855 mm stroke delivered 51.3 kJ. A blocked boom charged to relief and stopped drawing flow. These checks cover arithmetic and conservation. They cannot establish actual valve behaviour.
+An [ideal bucket cylinder](../tests/test_world_chambers.py) at 60 L/min against 60 kN extended at 0.127 m/s and retracted at 0.250 m/s. Each 855 mm stroke delivered 51.3 kJ. In the assembled machine, a sustained curl command drove the bucket to 143.12° against the compliant 143° stop. Pressure reached 34.3 MPa while flow fell effectively to zero. These checks cover arithmetic and conservation. They cannot establish actual valve behaviour.
 
 In the simultaneous test at 256 Hz, travel alone covered 1.08 m by 1.5 s. Adding the raise and swing left 0.54 m. Reducing the shaft limit to 40 kW left 0.36 m. Giving the boom priority increased its mean inlet flow from 60 to 67 L/min between 0.25 and 1.5 s and reduced travel to 0.52 m. After braking, all three cases reached the raised boom target with spare supply. In a separate skid turn, adding the same motions reduced base rotation speed at 1.5 s from 0.42 to 0.24 rad/s.
 
