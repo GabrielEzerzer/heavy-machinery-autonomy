@@ -77,7 +77,7 @@ class Dig:
         if replay is not None:
             self._read(replay)
             dx, hz = self._dx, self.hz
-        if dx not in (0.1, 0.05) or hz not in (256, 512):
+        if dx not in (0.1, 0.05) or type(hz) is not int or hz not in (256, 512):
             raise ValueError("Expected 100 or 50 mm cells and a rate of 256 or 512 Hz")
         self._dx, self.hz = dx, hz
         self.model = model = articulated_model(tracks=True, soil_dx=dx)
@@ -157,8 +157,13 @@ class Dig:
         if (
             not np.isfinite(self.data.qpos).all()
             or not np.isfinite(self.data.qvel).all()
+            or not np.isfinite(self.data.ctrl).all()
             or not np.isfinite(self.inventory).all()
+            or not np.isfinite(self.loads).all()
+            or not np.isfinite(self.wrench).all()
+            or not np.isfinite(self.height).all()
             or not np.isfinite(self.compaction).all()
+            or not np.isfinite(self.oil.reshape(1).view(np.float64)).all()
             or self.data.time != self.index / FPS
         ):
             raise RuntimeError("Invalid excavation dynamics")
@@ -262,13 +267,13 @@ class Dig:
         f, offsets, cells, values = self._frames, self._offsets, self._cells, self._values
         if (
             self._identity != self._signature
-            or type(self.hz) is not int
             or not all(isinstance(a, np.ndarray) for a in (f, offsets, cells, values))
             or f.shape != (count, self.model.nq + self.model.nv + self.model.nu + 12)
             or f.dtype != np.float64
             or not np.isfinite(f).all()
             or not np.allclose(np.linalg.norm(f[:, 3:7], axis=1), 1, atol=1e-5)
             or (f[:, -12:-8] < -1e-6).any()
+            or (f[:, -8:-6] < 0).any()
             or (f[:, -11] > 720.000001).any()
             or np.any(np.diff(f[:, [-12, -10, -9]], axis=0) < -1e-6)
             or not np.allclose(f[:, -12], f[:, -11:-8].sum(axis=1), atol=1e-5)

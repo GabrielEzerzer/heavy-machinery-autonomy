@@ -64,6 +64,25 @@ def test_wrench_and_twist_against_native_free_base():
         )
 
 
+def test_cpu_settles_repeats_and_rejects_bad_samples():
+    pytest.importorskip("warp")
+    with pytest.raises(ValueError):
+        Dig(device="cpu", hz=256.0)
+    w = Dig(device="cpu")
+    w.step(FPS)
+    assert w.loads.sum() == pytest.approx(12000 * 9.81, rel=0.01)
+    q, ground = w.data.qpos.copy(), w.height.copy()
+    assert ground.min() < -0.01
+    w.reset()
+    assert not w.height.any()
+    w.step(FPS)
+    np.testing.assert_array_equal(w.data.qpos, q)
+    np.testing.assert_array_equal(w.height, ground)
+    w.circuit.sample["rail"] = np.nan
+    with pytest.raises(RuntimeError, match="Invalid excavation"):
+        w._sample()
+
+
 @CUDA
 def test_persistent_cuts_replay_and_reset(tmp_path):
     from hma.world.viewer import _Dig
@@ -110,6 +129,9 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
         assert not sim.height.any() and not heights(sim.model).any()
     with np.load(path) as a:
         bad = dict(a)
+    w._frames[10, -8] = -50000
+    with pytest.raises(ValueError):
+        w._validate()
     bad["cells"][-1] = -1
     np.savez(path, **bad)
     with pytest.raises(ValueError):
@@ -124,21 +146,41 @@ def test_port_response_and_soil_isolation():
     m = articulated_model(tracks=True, soil_dx=0.1)
     terrain = Terrain(m, 3, 0.1, "cuda:0")
     batch = Batch(m, 3, terrain=terrain)
-    ground = terrain.height.numpy()
-    ground[0, 125:, :] = -1.5
-    terrain.height.assign(ground)
     commands, stages = schedule()
+    middle = stages.index("Cut 1") + FPS
     end = stages.index("Swing 1")
+    block = np.repeat(commands[:end, None, :], 3, axis=1)
+    block[:, 1, 0] = 0.0
+    block = block.repeat(8, axis=0)
 
-    def run(rows):
-        batch.run(np.broadcast_to(rows.repeat(8, axis=0)[:, None, :], (8 * len(rows), 3, 6)))
+    def prepare():
+        ground = terrain.height.numpy()
+        ground[0, 125:, :] = -1.5
+        terrain.height.assign(ground)
 
-    run(commands[:end])
+    def survivor():
+        fields = (
+            *batch.snapshot(),
+            terrain.height,
+            terrain.compaction,
+            terrain.tool.inventory,
+            terrain.tracks.loads,
+            terrain.wrench,
+        )
+        return [(a if isinstance(a, np.ndarray) else a.numpy())[2].copy() for a in fields]
+
+    prepare()
+    batch.run(block)
+    reference = survivor()
     q, _, _, oil = batch.snapshot()
     inventory = terrain.tool.inventory.numpy()
-    assert inventory[0, 0] == 0 and inventory[1, 1] > 100
-    assert abs(oil["pressure"][0, 1, 0] - oil["pressure"][1, 1, 0]) > 1e6
-    assert np.linalg.norm(q[0, 7:11] - q[1, 7:11]) > 1e-6
+    assert inventory[0, 0] == 0 and inventory[2, 1] > 100
+    assert abs(oil["pressure"][0, 1, 0] - oil["pressure"][2, 1, 0]) > 1e6
+    assert np.linalg.norm(q[0, 7:11] - q[2, 7:11]) > 1e-6
+    batch.reset()
+    prepare()
+    batch.run(block[: middle * 8])
+    assert np.all(terrain.tool.inventory.numpy()[1:, 1] > 0)
     before = terrain.height.numpy()
     batch.reset(np.array([False, True, False]))
     after = terrain.height.numpy()
@@ -146,5 +188,8 @@ def test_port_response_and_soil_isolation():
     assert not terrain.tool.inventory.numpy()[1].any()
     assert not terrain.wrench.numpy()[1].any() and not terrain.tracks.loads.numpy()[1].any()
     np.testing.assert_array_equal(before[[0, 2]], after[[0, 2]])
-    run(commands[end : end + FPS])
-    assert terrain.tool.inventory.numpy()[2, 1] == pytest.approx(inventory[2, 1])
+    batch.run(block[middle * 8 :])
+    for actual, expected in zip(survivor(), reference, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    batch.run(oil["command"][None], valves=True)
+    np.testing.assert_array_equal(batch.snapshot()[3]["command"], oil["command"])

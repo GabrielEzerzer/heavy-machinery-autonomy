@@ -483,13 +483,18 @@ class Offscreen:
         if not self.window:
             glfw.terminate()
             raise RuntimeError("Could not create a hidden OpenGL window")
-        glfw.make_context_current(self.window)
-        self.viewer = _viewer(world)
-        self.scene = mj.MjvScene(world.model, maxgeom=world.model.ngeom + 100)
-        self.context = mj.MjrContext(world.model, mj.mjtFontScale.mjFONTSCALE_100)
-        mj.mjr_resizeOffscreen(width, height, self.context)
-        mj.mjr_setBuffer(mj.mjtFramebuffer.mjFB_OFFSCREEN, self.context)
-        self.viewport = mj.MjrRect(0, 0, width, height)
+        self.context = None
+        try:
+            glfw.make_context_current(self.window)
+            self.viewer = _viewer(world)
+            self.scene = mj.MjvScene(world.model, maxgeom=world.model.ngeom + 100)
+            self.context = mj.MjrContext(world.model, mj.mjtFontScale.mjFONTSCALE_100)
+            mj.mjr_resizeOffscreen(width, height, self.context)
+            mj.mjr_setBuffer(mj.mjtFramebuffer.mjFB_OFFSCREEN, self.context)
+            self.viewport = mj.MjrRect(0, 0, width, height)
+        except Exception:
+            self.close()
+            raise
 
     def frame(self) -> np.ndarray:
         """Return the current state as top-down rows of RGB pixels."""
@@ -501,7 +506,8 @@ class Offscreen:
 
     def close(self):
         if self.window:
-            self.context.free()
+            if self.context is not None:
+                self.context.free()
             glfw.destroy_window(self.window)
             glfw.terminate()
             self.window = None
