@@ -7,9 +7,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m hma.world", description=__doc__)
     parser.add_argument(
         "--scene",
-        choices=("empty", "drop", "slide", "collision", "excavator", "support", "cycle"),
+        choices=(
+            "empty",
+            "drop",
+            "slide",
+            "collision",
+            "excavator",
+            "support",
+            "cycle",
+            "hydraulic",
+        ),
         default="empty",
-        help="excavator inspects joints, support releases the locked machine under gravity",
+        help="cycle uses separate motors, hydraulic shares one engine across all motion",
     )
     parser.add_argument(
         "--device",
@@ -21,19 +30,24 @@ def main() -> None:
         action="store_true",
         help="release the support scene with the arm extended over the left track",
     )
-    parser.add_argument(
-        "--near-lift", action="store_true", help="run the cycle overload that lifts a track"
+    case = parser.add_mutually_exclusive_group()
+    case.add_argument("--near-lift", action="store_true", help="test the 2,600 kg overload")
+    case.add_argument(
+        "--combined", action="store_true", help="drive, lift and swing together with hydraulics"
     )
     files = parser.add_mutually_exclusive_group()
     files.add_argument("--record", metavar="FILE", help="save a cycle and exit without a window")
     files.add_argument("--replay", metavar="FILE", help="view a saved cycle without stepping")
     args = parser.parse_args()
-    if (args.record or args.replay) and args.scene != "cycle":
-        parser.error("--record and --replay require --scene cycle")
+    cycle = args.scene in ("cycle", "hydraulic")
+    if (args.record or args.replay) and not cycle:
+        parser.error("--record and --replay require --scene cycle or hydraulic")
     if args.replay and args.device:
         parser.error("Replay uses recorded states. Omit --device.")
-    if args.near_lift and (args.scene != "cycle" or args.replay):
-        parser.error("--near-lift requires a live or recorded run of --scene cycle")
+    if args.near_lift and (not cycle or args.replay):
+        parser.error("--near-lift requires a new run of cycle or hydraulic")
+    if args.combined and (args.scene != "hydraulic" or args.replay):
+        parser.error("--combined requires a new run of hydraulic")
     if args.side_reach and args.scene != "support":
         parser.error("--side-reach requires --scene support")
 
@@ -41,11 +55,15 @@ def main() -> None:
     from hma.world.viewer import run
 
     try:
-        if args.scene == "cycle":
+        if cycle:
             from hma.world.cycle import Cycle
 
             world = Cycle(
-                device=args.device or "cuda:0", replay=args.replay, near_lift=args.near_lift
+                device=args.device or "cuda:0",
+                replay=args.replay,
+                near_lift=args.near_lift,
+                hydraulic=args.scene == "hydraulic",
+                combined=args.combined,
             )
             if args.record:
                 world.record(args.record)

@@ -194,7 +194,7 @@ class _Cycle(_Viewer):
         if self.help:
             return
         d = self.world.data
-        phase = command(d.time)[0]
+        phase = command(d.time, self.world.combined)[0]
         source = "Replay" if self.world.trace is not None else self.world.device
         load = "Overload" if self.world.payload == NEAR_LIFT_KG else "Retained load"
         mj.mjr_overlay(
@@ -206,6 +206,21 @@ class _Cycle(_Viewer):
             f"{np.degrees(d.qpos[7]):.1f} deg\n{d.site('bucket_tip').xpos[2]:.2f} m",
             context,
         )
+        if self.world.hydraulic:
+            from hma.world.hydraulic import track_loads
+
+            s = self.world.reading
+            left, right = track_loads(self.world.model, d) / 1000
+            status = "Limited" if s["limited"] else "Available"
+            mj.mjr_overlay(
+                mj.mjtFont.mjFONT_NORMAL,
+                mj.mjtGridPos.mjGRID_TOPRIGHT,
+                viewport,
+                "Supply\nPressure\nFlow\nShaft\nL / R kN",
+                f"{status}\n{s['rail'] / 1e6:.1f} MPa\n{s['flow'].sum() * 60000:.0f} L/min\n"
+                f"{s['shaft'] / 1000:.1f} kW\n{left:.1f} / {right:.1f}",
+                context,
+            )
 
 
 class _Support(_Viewer):
