@@ -192,7 +192,7 @@ def test_starved_turn_reprices_supply_after_curtailment():
             rail += w.reading["rail"] / hz
             assert w.reading["shaft"] <= 15_000 + 1e-6
         totals.append([work, rail])
-    np.testing.assert_allclose(totals[0], totals[1], rtol=0.1)
+    np.testing.assert_allclose(totals[0], totals[1], rtol=0.01)
 
 
 def test_unexpected_compression_above_supply_diverts_the_inlet_to_tank():
