@@ -65,6 +65,8 @@ def track_loads(model, data):
 
 
 def demands(model, data, target, left, right):
+    if any(v is not None and not np.isfinite(v) for v in (left, right)):
+        raise ValueError("Expected finite track speeds")
     speed = transmission.rates(data.qvel)[4:]
     belt = [
         0.0 if request is None else 12000 * (np.clip(request, -SPEED, SPEED) / RADIUS - rate)

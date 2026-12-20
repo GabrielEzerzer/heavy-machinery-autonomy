@@ -118,19 +118,38 @@ def test_device_and_rate(reference, device, hz, tmp_path):
     assert work == pytest.approx(base[3], rel=0.1)
 
 
-def test_pressure_commands_repeat_after_reset_and_independent_world_steps():
-    a = Cycle(hydraulic=True, device="cpu", combined=True)
-    b = Cycle(hydraulic=True, device="cpu")
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=CUDA)])
+def test_pressure_commands_repeat_after_reset_and_independent_world_steps(device):
+    a = Cycle(hydraulic=True, device=device, combined=True)
+    b = Cycle(hydraulic=True, device=device)
+    b.step(40)
+    b.reset()
     for _ in range(256):
         a.step()
         b.drive(None, None, None, valves=a.reading["command"])
-    np.testing.assert_array_equal(a.data.qpos, b.data.qpos)
-    np.testing.assert_array_equal(a.reading, b.reading)
+
+    def compare():
+        if device == "cpu":
+            np.testing.assert_array_equal(a.data.qpos, b.data.qpos)
+            np.testing.assert_array_equal(a.reading, b.reading)
+        else:
+            np.testing.assert_allclose(a.data.qpos, b.data.qpos, atol=1e-4, rtol=0)
+            np.testing.assert_allclose(a.reading["pressure"], b.reading["pressure"], atol=50_000)
+
+    compare()
     a.reset()
     a.step(256)
-    np.testing.assert_array_equal(a.reading, b.reading)
+    compare()
     with pytest.raises(ValueError):
         b.drive(None, None, None, valves=LIMIT * np.ones((6, 2)) + 1)
+
+
+def test_invalid_track_speeds_do_not_move_the_machine():
+    w = Cycle(device="cpu", hydraulic=True)
+    for speed in [np.inf, -np.inf, np.nan]:
+        with pytest.raises(ValueError, match="finite track speeds"):
+            w.drive(command(0)[1], speed, 0)
+        assert w.index == 0
 
 
 @pytest.mark.parametrize("face", [0, 1])
