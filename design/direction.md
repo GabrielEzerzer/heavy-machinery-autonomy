@@ -41,6 +41,14 @@ Drive with 250 kg fixed inside the bucket, brake, raise, slew a quarter turn and
 
 Flag differences above 50 mm in brake travel, two degrees in final attitude or 10% in positive mechanical work between runs. Log slip separately from forward progress. In a separate locked-pose test, bracket the first loss of support against moments about the actual outer contact. Report the error against the intended edge as well. These are engineering checks on a simulated machine. They cannot establish a safe working load.
 
+## Shared hydraulic power acceptance test
+
+Keep the rigid-ground commands and the 250 and 2,600 kg point loads as comparisons. The heavier run is a deliberate failure test. Its previous lift time is not a target. Add concurrent travel, boom lift and swing. Compare separate, paired and simultaneous commands. Test both a straight drive and a turn, lower the shaft budget, change allocation priority and release one demand. Require competition to reduce at least one requested flow and change the corresponding motion. Check recovery after release.
+
+Use the [ZX120 specification, printed pages 4–5](https://machineryline.info/img/pdf/2/0/1734418340714314963/KA-EN200ID_ZX120.pdf#page=3) for ratings. Neither main pump may exceed 105 L/min. The pair and auxiliaries must fit within 65 kW at rated speed. Use 34.3 MPa for attachment and travel, 32.3 MPa for swing. Distinguish assumptions about valve routing, displacement, efficiency and compliance from measurements. Check pressure, swept volume, relief, makeup and work on a cylinder independently before interpreting a whole cycle.
+
+Account for energy at the shaft, in stored pressure, at the motors and in losses. Flag a cycle energy discrepancy above 2% of shaft input and report the worst shorter interval too. Require finite, bounded pressures, nonnegative losses and volume balance to within 1 mL over each run. Test fixed valve requests separately from target tracking. Apply the rigid-ground comparison limits to the ordinary run at 256 and 512 Hz on CPU and CUDA. Under overload compare the order of lift, stall and contact events, flagging event shifts over 0.1 s. Retain the failures. Check reset, independent instances and replay. Report timings and memory for the tested configuration.
+
 ## Evidence
 
 Set tolerances and intervention rules before evaluation. Score unseen sites for completion without assistance, false finishes, stops, collisions, time, energy and spillage. Measure untouched material and excess excavation separately so they cannot cancel. Preserve revisions, configurations, seeds, checkpoints, per-run measurements and replays.

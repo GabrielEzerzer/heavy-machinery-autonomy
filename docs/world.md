@@ -44,7 +44,44 @@ python -m pip install -e .
 python -m hma.world --device cpu --scene drop
 ```
 
-## Drive and swing with a retained load
+## Drive, raise and swing on shared hydraulic power
+
+Press Space to start. The regular run drives and brakes before raising the attachment, swinging 90° and lowering it. `--combined` starts the raise, swing and travel together. Both carry a fixed 250 kg point mass inside the bucket. `--near-lift` runs the regular schedule with a deliberate 2,600 kg overload. Keep the two switches separate.
+
+```sh
+python -m hma.world --scene hydraulic --device cpu
+python -m hma.world --scene hydraulic --combined
+python -m hma.world --scene hydraulic --near-lift
+python -m hma.world --scene hydraulic --combined --record combined.npz
+python -m hma.world --scene hydraulic --replay combined.npz
+```
+
+Use a new recording path outside the checkout. The top right shows supply pressure, combined pump output, total shaft power and the left and right track loads. **Limited** means the pumps delivered less oil than requested on at least one branch. The limit can come from flow even below peak power. The track loads come from a CPU contact solve at the displayed pose. The initial frame has holding pressure but no elapsed pump interval.
+
+### How the supply works
+
+The [ZX120 specification, printed pages 4–5](https://machineryline.info/img/pdf/2/0/1734418340714314963/KA-EN200ID_ZX120.pdf#page=3) gives 65 kW net at 2,150 rpm, two main pumps of 105 L/min each, 34.3 MPa relief for travel and attachments and 32.3 MPa for swing. The following circuit is an approximation.
+
+- Both pumps supply half the flow on one pressure line. Each active inlet signals its load. The highest charging pressure plus 0.6 MPa sets line pressure up to main relief. During a shortage, higher pressure leaves less flow available, which in turn reduces the required charging pressure. The allocator halves the interval between insufficient and sufficient pressure until it spans at most 100 Pa. It uses the sufficient end. With 3 kW for auxiliaries and 85% pump efficiency, 52.7 kW is available as pressure times flow. This gives just **92.2 L/min** at 34.3 MPa. Branches share shortages proportionally. An optional priority group takes its share first.
+- The controller requests pressures. Each of six functions has two ports. A zero request vents that port to the tank. Positive requests meter oil with an assumed 12 ms response. Boom and arm can each request the full pair of pumps per inlet. Other inlets can request one pump each. The model assumes constant oil compliance, ideal makeup from the tank and unrestricted exhaust. There is no leakage, engine speed variation or energy recovery.
+- Pressure acting on the two piston faces drives each cylinder. The changing pin distance converts that force to joint torque. The two boom cylinders act together. Swing and travel use constant displacements inferred from 34 kN m and 51 kN per side at relief. Each travel motor shares torque equally across five rollers. Zero speed commands braking. A free return on both ports permits coasting.
+- The [circuit](../src/hma/world/hydraulic.py) admits oil during motion. It predicts the mean pressure from the current speed and metered flow, then updates storage using actual displacement. Both steps apply the same inlet limit. Excess flow returns to the tank if it would charge a port above supply pressure. Work here uses torque times actual angular displacement. The independent motor comparison below uses midpoint speeds. Controls and pressures run on the CPU for both backends. CUDA steps the rigid bodies.
+
+### What the checks show
+
+An [ideal bucket cylinder](../tests/test_world_chambers.py) at 60 L/min against 60 kN extended at 0.127 m/s and retracted at 0.250 m/s. Each 855 mm stroke delivered 51.3 kJ. In the assembled machine, a sustained curl command drove the bucket to 143.12° against the compliant 143° stop. Pressure reached 34.3 MPa while flow fell effectively to zero. These checks cover arithmetic and conservation. They cannot establish actual valve behaviour.
+
+In the simultaneous test at 256 Hz, travel alone covered 1.08 m by 1.5 s. Adding the raise and swing left 0.54 m. Reducing the shaft limit to 40 kW left 0.36 m. Giving the boom priority increased its mean inlet flow from 60 to 67 L/min between 0.25 and 1.5 s and reduced travel to 0.52 m. After braking, all three cases reached the raised boom target with spare supply. In a separate skid turn, adding the same motions reduced base rotation speed at 1.5 s from 0.42 to 0.24 rad/s.
+
+The [whole-machine checks](../tests/test_world_hydraulic.py) cover 15 s on CPU and CUDA at 256 and 512 Hz. At both rates the ordinary run braked after 1.54 m, rolled another about 0.256 m, swung 90° and lowered the tip by 0.992 m. Both tracks stayed down and the tool stayed clear. The overload lost right-track support by 10 mm at about 12.65 s and struck the pad at about 13.83 s. No attachment stalled at relief before lift. The power limit does not keep the machine upright.
+
+Across the twelve runs, the absolute cycle imbalance stayed below 0.01% of shaft input. The largest imbalance over a rolling quarter second was about 0.55% during simultaneous motion at 256 Hz. At 512 Hz it fell to about 0.14%. The ordinary run used 98.0–99.8 kJ of shaft energy. Tiny positive flow requests can set the common pressure, so small CPU and GPU differences can change pump losses. Accumulated absolute oil balance error stayed below 0.001 mL. Treat short transients, skid turns, relief timing and the simulated load split as uncertain. There are no matching machine pressure and flow measurements here. The tests give no field performance or safe load rating.
+
+### Reading a recording
+
+Hydraulic recordings extend the rigid cycle archive below. The extra fields are `combined`, `power` in watts, the port `priority` mask and `oil`, one structured sample per frame. Ports run in swing, boom, arm, bucket, left and right order. The first face expands with cylinder extension or positive motor rotation. Pressures and valve commands are gauge Pa, flows are m³/s (subtract bypass from pump flow for inlet delivery), shaft and loss are W, stored energy, interval work and residual are J, and volume error is m³. Each command and flow belongs to the interval ending at the recorded state. Replay restores samples directly. To run the same pressure requests through physics again, pass each saved `command` after the initial frame to `Cycle.drive(None, None, None, valves=command)` on a fresh matching hydraulic cycle.
+
+## Drive and swing with independent motors
 
 Press Space to start. After a short settling period the machine accelerates to 0.8 m/s, brakes, raises the attachment, turns the upper body 90° and lowers it. The scene stops at 15 simulated seconds. Space runs it again. A point mass of 250 kg stays fixed inside the bucket. There is no visible soil. The targets follow a schedule. Feedback changes the torques needed to reach them.
 
