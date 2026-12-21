@@ -12,6 +12,13 @@ Six = wp.types.vector(6, F)
 Ports = wp.types.vector(12, F)
 SPEED = wp.constant(wp.vec4d(*articulation._SPEED))
 ACCEL = wp.constant(wp.vec4d(*articulation._ACCELERATION))
+DAMPING = wp.constant(wp.vec4d(*articulation._VISCOUS_DAMPING))
+LOAD_LIMIT = wp.constant(wp.vec4d(*hydraulic.LOAD_LIMIT))
+LOAD_FILTER = wp.constant(F(hydraulic.LOAD_FILTER))
+TRAVEL_GAIN = wp.constant(F(hydraulic.TRAVEL_GAIN))
+BRAKE_GAIN = wp.constant(F(hydraulic.BRAKE_GAIN))
+BRAKE_FILTER = wp.constant(F(hydraulic.BRAKE_FILTER))
+BRAKE_FRACTION = wp.constant(F(hydraulic.BRAKE_FRACTION))
 BELT = wp.constant(F(drive.SPEED))
 RADIUS = wp.constant(F(drive.RADIUS))
 ROLLERS = drive.ROLLERS
@@ -39,6 +46,15 @@ PIN = wp.constant(wp.vec2d(*pins.xz("link_pin")))
 TURN = wp.constant(F(pins.BOOM_TURN))
 SIDE_SQ = wp.constant(F(pins.SIDE_LINK**2))
 LINK_SQ = wp.constant(F(pins.H_LINK**2))
+
+
+@wp.struct
+class Observer:
+    ready: bool
+    speed: wp.vec4d
+    torque: wp.vec4d
+    compensation: wp.vec4d
+    brake: wp.vec2d
 
 
 @wp.struct
@@ -118,6 +134,7 @@ def initialize(
     q: wp.array2d[float],
     bias: wp.array2d[float],
     oil: wp.array[Sample],
+    history: wp.array[Observer],
 ):
     w = wp.tid()
     if key[w] < 0:
@@ -131,6 +148,13 @@ def initialize(
             s.pressure[i] = p
             s.stored += F(0.5) * COMPLIANCE[j] * p * p
     oil[w] = s
+    history[w] = Observer()
+
+
+@wp.kernel
+def rate_change(dt: F, v: wp.array2d[float], history: wp.array[Observer], acc: wp.array2d[float]):
+    w, j = wp.tid()
+    acc[w, 6 + j] = float((F(v[w, 6 + j]) - history[w].speed[j]) / dt)
 
 
 @wp.kernel
@@ -230,7 +254,9 @@ def apply(
     q: wp.array2d[float],
     v: wp.array2d[float],
     bias: wp.array2d[float],
-    load: wp.array2d[float],
+    observe: bool,
+    history: wp.array[Observer],
+    measured_inertia: wp.array2d[float],
     inertia: wp.array2d[float],
     oil: wp.array[Sample],
     position: wp.array[Six],
@@ -239,6 +265,8 @@ def apply(
     w = wp.tid()
     t = cursor[w]
     s = oil[w]
+    state = history[w]
+    scale = SCALE
     lengths = Six()
     jac = Ports()
     rates = Ports()
@@ -248,14 +276,37 @@ def apply(
         speed = _coordinate(v, w, 6, j)
         effort = F(0.0)
         if commands.shape[2] == 6:
+            a = 2 * j
+            measured = slope * (scale[a] * s.pressure[a] + scale[a + 1] * s.pressure[a + 1])
             if j < 4:
-                effort = F(inertia[w, 6 + j]) + F(bias[w, 6 + j]) - F(load[w, 6 + j])
+                effort = F(inertia[w, 6 + j]) + F(bias[w, 6 + j])
+                if observe:
+                    if state.ready:
+                        nominal = F(measured_inertia[w, 6 + j]) + F(bias[w, 6 + j])
+                        nominal += DAMPING[j] * speed
+                        residual = F(0.5) * (state.torque[j] + measured) - nominal
+                        bounded = wp.clamp(residual, -LOAD_LIMIT[j], LOAD_LIMIT[j])
+                        gain = dt / (LOAD_FILTER + dt)
+                        state.compensation[j] += gain * (bounded - state.compensation[j])
+                    state.speed[j] = speed
+                    state.torque[j] = measured
+                    effort += state.compensation[j]
             else:
                 target = wp.clamp(commands[t, w, j], -BELT, BELT)
-                effort = F(12000.0) * (target / RADIUS - speed)
+                if target == F(0.0):
+                    effort = -BRAKE_GAIN * speed
+                    if measured * effort < F(0.0):
+                        measured = F(0.0)
+                    gain = dt / (BRAKE_FILTER + dt)
+                    state.brake[j - 4] += gain * (BRAKE_FRACTION * measured - state.brake[j - 4])
+                    if state.brake[j - 4] * effort >= F(0.0):
+                        effort += state.brake[j - 4]
+                else:
+                    state.brake[j - 4] = F(0.0)
+                    effort = TRAVEL_GAIN * (target / RADIUS - speed)
         for k in range(2):
             i = 2 * j + k
-            jac[i] = slope * SCALE[i]
+            jac[i] = slope * scale[i]
             rates[i] = jac[i] * speed
             if commands.shape[2] == 6:
                 command = wp.clamp(effort / jac[i], F(0.0), LIMIT[j])
@@ -279,6 +330,11 @@ def apply(
     for j in range(2 * ROLLERS):
         ctrl[w, 4 + j] = float(torque[4 + j // ROLLERS] / F(ROLLERS))
     oil[w] = s
+    if commands.shape[2] == 6:
+        state.ready = observe
+        history[w] = state
+    else:
+        history[w] = Observer()
     position[w] = lengths
     cursor[w] = t + 1
 

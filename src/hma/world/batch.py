@@ -7,6 +7,8 @@ import warp as wp
 from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
 from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
+from hma.world.clearance import CLEARANCE_BIT, Clearance
+from hma.world.terrain import Terrain
 
 
 class Batch:
@@ -33,7 +35,17 @@ class Batch:
         self.device = wp.get_device(device)
         if not self.device.is_cuda:
             raise ValueError("Batch requires a CUDA device")
+        if isinstance(terrain, Terrain) and (
+            terrain.count != count
+            or terrain.device != self.device
+            or terrain.model is not model
+            or terrain.dt != self.dt
+        ):
+            raise ValueError("Terrain must match the model, timestep, device and world count")
+        if terrain is None and model.nhfield:
+            raise ValueError("The digging model requires terrain")
         with wp.ScopedDevice(self.device):
+            self._clearance = Clearance(model).cuda()
             self.m = mjw.put_model(model)
             self.m.opt.deterministic = mjw.DeterminismType.CONTACTS | mjw.DeterminismType.CONSTRAINT
             self.d = mjw.make_data(model, nworld=count, nconmax=128, njmax=400)
@@ -41,6 +53,8 @@ class Batch:
             self._before = wp.empty_like(self.d.qpos)
             self._acc = wp.zeros_like(self.d.qvel)
             self._inertia = wp.empty_like(self.d.qvel)
+            self._measured_inertia = wp.empty_like(self.d.qvel)
+            self._history = wp.empty(count, dtype=gpu.Observer)
             self._position = wp.empty(count, dtype=gpu.Six)
             self._samples = wp.empty(count, dtype=gpu.Sample)
             packed = wp.types.vector(hydraulic.SAMPLE.itemsize // 8, wp.float64)
@@ -64,19 +78,30 @@ class Batch:
             mjw.com_vel(self.m, self.d)
             mjw.rne(self.m, self.d)
             wp.launch(
-                gpu.initialize, self.count, [key, self.d.qpos, self.d.qfrc_bias, self._samples]
+                gpu.initialize,
+                self.count,
+                [key, self.d.qpos, self.d.qfrc_bias, self._samples, self._history],
             )
             if self.terrain is not None:
                 self.terrain.reset(mask)
 
     def _capture(self, commands):
         d = self.d
+        observe = self.terrain is not None and commands.shape[2] == 6
         with wp.ScopedCapture() as capture:
             mjw.step1(self.m, d)
+            self._clearance(d)
             if self.terrain is not None:
                 d.qfrc_applied.zero_()
                 d.xfrc_applied.zero_()
                 self.terrain.apply(d)
+            if observe:
+                wp.launch(
+                    gpu.rate_change,
+                    (self.count, 4),
+                    [self.dt, d.qvel, self._history, self._acc],
+                )
+                mjw.mul_m(self.m, d, self._measured_inertia, self._acc)
             if commands.shape[2] == 6:
                 wp.launch(
                     gpu.acceleration,
@@ -96,7 +121,9 @@ class Batch:
                     d.qpos,
                     d.qvel,
                     d.qfrc_bias,
-                    d.qfrc_applied,
+                    observe,
+                    self._history,
+                    self._measured_inertia,
                     self._inertia,
                     self._samples,
                     self._position,
@@ -146,7 +173,13 @@ class Batch:
             self._cursor.zero_()
             for _ in range(len(data)):
                 wp.capture_launch(self._graph)
+            mjw.kinematics(self.m, self.d)
+            self._clearance(self.d)
             flags = self.d.overflow.numpy()
+            if (flags & CLEARANCE_BIT).any():
+                raise RuntimeError("Insufficient machine clearance. Discard run.")
+            if isinstance(self.terrain, Terrain):
+                self.terrain.check_end(self.d)
             if flags.any():
                 raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
 

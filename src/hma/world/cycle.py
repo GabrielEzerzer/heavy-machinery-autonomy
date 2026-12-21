@@ -9,9 +9,10 @@ import mujoco as mj
 import numpy as np
 
 from hma.world.articulation import articulated_model, joint_torques, sync
+from hma.world.clearance import Clearance
 from hma.world.drive import drive_torques
 from hma.world.excavator import POSES
-from hma.world.hydraulic import RATED, Circuit, demands, validate
+from hma.world.hydraulic import RATED, Circuit, validate
 from hma.world.physics import _STATE, _Cuda
 
 PAYLOAD_KG = 250
@@ -100,6 +101,7 @@ class Cycle:
         if type(hz) is not int or hz not in (256, 512):
             raise ValueError("Expected 256 or 512 Hz")
         self.model = articulated_model(self.payload, tracks=True)
+        self._clearance = Clearance(self.model)
         self.model.opt.timestep = 1 / hz
         self.data = mj.MjData(self.model)
         if self.trace is not None:
@@ -174,7 +176,11 @@ class Cycle:
             raise ValueError("Expected a live, unfinished cycle")
         m, d = self.model, self.data
         if self.hydraulic:
-            effort = None if valves is not None else demands(m, d, target, left, right)
+            effort = (
+                None
+                if valves is not None
+                else self.oil.request(m, d, target, left, right, observe=False)
+            )
             self.oil.apply(d, effort, command=valves)
         else:
             if valves is not None:
@@ -189,6 +195,7 @@ class Cycle:
         if not np.isfinite(d.qpos).all() or d.time != self.index / self.hz:
             raise RuntimeError(f"Invalid dynamics at step {self.index}")
         sync(m, d)
+        self._clearance.check(d)
         if self.hydraulic:
             self.oil.settle(d)
 

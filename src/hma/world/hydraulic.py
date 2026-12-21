@@ -6,12 +6,18 @@ import mujoco as mj
 import numpy as np
 
 from hma.world import chambers, pumps, transmission
-from hma.world.articulation import joint_torques
+from hma.world.articulation import _VISCOUS_DAMPING, joint_torques
 from hma.world.drive import RADIUS, ROLLERS, SPEED
 
 COMPLIANCE = np.array([4, 10, 7, 4, 2, 2], dtype=float)[:, None] * 1e-12
 RATED = 65_000.0
 RESPONSE = 0.012
+LOAD_FILTER = 0.025
+TRAVEL_GAIN = 12_000.0
+BRAKE_GAIN = 24_000.0
+BRAKE_FILTER = 0.15
+BRAKE_FRACTION = 0.99
+LOAD_LIMIT = np.array([20_000, 80_000, 40_000, 12_000], dtype=float)
 INLET = np.array([105, 210, 210, 105, 105, 105])[:, None] / 60_000
 PORTS = ("pressure", "command", "request", "flow", "bypass", "return_flow", "relief", "makeup")
 SCALARS = ("rail", "shaft", "limited", "stored", "loss", "work", "residual", "volume_error")
@@ -64,15 +70,17 @@ def track_loads(model, data):
     return loads
 
 
-def demands(model, data, target, left, right):
+def demands(model, data, target, left, right, *, compensation=0.0):
     if any(v is not None and not np.isfinite(v) for v in (left, right)):
         raise ValueError("Expected finite track speeds")
     speed = transmission.rates(data.qvel)[4:]
-    belt = [
-        0.0 if request is None else 12000 * (np.clip(request, -SPEED, SPEED) / RADIUS - rate)
-        for request, rate in zip((left, right), speed, strict=True)
-    ]
-    return np.r_[joint_torques(model, data, target), belt]
+    belt = np.zeros(2)
+    for i, request in enumerate((left, right)):
+        if request == 0:
+            belt[i] = -BRAKE_GAIN * speed[i]
+        elif request is not None:
+            belt[i] = TRAVEL_GAIN * (np.clip(request, -SPEED, SPEED) / RADIUS - speed[i])
+    return np.r_[joint_torques(model, data, target, compensation=compensation), belt]
 
 
 class Circuit:
@@ -88,6 +96,45 @@ class Circuit:
         )
         self.sample["stored"] = chambers.energy(self.sample["pressure"], COMPLIANCE)
         self.position = transmission.volume(data.qpos)
+        self._previous = None
+        self.compensation = np.zeros(4)
+        self.brake = np.zeros(2)
+
+    def _observe(self, model, data):
+        """Track through soil using a filtered torque residual from consecutive measurements."""
+        speed = data.qvel[6:10]
+        torque = (transmission.lever(data.qpos)[:4] * self.sample["pressure"][:4]).sum(axis=1)
+        if self._previous is not None:
+            old_speed, old_torque = self._previous
+            acceleration = np.zeros(model.nv)
+            acceleration[6:10] = (speed - old_speed) / self.dt
+            inertia = np.empty(model.nv)
+            mj.mj_mulM(model, data, inertia, acceleration)
+            nominal = inertia[6:10] + data.qfrc_bias[6:10] + speed * _VISCOUS_DAMPING
+            residual = np.clip(0.5 * (old_torque + torque) - nominal, -LOAD_LIMIT, LOAD_LIMIT)
+            self.compensation += self.dt / (LOAD_FILTER + self.dt) * (residual - self.compensation)
+        self._previous = speed.copy(), torque
+
+    def request(self, model, data, target, left, right, *, observe=True):
+        """Carry a filtered fraction of measured brake torque only while opposing belt motion."""
+        if observe:
+            self._observe(model, data)
+        effort = demands(
+            model, data, target, left, right, compensation=self.compensation if observe else 0.0
+        )
+        for i, request in enumerate((left, right)):
+            if request != 0:
+                self.brake[i] = 0
+                continue
+            j = i + 4
+            measured = transmission._PORT_SCALE[j] @ self.sample["pressure"][j]
+            if measured * effort[j] < 0:
+                measured = 0
+            gain = self.dt / (BRAKE_FILTER + self.dt)
+            self.brake[i] += gain * (BRAKE_FRACTION * measured - self.brake[i])
+            if self.brake[i] * effort[j] >= 0:
+                effort[j] += self.brake[i]
+        return effort
 
     def apply(self, data, effort=None, *, command=None):
         jac = transmission.lever(data.qpos)
@@ -95,6 +142,9 @@ class Circuit:
             command = transmission.targets(jac, effort)
         else:
             command = np.asarray(command, dtype=float)
+            self._previous = None
+            self.compensation.fill(0)
+            self.brake.fill(0)
         if command.shape != (6, 2) or not ((command >= 0) & (command <= transmission.LIMIT)).all():
             raise ValueError("Expected twelve valve pressure requests within port limits")
         self.qpos = data.qpos[7:].copy()

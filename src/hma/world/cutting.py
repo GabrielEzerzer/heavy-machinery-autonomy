@@ -1,5 +1,5 @@
-"""Swept ZX120 lip on a two-metre bed. Assumed cohesionless soil and quasi-static blade loads.
-One thread owns each world's columns, material transfers and wrist wrench.
+"""Swept ZX120 lip on a two-metre bed. Each column stores stratified heights and their mean.
+External rises add a layer across all samples. Settlement shortens each sample proportionally.
 """
 
 import math
@@ -8,7 +8,10 @@ import numpy as np
 import warp as wp
 
 from hma.machine.kinematics import BUCKET_LENGTH
+from hma.world import flight
 from hma.world.balance import PAYLOAD_CENTRE
+
+wp.set_module_options({"enable_backward": False})
 
 _TIP = wp.vec3(0.0, 0.0, BUCKET_LENGTH)
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
@@ -20,14 +23,15 @@ _CAPACITY = _VOLUME * _DENSITY
 _G = 9.81
 _MU = math.tan(math.radians(30))
 _PASSIVE = 3.0
-_RADIUS = (3 * _VOLUME / (math.pi * _MU)) ** (1 / 3)
-_SIDE_RADIUS = _RADIUS * 0.5 ** (1 / 3)
 _TIE = 2e-6
+_SIDE = 4
+_SAMPLES = _SIDE**2
 
 
 @wp.func
 def _resistance(
     height: wp.array3d(dtype=float),
+    error: wp.array(dtype=int),
     w: int,
     dx: float,
     origin: wp.vec3,
@@ -38,34 +42,46 @@ def _resistance(
     n = height.shape[1]
     samples = 17
     width = _WIDTH / float(samples)
+    normal = wp.normalize(wp.vec3(span[1], -span[0], 0.0))
     force = wp.vec3()
     torque = wp.vec3()
     for k in range(samples):
         point = edge + ((float(k) + 0.5) * width - 0.5 * _WIDTH) * span
         r = point - origin
         speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
-        horizontal = wp.vec3(speed[0], speed[1], 0.0)
-        direction = horizontal / wp.max(0.01, wp.length(horizontal))
+        direction = normal * wp.clamp(wp.dot(speed, normal) / 0.01, -1.0, 1.0)
         for sample in range(3):
             ahead = point + (_TOOTH * (float(sample) + 0.5) / 3.0) * direction
             i = int(wp.floor(ahead[0] / dx + 0.5 * float(n)))
             j = int(wp.floor(ahead[1] / dx + 0.5 * float(n)))
             if i < 0 or i >= n or j < 0 or j >= n:
                 continue
-            depth = wp.max(0.0, height[w, i, j] - point[2])
+            surface = height[w, i, j]
+            if not wp.isfinite(surface):
+                error[w] = 1
+                continue
+            depth = wp.max(0.0, surface - wp.max(-2.0, point[2]))
             pressure = _PASSIVE * _DENSITY * _G * depth / 3.0
             drag = -0.5 * depth * pressure * width * direction
-            if speed[2] <= 0.0:
-                drag[2] = 0.020 * width * pressure
             force += drag
             torque += wp.cross(r, drag)
     return wp.spatial_vector(torque, force)
 
 
 @wp.func
+def _sample(point: wp.vec3, dx: float, k: int):
+    row = (k % _SIDE) * _SIDE + _SIDE - 1 - k // _SIDE
+    scale = dx / float(_SAMPLES)
+    mid = 0.5 * float(_SAMPLES - 1)
+    return point + scale * wp.vec3(float(k) - mid, float(row) - mid, 0.0)
+
+
+@wp.func
 def _sweep(
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
+    subcells: wp.array4d(dtype=float),
+    error: wp.array(dtype=int),
     w: int,
     dx: float,
     previous: wp.transform,
@@ -88,67 +104,75 @@ def _sweep(
         x = (float(i) + 0.5 - 0.5 * float(n)) * dx
         for j in range(int(first[1]), int(last[1])):
             y = (float(j) + 0.5 - 0.5 * float(n)) * dx
+            top = height[w, i, j]
+            mean = subcells[w, i, j, _SAMPLES]
+            shortening = compaction[w, i, j]
+            if not wp.isfinite(top) or not wp.isfinite(shortening) or shortening < 0.0:
+                error[w] = 1
+                continue
+            if top <= -2.0:
+                continue
             point = wp.vec3(x, y, 0.0)
             a = wp.cross(point - old_edge, old_span)[2]
             b = wp.cross(point - edge, span)[2]
-            if wp.abs(a) <= _TIE or (wp.abs(b) > _TIE and a * b > 0.0):
+            if wp.min(a, b) > dx or wp.max(a, b) < -dx:
                 continue
-            t = 1.0 if wp.abs(b) <= _TIE else a / (a - b)
-            centre = wp.lerp(old_edge, edge, t)
-            across = wp.lerp(old_span, span, t)
-            horizontal = wp.vec3(across[0], across[1], 0.0)
-            offset = wp.dot(point - centre, horizontal) / wp.max(wp.length_sq(horizontal), 1e-8)
-            if offset < -0.5 * _WIDTH - _TIE or offset >= 0.5 * _WIDTH - _TIE:
+            depth = wp.float64(0.0)
+            scoop = wp.float64(0.0)
+            total = wp.float64(0.0)
+            for k in range(subcells.shape[3] - 1):
+                local = subcells[w, i, j, k]
+                if top != mean:
+                    if top < mean:
+                        local = top + (local - mean) * ((top + 2.0) / (mean + 2.0))
+                    else:
+                        local += top - mean
+                    subcells[w, i, j, k] = local
+                total += wp.float64(local)
+                if local <= lo[2]:
+                    continue
+                sample = _sample(point, dx, k)
+                start = wp.cross(sample - old_edge, old_span)[2]
+                end = wp.cross(sample - edge, span)[2]
+                if (start > _TIE) == (end > _TIE):
+                    continue
+                t = wp.clamp(start / (start - end), 0.0, 1.0)
+                centre = wp.lerp(old_edge, edge, t)
+                across = wp.lerp(old_span, span, t)
+                horizontal = wp.vec3(across[0], across[1], 0.0)
+                norm = wp.max(wp.length_sq(horizontal), 1e-8)
+                offset = wp.dot(sample - centre, horizontal) / norm
+                if offset < -0.5 * _WIDTH - _TIE or offset >= 0.5 * _WIDTH - _TIE:
+                    continue
+                floor = wp.max(-2.0, centre[2] + offset * across[2])
+                if local <= floor:
+                    continue
+                subcells[w, i, j, k] = floor
+                delta = wp.float64(local) - wp.float64(floor)
+                depth += delta
+                sweep = edge - old_edge + offset * (span - old_span)
+                if wp.dot(sweep, mouth) > 0.0:
+                    scoop += delta
+            subcells[w, i, j, _SAMPLES] = top
+            if depth == wp.float64(0.0):
                 continue
-            floor = wp.max(-2.0, centre[2] + offset * across[2])
-            top = height[w, i, j]
-            if top <= floor:
-                continue
-            shortening = compaction[w, i, j]
-            left = shortening * ((floor + 2.0) / (top + 2.0))
-            height[w, i, j] = floor
+            level = wp.clamp(float((total - depth) / wp.float64(_SAMPLES)), -2.0, top)
+            left = shortening * ((level + 2.0) / (top + 2.0))
+            height[w, i, j] = level
+            subcells[w, i, j, _SAMPLES] = level
             compaction[w, i, j] = left
-            amount = wp.float64(top) - wp.float64(floor)
+            amount = wp.float64(top) - wp.float64(level)
             amount += wp.float64(shortening) - wp.float64(left)
             removed += amount
-            sweep = edge - old_edge + offset * (span - old_span)
-            if wp.dot(sweep, mouth) > 0.0:
-                captured += amount
+            captured += amount * (scoop / depth)
     return removed, captured
-
-
-@wp.func
-def _deposit(
-    height: wp.array3d(dtype=float),
-    w: int,
-    dx: float,
-    point: wp.vec3,
-    radius: float,
-    amount: wp.float64,
-):
-    n = height.shape[1]
-    x = wp.clamp(point[0] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
-    y = wp.clamp(point[1] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
-    r = wp.max(1.0, radius / dx)
-    i0, i1 = wp.max(0, int(x - r)), wp.min(n, int(x + r) + 1)
-    j0, j1 = wp.max(0, int(y - r)), wp.min(n, int(y + r) + 1)
-    weight = wp.float64(0.0)
-    for i in range(i0, i1):
-        for j in range(j0, j1):
-            distance = wp.length(wp.vec2(float(i) - x, float(j) - y))
-            weight += wp.float64(wp.max(0.0, r - distance))
-    scale = amount / weight
-    for i in range(i0, i1):
-        for j in range(j0, j1):
-            distance = wp.length(wp.vec2(float(i) - x, float(j) - y))
-            if distance < r:
-                height[w, i, j] += float(scale * wp.float64(r - distance))
 
 
 @wp.kernel
 def _cut(
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
+    subcells: wp.array4d(dtype=float),
     pose: wp.array2d(dtype=wp.transform),
     velocity: wp.array2d(dtype=wp.spatial_vector),
     wrench: wp.array2d(dtype=wp.spatial_vector),
@@ -157,22 +181,35 @@ def _cut(
     dx: float,
     dt: float,
     kg_per_m: wp.float64,
+    state: flight.Flight,
 ):
     w = wp.tid()
+    if state.error[w] != 0:
+        return
     bucket = pose[w, 1]
     edge = wp.transform_point(bucket, _TIP)
     span = wp.transform_vector(bucket, wp.vec3(0.0, 1.0, 0.0))
     mouth = wp.transform_vector(bucket, wp.vec3(1.0, 0.0, 0.0))
     origin = wp.transform_get_translation(bucket)
-    contact = _resistance(height, w, dx, origin, edge, span, velocity[w, 1])
+    twist = velocity[w, 1]
+    if not wp.isfinite(edge) or not wp.isfinite(twist) or not wp.isfinite(state.airborne[w]):
+        state.error[w] = 1
+        return
+    contact = _resistance(height, state.error, w, dx, origin, edge, span, twist)
     cut = wp.float64(0.0)
     scoop = wp.float64(0.0)
     if wp.length_sq(wp.transform_get_rotation(previous[w])) > 0.0:
-        cut, scoop = _sweep(height, compaction, w, dx, previous[w], edge, span, mouth)
+        cut, scoop = _sweep(
+            height, compaction, subcells, state.error, w, dx, previous[w], edge, span, mouth
+        )
     previous[w] = bucket
 
     centre = wp.transform_vector(bucket, _CENTRE)
     outlet = wp.transform_vector(bucket, _TIP - _CENTRE)
+    opening = edge
+    if mouth[2] < wp.normalize(outlet)[2]:
+        outlet = -_CENTRE[0] * mouth
+        opening = origin + centre + outlet
     down = -wp.normalize(outlet)[2]
     slide = _G * (down - _MU * wp.sqrt(wp.max(0.0, 1.0 - down * down)))
     carried = inventory[w, 1]
@@ -185,18 +222,38 @@ def _cut(
     spill = cut * kg_per_m - captured
     carried += captured - dumped
     if spill > wp.float64(0.0):
-        side = (0.5 * _WIDTH + _SIDE_RADIUS) * span
-        half = spill / (wp.float64(2.0) * kg_per_m)
-        _deposit(height, w, dx, edge - side, _SIDE_RADIUS, half)
-        _deposit(height, w, dx, edge + side, _SIDE_RADIUS, half)
+        cutter = wp.transform_point(bucket, wp.vec3(-0.05, 0.0, 1.07))
+        for lane in range(2):
+            outward = (float(lane) * 2.0 - 1.0) * span
+            point = cutter + 0.485 * outward
+            speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), point - origin)
+            flight.emit(state, w, lane, point, speed, spill / wp.float64(2.0), outward)
     if dumped > wp.float64(0.0):
-        _deposit(height, w, dx, edge, _RADIUS, dumped / kg_per_m)
+        exit_speed = wp.sqrt(2.0 * slide * wp.length(outlet))
+        for lane in range(3):
+            offset = (float(lane) - 1.0) * _WIDTH / 3.0
+            point = opening + offset * span
+            speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), point - origin)
+            speed += exit_speed * wp.normalize(outlet)
+            flight.emit(state, w, lane + 2, point, speed, dumped / wp.float64(3.0), wp.vec3())
+    if spill + dumped > wp.float64(0.0):
+        state.cursor[w] = (state.cursor[w] + flight.STREAMS) % state.particles.shape[1]
     inventory[w, 0] += cut * kg_per_m
     inventory[w, 1] = carried
     inventory[w, 2] += spill
     inventory[w, 3] += dumped
+    for i in range(4):
+        if not wp.isfinite(inventory[w, i]) or inventory[w, i] < wp.float64(0.0):
+            state.error[w] = 1
     weight = wp.vec3(0.0, 0.0, -_G * float(carried))
     wrench[w, 1] = contact + wp.spatial_vector(wp.cross(centre, weight), weight)
+
+
+@wp.kernel
+def _clear_subcells(mask: wp.array(dtype=wp.bool), subcells: wp.array4d(dtype=float)):
+    w, i, j, k = wp.tid()
+    if mask[w]:
+        subcells[w, i, j, k] = 0.0
 
 
 @wp.kernel
@@ -216,20 +273,35 @@ class Cutting:
     """Inventory in kg stores cumulative cut, live load, cumulative spill and cumulative dump."""
 
     def __init__(self, count, dx, dt, device):
+        if not math.isfinite(dt) or dt <= 0 or not math.isfinite(dx) or dx <= 0:
+            raise ValueError("Expected positive finite cell size and time step")
         self.count = count
         self.dx = dx
         self.dt = dt
         self.device = wp.get_device(device)
         self.inventory = wp.zeros((count, 4), dtype=wp.float64, device=self.device)
         self._previous = wp.zeros(count, dtype=wp.transform, device=self.device)
+        n = round(20 / dx)
+        self._subcells = wp.zeros((count, n, n, _SAMPLES + 1), dtype=float, device=self.device)
+
+        self._flight = flight.allocate(count, dt, self.device)
+        self.airborne = self._flight.airborne
+        self.particles = self._flight.particles
 
     def apply(self, height, compaction, pose, velocity, wrench):
+        n = height.shape[1]
+        if height.shape != (self.count, n, n) or compaction.shape != height.shape:
+            raise ValueError("Expected matching square soil grids per world")
+        if n > self._subcells.shape[1]:
+            raise ValueError("Soil grid exceeds the 20 m bed")
+        kg_per_m = wp.float64(_DENSITY * self.dx**2)
         wp.launch(
             _cut,
             dim=self.count,
             inputs=[
                 height,
                 compaction,
+                self._subcells,
                 pose,
                 velocity,
                 wrench,
@@ -237,25 +309,38 @@ class Cutting:
                 self._previous,
                 self.dx,
                 self.dt,
-                wp.float64(_DENSITY * self.dx**2),
+                kg_per_m,
+                self._flight,
             ],
             device=self.device,
         )
 
+        args = [self._flight, height, wp.float64(self.dx)]
+        packets = self.particles.shape[:2]
+        wp.launch(flight.advance, packets, [*args, wp.float64(self.dt)], device=self.device)
+        wp.launch(flight.land, self.count, [*args, kg_per_m], device=self.device)
+        if self.device.is_cpu:
+            self.check()
+
+    def check(self):
+        """Check sticky packet faults at the host synchronization after CUDA graph replay."""
+        errors = self._flight.error.numpy()
+        if errors.any():
+            reasons = ("", "invalid soil state", "soil packet overflow", "soil outside bed")
+            w = int(np.argmax(errors))
+            raise RuntimeError(f"World {w}: {reasons[errors[w]]}. Discard this run.")
+
     def reset(self, mask):
         if mask is None:
-            self.inventory.zero_()
-            self._previous.zero_()
-            return
+            mask = np.ones(self.count, dtype=bool)
         if mask.shape != (self.count,) or mask.dtype != np.bool_:
             raise ValueError("Expected one boolean per world")
+        selected = wp.array(mask, dtype=wp.bool, device=self.device)
         wp.launch(
-            _reset,
-            dim=self.count,
-            inputs=[
-                wp.array(mask, dtype=wp.bool, device=self.device),
-                self.inventory,
-                self._previous,
-            ],
-            device=self.device,
+            _clear_subcells, self._subcells.shape, [selected, self._subcells], device=self.device
         )
+        wp.launch(
+            _reset, self.count, [selected, self.inventory, self._previous], device=self.device
+        )
+        packets = self.particles.shape[:2]
+        wp.launch(flight.clear, packets, [selected, self._flight], device=self.device)

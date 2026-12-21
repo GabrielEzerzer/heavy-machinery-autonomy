@@ -6,6 +6,8 @@ import mujoco as mj
 import numpy as np
 import warp as wp
 
+from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_HEIGHT, TUMBLER
+
 
 @wp.kernel
 def _motion(
@@ -45,17 +47,75 @@ def _project(
 
 
 @wp.kernel
+def _bounds(
+    pose: wp.array2d(dtype=wp.transform),
+    height: wp.array3d(dtype=float),
+    dx: float,
+    lower: wp.vec3,
+    upper: wp.vec3,
+    invalid: wp.array(dtype=wp.bool),
+):
+    w = wp.tid()
+    base = pose[w, 0]
+    if wp.transform_vector(base, wp.vec3(0.0, 0.0, 1.0))[2] < 0.5:
+        invalid[w] = True
+        return
+    for k in range(8):
+        x = float(k % 2) * 2.0 - 1.0
+        y = float((k // 2) % 2) * 2.0 - 1.0
+        z = float(k // 4)
+        track = wp.transform_point(
+            base,
+            wp.vec3(
+                x * (TUMBLER + TRACK_HEIGHT * 0.5), y * (GAUGE + SHOE_WIDTH) * 0.5, z * TRACK_HEIGHT
+            ),
+        )
+        bucket = wp.transform_point(
+            pose[w, 1],
+            wp.vec3(
+                wp.where(x > 0.0, upper[0], lower[0]),
+                wp.where(y > 0.0, upper[1], lower[1]),
+                wp.where(z > 0.0, upper[2], lower[2]),
+            ),
+        )
+        lo = wp.min(track, bucket)
+        hi = wp.max(track, bucket)
+        if (
+            not wp.isfinite(lo)
+            or not wp.isfinite(hi)
+            or lo[2] < -2.0
+            or lo[0] <= -10.0
+            or lo[1] <= -10.0
+            or hi[0] >= 10.0
+            or hi[1] >= 10.0
+        ):
+            invalid[w] = True
+            return
+    for j in range(9):
+        belly = wp.transform_point(
+            base, wp.vec3(float(j % 3 - 1) * 0.75, float(j // 3 - 1) * 0.55, 0.42)
+        )
+        i = wp.clamp(int((belly[0] + 10.0) / dx), 0, height.shape[1] - 1)
+        j = wp.clamp(int((belly[1] + 10.0) / dx), 0, height.shape[2] - 1)
+        if height[w, i, j] > belly[2]:
+            invalid[w] = True
+
+
+@wp.kernel
 def _clear(
     mask: wp.array(dtype=wp.bool),
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
     wrench: wp.array2d(dtype=wp.spatial_vector),
     loads: wp.array2d(dtype=float),
+    invalid: wp.array(dtype=wp.bool),
 ):
     w, i, j = wp.tid()
     if mask[w]:
         height[w, i, j] = 0.0
         compaction[w, i, j] = 0.0
+        if i == 0 and j == 0:
+            invalid[w] = False
         if i == 0 and j < 2:
             wrench[w, j] = wp.spatial_vector()
             loads[w, j] = 0.0
@@ -63,11 +123,20 @@ def _clear(
 
 class Terrain:
     def __init__(self, model, count, dx, device):
+        from hma.world.avalanche import Avalanche
         from hma.world.cutting import Cutting
         from hma.world.footprint import Footprint
+        from hma.world.payload import Payload
+        from hma.world.shell import Shell
 
         if model.npair or model.geom_contype.any() or model.nv != 20:
             raise ValueError("Digging requires the tracked model without rigid contacts")
+        if type(count) is not int or count < 1:
+            raise ValueError("Expected a positive world count")
+        if dx not in (0.1, 0.05) or model.hfield_nrow[model.hfield("soil").id] != round(20 / dx):
+            raise ValueError("Expected the same cell size as the model")
+        self.model = model
+        self.dt = model.opt.timestep
         self.base = model.body("base").id
         self.bucket = model.body("bucket").id
         self.device = wp.get_device(device)
@@ -83,6 +152,12 @@ class Terrain:
             self.wrench = wp.zeros_like(self.velocity)
             self.tracks = Footprint(count, dx, dt, self.device)
             self.tool = Cutting(count, dx, dt, self.device)
+            self.shell = Shell(model, count, dx, dt, self.device)
+            points = self.shell.points.numpy()
+            self.bounds = (wp.vec3(*points.min(axis=0)), wp.vec3(*points.max(axis=0)))
+            self.invalid = wp.zeros(count, dtype=wp.bool)
+            self.payload = Payload(count, dt, self.device)
+            self.slopes = Avalanche(count, dx, dt, self.device)
             if self.device.is_cpu:
                 self._v = wp.empty((1, model.nv), dtype=float)
                 self._f = wp.empty_like(self._v)
@@ -102,17 +177,46 @@ class Terrain:
                     self.compaction,
                     self.wrench,
                     self.tracks.loads,
+                    self.invalid,
                 ],
             )
             self.tool.reset(mask)
+            self.shell.reset(mask)
+            self.payload.reset(mask)
+            self.slopes.reset(mask)
+
+    def _check_pose(self):
+        wp.launch(
+            _bounds,
+            self.count,
+            [self.pose, self.height, self.dx, *self.bounds, self.invalid],
+            device=self.device,
+        )
+        if self.device.is_cpu:
+            self.check()
 
     def _contact(self, velocity, applied):
+        self._check_pose()
         args = self.height, self.compaction, self.pose, self.velocity
         self.tracks.apply(*args, velocity, applied)
         self.wrench.zero_()
         self.tool.apply(*args, self.wrench)
+        self.shell.apply(*args, self.wrench)
+        self.payload.apply(self.pose, self.velocity, self.tool.inventory, self.wrench)
+        self.slopes.apply(self.height, self.compaction)
 
-    def apply(self, d):
+    def check(self):
+        invalid = np.flatnonzero(self.invalid.numpy())
+        if invalid.size:
+            raise RuntimeError(
+                f"Outside the soil bed, overturned or grounded in worlds {invalid}. Discard run."
+            )
+        if self.device.is_cuda:
+            self.tool.check()
+
+    def _motion(self, d):
+        if d.qvel.shape != (self.count, self.model.nv) or d.qvel.device != self.device:
+            raise ValueError("Machine state does not match the terrain")
         args = [self.base, self.bucket, d.xpos]
         wp.launch(
             _motion,
@@ -126,21 +230,45 @@ class Terrain:
                 self.velocity,
             ],
         )
+
+    def check_end(self, d):
+        if self.device.is_cpu:
+            self._pose_cpu(d)
+        else:
+            self._motion(d)
+        self._check_pose()
+        if self.device.is_cuda:
+            self.check()
+
+    def apply(self, d):
+        self._motion(d)
         self._contact(d.qvel, d.qfrc_applied)
         wp.launch(
             _project,
             (self.count, 10),
-            [*args, d.subtree_com, self.wrench, d.cdof, d.qfrc_applied],
+            [self.base, self.bucket, d.xpos, d.subtree_com, self.wrench, d.cdof, d.qfrc_applied],
         )
+
+    def _pose_cpu(self, d):
+        pose = self.pose.numpy()[0]
+        for k, body in enumerate((self.base, self.bucket)):
+            pose[k, :3] = d.xpos[body]
+            pose[k, 3:] = d.xquat[body, [1, 2, 3, 0]]
 
     def apply_cpu(self, model, d):
         """Use native MuJoCo for the reference kinematics and Jacobian transpose."""
+        if (
+            self.count != 1
+            or not self.device.is_cpu
+            or model is not self.model
+            or self.dt != model.opt.timestep
+        ):
+            raise ValueError("Expected one matching CPU machine")
         with wp.ScopedDevice(self.device):
-            pose, velocity = self.pose.numpy()[0], self.velocity.numpy()[0]
+            self._pose_cpu(d)
+            velocity = self.velocity.numpy()[0]
             speed = np.empty(6)
             for k, body in enumerate((self.base, self.bucket)):
-                pose[k, :3] = d.xpos[body]
-                pose[k, 3:] = d.xquat[body, [1, 2, 3, 0]]
                 mj.mj_objectVelocity(model, d, mj.mjtObj.mjOBJ_XBODY, body, speed, 0)
                 velocity[k] = speed
             self._v.numpy()[0] = d.qvel

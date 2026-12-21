@@ -81,17 +81,19 @@ def _span(model):
 
 
 def update_surface(model: mj.MjModel, height) -> None:
-    """Copy heights in metres, clipped to the field's range, into the model for rendering."""
-    _, n, span = _span(model)
+    """Keep the bed floor fixed and expand the rendering range for tall spoil piles."""
+    i, n, span = _span(model)
     height = np.asarray(height, float)
     if height.shape != (n, n) or not np.isfinite(height).all():
         raise ValueError(f"Expected finite heights in metres shaped ({n}, {n})")
-    model.hfield_data[span] = (np.clip(height.T, LOW, HIGH) - LOW).ravel() / (HIGH - LOW)
+    size = max(HIGH, float(height.max())) - LOW
+    model.hfield_size[i, 2] = size
+    model.hfield_data[span] = (np.maximum(height.T, LOW) - LOW).ravel() / size
 
 
 def heights(model: mj.MjModel) -> np.ndarray:
-    _, n, span = _span(model)
-    return model.hfield_data[span].reshape(n, n).T * (HIGH - LOW) + LOW
+    i, n, span = _span(model)
+    return model.hfield_data[span].reshape(n, n).T * model.hfield_size[i, 2] + LOW
 
 
 def paint(model: mj.MjModel, baseline) -> None:
