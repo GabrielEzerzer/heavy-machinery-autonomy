@@ -48,8 +48,9 @@ def _start(bucket: wp.transform, dx: float, n: int, side: int):
     )
 
 
-def _triangles(model):
-    parts = ("shell", "runner", "cheek", "rim", "blade", "cutter", "adapter", "tooth")
+def _triangles(
+    model, parts=("shell", "runner", "cheek", "rim", "blade", "cutter", "adapter", "tooth")
+):
     prefixes = tuple("bucket_" + part for part in parts)
     for i in np.flatnonzero(model.geom_bodyid == model.body("bucket").id):
         geom = model.geom(i)

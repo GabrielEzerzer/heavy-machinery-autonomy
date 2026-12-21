@@ -8,6 +8,7 @@ from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
 from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
 from hma.world.clearance import CLEARANCE_BIT, Clearance
+from hma.world.monitor import Monitor, check_balance
 from hma.world.terrain import Terrain
 
 
@@ -59,6 +60,7 @@ class Batch:
             self._samples = wp.empty(count, dtype=gpu.Sample)
             packed = wp.types.vector(hydraulic.SAMPLE.itemsize // 8, wp.float64)
             self.oil = self._samples.view(packed).view(wp.float64)
+            self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
             self._commands = None
             self.reset()
 
@@ -84,6 +86,8 @@ class Batch:
             )
             if self.terrain is not None:
                 self.terrain.reset(mask)
+            if self.monitor is not None:
+                self.monitor.reset(self.d, self._samples, self._power, key)
 
     def _capture(self, commands):
         d = self.d
@@ -146,6 +150,8 @@ class Batch:
                     d.overflow,
                 ],
             )
+            if self.monitor is not None:
+                self.monitor.observe()
         return capture.graph
 
     def run(self, commands, *, valves=False):
@@ -181,6 +187,7 @@ class Batch:
             if isinstance(self.terrain, Terrain):
                 self.terrain.check_end(self.d)
             if flags.any():
+                check_balance(flags)
                 raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
 
     def snapshot(self):

@@ -1,0 +1,258 @@
+import os
+
+import numpy as np
+import pytest
+
+from hma.world.scenario import Scenario
+from hma.world.sensors import vector
+
+pytest.importorskip("warp")
+
+from hma.world.experiment import run
+from hma.world.trials import Trials, _check, read_inputs
+
+
+def test_actual_command_archive_and_learning_use_only_train_sites(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from hma.world.material import SOILS
+
+    env = Trials(dx=0.1, horizon=32)
+    job = Scenario(71)
+    actions = job.commands()[:32, None]
+    actions[:, 0, 0] += 0.06
+    with pytest.raises(ValueError, match="training sites"):
+        run(env, [Scenario(71, "test")], actions, learn=True)
+    result = run(env, [job], actions, learn=True, claimed=[True])
+    assert result["updates"] == 1 and result["mean_training_mse"] > 0
+    path = tmp_path / "decisions.npz"
+    env.save_inputs(path)
+    with pytest.raises(FileExistsError):
+        env.save_inputs(path)
+    config, jobs, replay, claims = read_inputs(path)
+    np.testing.assert_array_equal(replay, actions)
+    assert jobs == [job] and claims.tolist() == [True]
+    other = run(Trials(**config), jobs, replay, claimed=claims)
+    assert other["results"] == result["results"]
+    with monkeypatch.context() as m:
+        m.setitem(SOILS, "sand", replace(SOILS["sand"], stiffness=6e6))
+        with pytest.raises(ValueError, match="changed site"):
+            read_inputs(path)
+    with np.load(path) as a:
+        config = a["config"].item().replace('"seed": 71', '"seed": 70')
+    np.savez(path, config=config, actions=actions, claims=claims)
+    with pytest.raises(ValueError, match="changed site"):
+        read_inputs(path)
+
+
+def test_clay_archive_reconstructs_driver_and_rejects_bad_commands(tmp_path):
+    job = Scenario(5, material="clay")
+    env = Trials(material="clay", dx=0.1)
+    env.reset([job])
+    env.step(job.commands()[:1])
+    env.close()
+    path = tmp_path / "clay.npz"
+    env.save_inputs(path)
+    config, jobs, actions, claims = read_inputs(path)
+    assert config["count"] == 1 and config["material"] == "clay"
+    assert run(Trials(**config), jobs, actions, claimed=claims)["decisions"] == 1
+    with np.load(path) as a:
+        params = a["config"]
+    actions[0, 0, 4] = 999.0
+    np.savez(path, config=params, actions=actions, claims=claims)
+    with pytest.raises(ValueError):
+        read_inputs(path)
+    np.savez(path, config="{}", actions=actions, claims=claims)
+    with pytest.raises(ValueError):
+        read_inputs(path)
+
+
+def test_requested_slopes_survive_the_soil_solver():
+    import warp as wp
+
+    from hma.world.avalanche import Avalanche
+    from hma.world.material import SOILS
+
+    for name, soil in SOILS.items():
+        target = Scenario(35, material=name).target(0.1)[None]
+        h = wp.array(target.copy(), device="cpu")
+        c = wp.zeros_like(h)
+        slope = Avalanche(1, 0.1, 1 / 256, "cpu", soil)
+        for _ in range(slope.period):
+            slope.apply(h, c)
+        np.testing.assert_array_equal(h.numpy(), target)
+
+
+def test_repeated_observations_and_unfinished_claim():
+    w = Trials(dx=0.1, horizon=3)
+    job = Scenario(9)
+    commands = job.commands()[:3]
+    assert set(job.specification()) == {
+        "swing_deg",
+        "near_m",
+        "far_m",
+        "width_m",
+        "floor_m",
+        "side_offset_m",
+        "bank_slope",
+        "receive_above_y_m",
+        "volume_tolerance",
+        "max_off_target",
+        "min_delivery",
+        "grade_tolerance_m",
+        "min_cut_fraction",
+        "edge_tolerance_m",
+    }
+
+    def run(claim):
+        (start,) = w.reset([job])
+        assert set(start) == {
+            "joint",
+            "track",
+            "pressure",
+            "velocity",
+            "gyro",
+            "specific_force",
+            "timestamp",
+        }
+        obs = [vector(start)]
+        for row in commands:
+            obs.append(vector(w.step([row])[0]))
+        with pytest.raises(RuntimeError):
+            w.step([commands[0]])
+        (result,) = w.finish(claimed=[claim])
+        with pytest.raises(RuntimeError):
+            w.finish()
+        assert result["steps"] == 24 and result["shaft_j"] > 0
+        assert result["missing_m3"] == result["target_m3"]
+        assert result["false_finish"] == claim
+        assert result["timeout"] != claim
+        assert not result["complete"]
+        return obs
+
+    a, b = run(True), run(False)
+    np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(a[0], a[1])
+    assert not np.array_equal(a[1], a[2])
+
+
+def test_stop_blocks_future_observations_and_score(monkeypatch):
+    w = Trials(dx=0.1)
+    job = Scenario(7)
+    cmd = job.commands()[:1]
+    with pytest.raises(ValueError):
+        w.reset([Scenario(7, material="clay")])
+    w.reset([job])
+    for action in (cmd[0], cmd * np.nan, cmd + 5, np.full((1, 6), 1j)):
+        with pytest.raises(ValueError):
+            w.step(action)
+    assert w.tick == 0
+    with monkeypatch.context() as m:
+        m.setattr(w._engine.monitor, "read", lambda: {"peak_tilt_rad": np.array([0.36])})
+        with pytest.raises(RuntimeError, match="tilt"):
+            w.step(cmd)
+        with pytest.raises(RuntimeError, match="Reset"):
+            w.step(cmd)
+        with pytest.raises(RuntimeError, match="valid"):
+            w.finish()
+    with pytest.raises(RuntimeError, match="unsupported"):
+        _check({"peak_tilt_rad": np.zeros(2), "longest_unsupported_s": np.array([0, 0.1])})
+    w.reset([job])
+    w.step(cmd)
+    assert w.finish()[0]["steps"] == 8
+
+
+@pytest.mark.parametrize("channel", ["work", "ground"])
+def test_transient_fault_is_sticky_within_a_decision(monkeypatch, channel):
+    env = Trials(dx=0.1)
+    job = Scenario(83)
+    env.reset([job])
+    circuit = env._cpu.circuit
+    settle = circuit.settle
+
+    def damage(data):
+        settle(data)
+        if data.time <= 2 / env.hz:
+            sign = 1 if data.time == 1 / env.hz else -1
+            if channel == "ground":
+                env._terrain.height.numpy()[0, 10:20, 10:20] += 0.0625 * sign
+            else:
+                circuit.sample["work"] += 1000 * sign
+                circuit.sample["residual"] -= 1000 * sign
+
+    monkeypatch.setattr(circuit, "settle", damage)
+    with pytest.raises(RuntimeError, match="substep"):
+        env.step(job.commands()[:1])
+    with pytest.raises(RuntimeError):
+        env.finish()
+
+
+def test_masked_input_and_rounded_limits():
+    from hma.machine.kinematics import JOINT_LIMITS
+    from hma.world.drive import SPEED
+
+    env = Trials(dx=0.1)
+    job = Scenario(83)
+    env.reset([job])
+    hidden = np.ma.array(job.commands()[0], mask=[0, 0, 0, 0, 1, 1])
+    with pytest.raises(ValueError):
+        env.step([hidden])
+    with pytest.raises(ValueError):
+        env.finish(claimed=np.ma.array([True], mask=True))
+    high = np.array([np.pi, *(b for _, b in JOINT_LIMITS.values()), SPEED, SPEED])
+    rounded = high.astype(np.float32)
+    with pytest.raises(ValueError):
+        env.step([np.nextafter(rounded, np.float32(np.inf))])
+    env.step([rounded])
+    env.step([rounded.tolist()])
+    assert (env._actions[-1] <= high).all()
+
+
+def test_contact_screen_matches_independent_mesh_interpolation():
+    from hma.world.verify import _RUNNERS, _overlap
+
+    w = Trials(dx=0.1)
+    job = Scenario(13)
+    w.reset([job])
+    world = w._cpu
+    world.height[:] = job.bed(w.dx) + world.data.site("bucket_tip").xpos[2] + 0.35
+    w._terrain.height.assign(world.height[None])
+    w._terrain._pose_cpu(world.data)
+    w._screen.observe()
+    parts = (*_RUNNERS, "bucket_shell", "bucket_cheek_1", "bucket_cheek_2")
+    peaks = np.array([_overlap(world, name) for name in parts])
+    assert peaks[:, 1].max() > 0.05
+    np.testing.assert_allclose(
+        w._screen.peak.numpy()[0], [peaks[:3, 0].max(), peaks[:, 1].max()], atol=1e-5
+    )
+
+
+@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
+def test_seeded_batch_isolation_and_cpu_parity():
+    jobs = [Scenario(0), Scenario(19)]
+    cmds = np.stack([j.commands(challenge=True) for j in jobs], axis=1)
+    gpu = Trials(2, dx=0.1, device="cuda:0", ideal=True)
+    cpu = Trials(dx=0.1, ideal=True)
+    cpu.reset(jobs[:1])
+    gpu.reset(jobs)
+    for row in cmds[:16]:
+        a, b = gpu.step(row)
+        (c,) = cpu.step(row[:1])
+    np.testing.assert_allclose(a["joint"], c["joint"], atol=1e-4)
+    left, right = gpu.finish()
+    assert left["shaft_j"] == pytest.approx(cpu.finish()[0]["shaft_j"], rel=0.01)
+    assert left["target_m3"] != right["target_m3"]
+    gpu.reset(reversed(jobs))
+    for row in cmds[:16]:
+        flipped = gpu.step(row[::-1])
+    np.testing.assert_allclose(vector(flipped[1]), vector(a), atol=1e-5)
+    assert gpu.finish()[1]["shaft_j"] == pytest.approx(left["shaft_j"])
+    gpu.reset(jobs)
+    ground = gpu._terrain.height
+    damaged = ground.numpy()
+    damaged[1, 10:20, 10:20] += 0.0625
+    ground.assign(damaged)
+    with pytest.raises(RuntimeError, match=r"soil mass balance in worlds \[1\]"):
+        gpu.step(cmds[0])
+    gpu.reset(jobs)
+    gpu.step(cmds[0])

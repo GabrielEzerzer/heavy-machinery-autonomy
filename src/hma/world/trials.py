@@ -1,0 +1,297 @@
+"""Synchronous 32 Hz excavation trials. Only reset and step return controller inputs."""
+
+import hashlib
+import json
+from pathlib import Path
+from zipfile import BadZipFile
+
+import mujoco as mj
+import numpy as np
+
+from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
+from hma.world.articulation import articulated_model, sync
+from hma.world.cycle import _signature
+from hma.world.dig import FPS, Dig
+from hma.world.drive import SPEED
+from hma.world.material import SOILS
+from hma.world.monitor import Audit, ContactScreen
+from hma.world.scenario import Scenario
+from hma.world.scoring import score
+from hma.world.sensors import Sensors
+from hma.world.surface import CELL_SIZES, update_surface
+
+_LO, _HI = np.array(list(JOINT_LIMITS.values())).T
+_MIN = np.r_[-np.pi, _LO, -SPEED, -SPEED]
+_MAX = np.r_[np.pi, _HI, SPEED, SPEED]
+_LOWER = np.minimum(_MIN - LIMIT_TOLERANCE, _MIN.astype(np.float32))
+_UPPER = np.maximum(_MAX + LIMIT_TOLERANCE, _MAX.astype(np.float32))
+
+
+def _identity(jobs, dx):
+    digest = hashlib.sha256()
+    for job in jobs:
+        digest.update(json.dumps(job.parameters(), sort_keys=True).encode())
+        digest.update(json.dumps(vars(SOILS[job.material]), sort_keys=True).encode())
+        for array in (job.bed(dx), job.target(dx), *job.masks(dx)):
+            digest.update(array.tobytes())
+    return digest.hexdigest()
+
+
+def read_inputs(path):
+    """Load model inputs only. Recompute the score by running the actions again."""
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            config = json.loads(data["config"].item())
+            if config.pop("schema") != 1:
+                raise ValueError("Unknown input format")
+            jobs = [Scenario(**params) for params in config.pop("jobs")]
+            digest = config.pop("site_sha256")
+            actions, claims = data["actions"], data["claims"]
+    except (AttributeError, BadZipFile, EOFError, KeyError, TypeError) as error:
+        raise ValueError("Invalid trial input archive") from error
+    if (
+        not jobs
+        or any(j.material != jobs[0].material for j in jobs)
+        or config.keys() != {"dx", "hz", "horizon", "camera", "ideal", "expected_model"}
+        or type(config["horizon"]) is not int
+        or type(config["camera"]) is not bool
+        or type(config["ideal"]) is not bool
+        or not isinstance(config["expected_model"], str)
+        or digest != _identity(jobs, config["dx"])
+        or actions.ndim != 3
+        or actions.shape[1:] != (len(jobs), 6)
+        or len(actions) > config["horizon"]
+        or actions.dtype != np.float64
+        or not np.isfinite(actions).all()
+        or (actions < _MIN).any()
+        or (actions > _MAX).any()
+        or claims.shape != (len(jobs),)
+        or claims.dtype != bool
+    ):
+        raise ValueError("Invalid trial inputs or changed site")
+    return dict(config, count=len(jobs), material=jobs[0].material), jobs, actions, claims
+
+
+def _check(reading):
+    if (reading["peak_tilt_rad"] > np.radians(20)).any():
+        raise RuntimeError("Base tilt exceeded 20 degrees")
+    if (reading["longest_unsupported_s"] >= 0.1).any():
+        raise RuntimeError("Both tracks unsupported for 100 ms")
+
+
+class Trials:
+    """One native CPU reference or a fixed-width CUDA batch with a shared soil type.
+
+    A simulation fault rejects the entire block. Reset before continuing. All sites
+    share the decision clock. The caller decides when to stop or declare completion.
+    """
+
+    def __init__(
+        self,
+        count=1,
+        *,
+        device="cpu",
+        dx=0.025,
+        hz=256,
+        material="sand",
+        ideal=False,
+        camera=False,
+        horizon=72 * FPS,
+        expected_model=None,
+    ):
+        if type(count) is not int or count < 1 or type(horizon) is not int or horizon < 1:
+            raise ValueError("Expected positive world and decision counts")
+        if type(hz) is not int or hz not in (256, 512, 1024) or dx not in CELL_SIZES:
+            raise ValueError("Unsupported physics rate or grid spacing")
+        if material not in SOILS or (count != 1 and (camera or device == "cpu")):
+            raise ValueError("Expected known soil and one world for CPU or RGB")
+        self.count, self.device, self.material = count, device, material
+        self.dx, self.hz, self.horizon = dx, hz, horizon
+        self.ideal, self.camera = ideal, camera
+        self.scene, self.soil = "dig", SOILS[material]
+        self._camera = None
+        self._active = False
+        self._jobs = ()
+        if device == "cpu":
+            self._cpu = Dig(device=device, dx=dx, hz=hz, material=material)
+            self.model, self.data = self._cpu.model, self._cpu.data
+            self._signature = self._cpu._signature
+            self._engine = self._cpu
+        else:
+            from hma.world.batch import Batch
+            from hma.world.terrain import Terrain
+
+            self.model = articulated_model(tracks=True, soil_dx=dx)
+            self.model.opt.timestep = 1 / hz
+            self._signature = _signature(self.model)
+            self.data = mj.MjData(self.model)
+            terrain = Terrain(self.model, count, dx, device, SOILS[material])
+            self._engine = Batch(self.model, count, device=device, terrain=terrain)
+        if expected_model is not None and self._signature != expected_model:
+            raise ValueError("Machine model differs from saved inputs")
+        self._terrain = self._engine.terrain
+        self._engine.monitor.audit = Audit(self._terrain)
+        self._screen = ContactScreen(self._terrain)
+
+    def close(self):
+        self._active = False
+        if self._camera is not None:
+            self._camera.close()
+            self._camera = None
+
+    def reset(self, jobs):
+        jobs = tuple(jobs)
+        if len(jobs) != self.count or any(
+            not isinstance(j, Scenario) or j.material != self.material for j in jobs
+        ):
+            raise ValueError("Expected a matching scenario for every world")
+        self.close()
+        self._jobs = jobs
+        self._actions = []
+        self._claims = np.zeros(self.count, bool)
+        self.tick = 0
+        self._engine.reset()
+        self._screen.peak.zero_()
+        self._peaks = np.zeros((self.count, 2))
+        self._peak_ticks = np.zeros((self.count, 2), dtype=int)
+        initial = np.stack([j.bed(self.dx) for j in jobs])
+        self._terrain.height.assign(initial)
+        oil = self._cpu.circuit.sample if self.device == "cpu" else self._engine.snapshot()[3]
+        self._engine.monitor.audit.reset(initial, oil["stored"])
+        self._sensors = [Sensors(j.rng(10), ideal=self.ideal) for j in jobs]
+        if self.camera:
+            from hma.world.camera import Camera
+
+            self._camera = Camera(self, jobs[0].rng(11), ideal=self.ideal)
+        obs = self._observe()
+        self._active = True
+        return obs
+
+    def _observe(self):
+        if self.device == "cpu":
+            q = self.data.qpos[None]
+            v = self.data.qvel[None]
+            pressure = self._cpu.circuit.sample["pressure"][None]
+        else:
+            q, v, _, oil = self._engine.snapshot()
+            pressure = oil["pressure"]
+        packets = [
+            sensor.observe(self.tick, q[i], v[i], pressure[i])
+            for i, sensor in enumerate(self._sensors)
+        ]
+        if self._camera is not None and self._camera.exposing:
+            self.data.qpos[:], self.data.qvel[:] = q[0], v[0]
+            sync(self.model, self.data)
+            update_surface(self.model, self._terrain.height.numpy()[0])
+            self.inventory = self._terrain.tool.inventory.numpy()[0]
+            particles = self._terrain.tool.particles.numpy()[0]
+            self.particles = particles[particles[:, 3] > 0]
+        if self._camera is not None:
+            packets[0].update(self._camera.observe(self.tick))
+        return packets
+
+    def step(self, actions):
+        if not self._active or self.tick >= self.horizon:
+            raise RuntimeError("Reset before stepping")
+        a = np.ma.asarray(actions)
+        if a.dtype.kind not in "iuf" or np.ma.is_masked(a):
+            raise ValueError("Expected unmasked real targets")
+        a = np.asarray(a, dtype=float)
+        if (
+            a.shape != (self.count, 6)
+            or not np.isfinite(a).all()
+            or (a < _LOWER).any()
+            or (a > _UPPER).any()
+        ):
+            raise ValueError("Expected reachable swing, boom, arm, bucket and belt targets")
+        self._active = False
+        self._actions.append(np.clip(a, _MIN, _MAX))
+        commands = np.repeat(self._actions[-1][None], self.hz // FPS, axis=0)
+        if self.device == "cpu":
+            self._cpu._cpu(commands[:, 0])
+            sync(self.model, self.data)
+            self._cpu._clearance.check(self.data)
+            self._terrain.check_end(self.data)
+        else:
+            self._engine.run(commands)
+        self.tick += 1
+        self._screen.observe()
+        peaks = self._screen.peak.numpy()
+        self._peak_ticks[peaks > self._peaks] = self.tick
+        self._peaks[:] = peaks
+        _check(self._engine.monitor.read())
+        packets = self._observe()
+        self._active = True
+        return packets
+
+    def finish(self, *, claimed=None):
+        """Close the rollout and score it privately. One bool per site records a finish claim."""
+        if not self._active:
+            raise RuntimeError("No valid rollout to score")
+        if claimed is None:
+            claimed = np.zeros(self.count, bool)
+        claims = np.ma.asarray(claimed)
+        if claims.shape != (self.count,) or claims.dtype != bool or np.ma.is_masked(claims):
+            raise ValueError("Expected one boolean finish claim per world")
+        self._claims = np.array(claims)
+        self.close()
+        summary = self._engine.monitor.read()
+        if (abs(summary["residual_j"]) > 0.02 * summary["shaft_j"] + 1e-6).any():
+            raise RuntimeError("Hydraulic energy discrepancy exceeds 2%")
+        t = self._terrain
+        h, c = t.height.numpy(), t.compaction.numpy()
+        inv, air = t.tool.inventory.numpy(), t.tool.airborne.numpy()
+        if not np.allclose(t.tool.particles.numpy()[:, :, 3].sum(axis=1), air, rtol=0, atol=1e-6):
+            raise RuntimeError("Airborne inventory mismatch")
+        results = []
+        for i, job in enumerate(self._jobs):
+            row = score(
+                job.bed(self.dx),
+                job.target(self.dx),
+                *job.masks(self.dx),
+                h[i],
+                c[i],
+                inv[i],
+                air[i],
+                dx=self.dx,
+                density=SOILS[job.material].density,
+            )
+            row.update({name: values[i].item() for name, values in summary.items()})
+            row["runner_nearest_m"], row["steel_depth_m"] = self._peaks[i].tolist()
+            row["runner_tick"], row["steel_tick"] = self._peak_ticks[i].tolist()
+            row["inspect_contact"] = bool(self._peaks[i].max() > 0.05)
+            row["complete"] = row["complete"] and not row["inspect_contact"]
+            row["time_s"] = self.tick / FPS
+            row["claimed"] = bool(claims[i])
+            row["false_finish"] = bool(claims[i] and not row["complete"])
+            row["timeout"] = (
+                self.tick == self.horizon and not row["complete"] and not row["claimed"]
+            )
+            results.append(row)
+        return results
+
+    def save_inputs(self, path):
+        """Preserve the accepted commands, including a final step that faulted."""
+        if not self._jobs:
+            raise RuntimeError("Reset before saving inputs")
+        config = dict(
+            schema=1,
+            expected_model=self._signature,
+            jobs=[vars(j) for j in self._jobs],
+            dx=self.dx,
+            hz=self.hz,
+            horizon=self.horizon,
+            camera=self.camera,
+            ideal=self.ideal,
+            site_sha256=_identity(self._jobs, self.dx),
+        )
+        actions = np.asarray(self._actions, dtype=float).reshape(-1, self.count, 6)
+        with Path(path).open("xb") as stream:
+            np.savez_compressed(
+                stream,
+                config=json.dumps(config),
+                actions=actions,
+                claims=self._claims,
+                device=str(self.device),
+                soil=json.dumps(vars(self.soil)),
+            )

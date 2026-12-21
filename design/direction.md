@@ -81,6 +81,14 @@ Separate the mass crossing the cutting edge from the net loss in excavated cells
 
 Try short interrupted pulls, repeated reversals, overloaded buckets, grazing impacts, bed edges and rapid valve changes. Reject creation of mass or useful work, including during a short event hidden by later losses. Where the model cannot represent a physical outcome, stop the run and state why. Publish the tested range of loads, movements, slopes, depths, cell widths and step rates separately from the simulator's rejection limits. Keep the uniform-bed comparisons above.
 
+## Repeatable training trials
+
+Give each site a split, seed and uniform material. Generate the same site in metres on every grid. Separate the random draws for terrain, movements and instruments so that a change in sensor noise leaves the job unchanged. Reserve validation and test draws for evaluation. Run the same command interface with a scripted driver or a learned one. Save the actual commands for a failed run so a changing controller cannot hide the failure.
+
+For the first trench exercise, allow at most 5% of the requested volume each in missing soil and overdig. Require at least 95% of the requested mass in the receiving area, at most 1% disturbance elsewhere by volume, no local grade error over 50 mm and an empty bucket and sky. Limit missing depth to the larger of 2 mm and a quarter of the request so that tapered banks can meet the surface without requiring submillimetre cuts. Measure the actual trench grade. Correct for compaction when measuring material changes and off-site ruts. Report a false finish separately from running out of time. A scripted motion is a test input with no presumption of success.
+
+Screen for a tilt over 20 degrees or both tracks unsupported for 0.1 s after settling. Reject invalid machine states, clearance and bed violations, and failed mass or hydraulic checks. These are conservative limits for these trials. They say nothing about safe operation in the field. Count rejected runs and preserve their inputs. Include at least 2,000 varied movements, compare matched cuts across cell widths and rates, and investigate changes above the two-pass limits. Measure the cost of collecting noisy delayed observations, resetting, scoring and updating a network. Report camera cost separately.
+
 ## Evidence
 
 Set tolerances and intervention rules before evaluation. Score unseen sites for completion without assistance, false finishes, stops, collisions, time, energy and spillage. Measure untouched material and excess excavation separately so they cannot cancel. Preserve revisions, configurations, seeds, checkpoints, per-run measurements and replays.

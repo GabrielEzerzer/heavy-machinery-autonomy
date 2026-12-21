@@ -232,6 +232,42 @@ class _Cycle(_Viewer):
             )
 
 
+def _material(world, scene):
+    if world.particles.size:
+        identity = np.eye(3).ravel()
+        colour = np.array(_LOAD_RGBA, np.float32)
+        for packet in world.particles:
+            radius = np.cbrt(3 * packet[3] / (4 * np.pi * world.soil.density))
+            grain = scene.geoms[scene.ngeom]
+            mj.mjv_initGeom(
+                grain,
+                mj.mjtGeom.mjGEOM_SPHERE,
+                np.full(3, radius),
+                packet[:3],
+                identity,
+                colour,
+            )
+            grain.category, grain.castshadow = mj.mjtCatBit.mjCAT_DECOR, 0
+            scene.ngeom += 1
+    carried = float(world.inventory[1])
+    if carried <= 0 or scene.ngeom >= scene.maxgeom:
+        return
+    size = min(1.15, np.cbrt(carried / world.soil.density / _HEAP)) * _MOUND
+    bucket = world.data.body("bucket")
+    rotation = bucket.xmat.reshape(3, 3)
+    load = scene.geoms[scene.ngeom]
+    mj.mjv_initGeom(
+        load,
+        mj.mjtGeom.mjGEOM_ELLIPSOID,
+        size,
+        bucket.xpos + rotation @ (_MOUND_BACK + size[0], 0, _MOUND_HEIGHT),
+        rotation.ravel(),
+        np.array(_LOAD_RGBA, np.float32),
+    )
+    load.category, load.specular, load.shininess = mj.mjtCatBit.mjCAT_DECOR, 0.05, 0.1
+    scene.ngeom += 1
+
+
 class _Dig(_Cycle):
     def __init__(self, world):
         super().__init__(world)
@@ -247,7 +283,7 @@ class _Dig(_Cycle):
     def decorate(self, scene, context):
         from hma.world.surface import paint
 
-        model, data = self.world.model, self.world.data
+        model = self.world.model
         for geom in scene.geoms[: scene.ngeom]:
             if geom.objtype == mj.mjtObj.mjOBJ_GEOM and model.geom_bodyid[geom.objid] == 0:
                 geom.castshadow = 0
@@ -259,39 +295,7 @@ class _Dig(_Cycle):
             mj.mjr_uploadTexture(model, context, texture)
             self.shown = model.hfield_data.copy()
             self.scale = size_z
-        if self.world.particles.size:
-            identity = np.eye(3).ravel()
-            colour = np.array(_LOAD_RGBA, np.float32)
-            for packet in self.world.particles:
-                radius = np.cbrt(3 * packet[3] / (4 * np.pi * self.world.soil.density))
-                grain = scene.geoms[scene.ngeom]
-                mj.mjv_initGeom(
-                    grain,
-                    mj.mjtGeom.mjGEOM_SPHERE,
-                    np.full(3, radius),
-                    packet[:3],
-                    identity,
-                    colour,
-                )
-                grain.category, grain.castshadow = mj.mjtCatBit.mjCAT_DECOR, 0
-                scene.ngeom += 1
-        carried = float(self.world.inventory[1])
-        if carried <= 0 or scene.ngeom >= scene.maxgeom:
-            return
-        size = min(1.15, np.cbrt(carried / self.world.soil.density / _HEAP)) * _MOUND
-        bucket = data.body("bucket")
-        rotation = bucket.xmat.reshape(3, 3)
-        load = scene.geoms[scene.ngeom]
-        mj.mjv_initGeom(
-            load,
-            mj.mjtGeom.mjGEOM_ELLIPSOID,
-            size,
-            bucket.xpos + rotation @ (_MOUND_BACK + size[0], 0, _MOUND_HEIGHT),
-            rotation.ravel(),
-            np.array(_LOAD_RGBA, np.float32),
-        )
-        load.category, load.specular, load.shininess = mj.mjtCatBit.mjCAT_DECOR, 0.05, 0.1
-        scene.ngeom += 1
+        _material(self.world, scene)
 
     def toolbar(self, window, viewport, context):
         _Viewer.toolbar(self, window, viewport, context)
