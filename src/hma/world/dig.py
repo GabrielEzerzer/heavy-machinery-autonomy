@@ -193,6 +193,28 @@ class Dig:
     def airborne(self):
         return self.particles[:, 3].sum()
 
+    def earthwork(self):
+        """Measure the current bed against initial grade and the two-pass receiving zone."""
+        area = self._dx**2
+        mass = np.add(self.height, self.compaction, dtype=float) * (area * self.soil.density)
+        destination = round(12 / self._dx)
+        cut, held, spill, released = self.inventory
+        removed = -np.minimum(mass, 0).sum()
+        fill = np.maximum(mass, 0).sum()
+        return {
+            "cut_kg": float(cut),
+            "carried_kg": float(held),
+            "spilled_kg": float(spill),
+            "released_kg": float(released),
+            "airborne_kg": float(self.airborne),
+            "net_loss_in_cut_cells_kg": float(removed),
+            "net_gain_in_fill_cells_kg": float(fill),
+            "delivered_kg": float(mass[:, destination:].sum()),
+            "other_fill_kg": float(np.maximum(mass[:, :destination], 0).sum()),
+            "compaction_m3": float(self.compaction.sum(dtype=float) * area),
+            "mass_error_kg": float(fill - removed + held + self.airborne),
+        }
+
     def _cpu(self, commands):
         m, d = self.model, self.data
         for row in commands:

@@ -19,7 +19,9 @@ def device(request):
     return request.param
 
 
-def land(device, bed, packets, hz=256, velocity=(0, 0, 0), outward=(0, 0)):
+def impact(
+    device, bed, packets, hz=256, velocity=(0, 0, 0), outward=(0, 0), spill=False, shortening=0.0
+):
     from hma.world import flight
 
     state = flight.allocate(1, 1 / hz, device)
@@ -30,21 +32,33 @@ def land(device, bed, packets, hz=256, velocity=(0, 0, 0), outward=(0, 0)):
     state.outward[0, :count].fill_(wp.vec2(*outward))
     state.live.fill_(count)
     state.airborne.fill_(mass)
+    if spill:
+        launch = flight.Launch()
+        launch.spill_end = 2
+        state.launch.fill_(launch)
     height = wp.array(bed[None], dtype=float, device=device)
+    compaction = wp.full_like(height, value=shortening)
     args = [state, height, wp.float64(DX)]
     for _ in range(hz):
         wp.launch(flight.advance, (1, count), [*args, wp.float64(1 / hz)], device=device)
-        wp.launch(flight.land, 1, [*args, wp.float64(KG_PER_M)], device=device)
-        if not state.live.numpy()[0]:
+        wp.launch(flight.land, 1, [*args, wp.float64(KG_PER_M), compaction], device=device)
+        if state.error.numpy()[0] or not state.live.numpy()[0]:
             break
-    assert state.error.numpy()[0] == 0
-    assert state.airborne.numpy()[0] == 0
-    np.testing.assert_array_equal(state.particles.numpy(), 0)
     after = height.numpy()[0].astype(float)
     delta = after - bed
     assert delta.min() >= 0
-    assert delta.sum() * KG_PER_M == pytest.approx(mass, abs=1e-6)
-    gain = G * KG_PER_M * (delta * (bed + 0.5 * delta)).sum()
+    airborne = state.airborne.numpy()[0]
+    assert state.particles.numpy()[0, :, 3].sum() == pytest.approx(airborne)
+    assert delta.sum() * KG_PER_M + airborne == pytest.approx(mass, abs=1e-6)
+    gain = G * KG_PER_M * (delta * (bed + 0.5 * (delta + shortening))).sum()
+    return state, delta, gain
+
+
+def land(*args, **kwargs):
+    state, delta, gain = impact(*args, **kwargs)
+    assert state.error.numpy()[0] == 0
+    assert state.airborne.numpy()[0] == 0
+    np.testing.assert_array_equal(state.particles.numpy(), 0)
     return state, delta, gain
 
 
@@ -79,13 +93,56 @@ def test_short_drop_at_corner_uses_only_available_low_ground(device):
     np.testing.assert_array_equal(delta[:, 3:], 0)
 
 
-def test_simultaneous_impacts_pay_for_layers_already_deposited(device):
+@pytest.mark.parametrize("hz", [256, 512])
+@pytest.mark.parametrize(("slope", "cells"), [(0, 28), (0.5, 5)])
+def test_grazing_spill_cannot_charge_the_bucket_after_launch(device, hz, slope, cells):
+    x, _ = np.indices((11, 11))
+    bed = (slope * DX * abs(x - 5)).astype(np.float32)
+    z = 0.00025
+    state, delta, _ = impact(device, bed, [(0.02, 0, z, 2)], hz, spill=True)
+    assert state.error.numpy()[0] == 4
+    assert state.live.numpy()[0] == 1
+    assert state.launch.numpy()["spill_work"][0] == 0
+    minimum = 2 / (2 * cells * KG_PER_M)
+    assert state.required_work.numpy()[0] == pytest.approx(2 * G * (minimum - z))
+    np.testing.assert_array_equal(delta, 0)
+
+
+@pytest.mark.parametrize("slope", [0.0, 0.5])
+def test_finite_layer_carries_the_energy_of_its_mass_centre(device, slope):
+    x, _ = np.indices((11, 11))
+    bed = (slope * DX * (x - 5)).astype(np.float32)
+    mass = 2
+    clearance = 0.00025
+    thickness = mass / (SAND.density * DX * (5 * DX))
+    centre = clearance + thickness / 2
+    point, delta, _ = impact(device, bed, [(0, 0, clearance, mass)], outward=(1, 0))
+    assert point.error.numpy()[0] == 4
+    np.testing.assert_array_equal(delta, 0)
+    layer, _, gain = land(device, bed, [(0, 0, centre, mass)], outward=(1, 0))
+    assert mass * G * clearance < gain <= mass * G * centre + 1e-6
+    assert layer.required_work.numpy()[0] == 0
+
+
+def test_impact_accounts_for_mixing_with_a_shortened_column(device):
+    bed = np.full((11, 11), -0.1, np.float32)
+    state, delta, _ = impact(device, bed, [(0, 0, -0.075, 1)], shortening=0.1)
+    assert state.error.numpy()[0] == 4
+    np.testing.assert_array_equal(delta, 0)
+    _, _, gain = land(device, bed, [(0, 0, -0.04, 1)], shortening=0.1)
+    assert gain <= -0.04 * G
+
+
+def test_simultaneous_impacts_respect_layers_already_deposited(device):
     bed = np.zeros((11, 11), np.float32)
-    state, delta, gain = land(device, bed, [(0, 0, 0, 1), (0, 0, 0, 1)])
-    depth = 2 / (25 * KG_PER_M)
-    np.testing.assert_allclose(delta[3:8, 3:8], depth)
-    assert gain == pytest.approx(2 * G * depth / 2)
-    assert state.required_work.numpy()[0] == pytest.approx(gain)
+    packet = (0, 0, 0.002, 1)
+    _, first, _ = land(device, bed, [packet])
+    state, delta, gain = impact(device, bed, [packet, packet])
+    np.testing.assert_array_equal(delta, first)
+    assert gain <= G * packet[2]
+    assert state.error.numpy()[0] == 4
+    assert state.required_work.numpy()[0] > 0
+    assert state.airborne.numpy()[0] == 1
 
 
 def test_immediate_spill_onto_a_high_bank_charges_the_moving_bucket(device):
@@ -107,16 +164,19 @@ def test_immediate_spill_onto_a_high_bank_charges_the_moving_bucket(device):
     assert bed.tool._flight.required_work.numpy()[0] < 1e-6
 
 
-def test_buried_spill_levels_lowest_reachable_columns_and_reports_unpaid_work(device):
+def test_buried_spill_levels_lowest_reachable_columns_and_requests_work(device):
     from hma.world import flight
 
     bed = np.full((11, 11), 0.05, np.float32)
     bed[4:7, 5] = [-0.02, 0, 0.01]
-    state, delta, gain = land(device, bed, [(0, 0, -0.05, 1)], velocity=(0.5, 0, 0), outward=(1, 0))
+    state, delta, gain = land(
+        device, bed, [(0, 0, -0.05, 1)], velocity=(0.5, 0, 0), outward=(1, 0), spill=True
+    )
     assert np.count_nonzero(delta) == 2
     level = (1 / KG_PER_M + 0.01) / 2
     np.testing.assert_allclose((bed + delta)[5:7, 5], level)
     assert state.required_work.numpy()[0] == pytest.approx(gain + 0.05 * G - 0.5 * 0.5**2)
+    assert state.launch.numpy()["spill_work"][0] == state.required_work.numpy()[0]
     mask = wp.array([True], dtype=wp.bool, device=device)
     wp.launch(flight.clear, state.particles.shape[:2], [mask, state], device=device)
     assert state.required_work.numpy()[0] == 0

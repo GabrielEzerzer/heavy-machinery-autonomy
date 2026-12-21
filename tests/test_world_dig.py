@@ -90,6 +90,11 @@ def test_cpu_settles_repeats_and_rejects_bad_samples():
     assert w.loads.sum() == pytest.approx(12000 * 9.81, rel=0.01)
     q, ground = w.data.qpos.copy(), w.height.copy()
     assert ground.min() < -0.01
+    totals = w.earthwork()
+    assert totals["compaction_m3"] > 0
+    assert totals["cut_kg"] == 0
+    assert totals["net_loss_in_cut_cells_kg"] == pytest.approx(totals["other_fill_kg"], abs=1e-4)
+    assert totals["delivered_kg"] == 0
     w.reset()
     assert not w.height.any()
     w.step(FPS)
@@ -183,12 +188,17 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
         while w.index < w._stages.index(f"Retract {i}"):
             w.step()
             peak = max(peak, w.airborne)
+            if w.airborne > held / 2:
+                totals = w.earthwork()
+                assert totals["delivered_kg"] < previous + held / 2 + 0.1
+                assert abs(totals["mass_error_kg"]) < 0.1
         assert peak > 0 and w.airborne == 0
         cut, load, spill, dumped = w.inventory
         assert load == 0
         assert dumped == pytest.approx(previous + held)
         pile = w.height[:, pile_start:].sum(dtype=float) * mass_per_metre
         assert dumped == pytest.approx(pile, abs=0.1)
+        assert w.earthwork()["delivered_kg"] == pytest.approx(pile, abs=0.1)
         assert cut == pytest.approx(dumped + spill)
         np.testing.assert_allclose(heights(w.model), w.height, atol=3e-7)
         previous = dumped
@@ -197,6 +207,7 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
     np.testing.assert_array_equal(w.data.qpos, live.data.qpos)
     np.testing.assert_array_equal(w.height, live.height)
     np.testing.assert_array_equal(w.compaction, live.compaction)
+    assert w.earthwork() == live.earthwork()
     assert abs((w.height.astype(float) + w.compaction).sum() * mass_per_metre) < 0.1
     for sim in (w, live):
         sim.reset()

@@ -103,6 +103,26 @@ def test_compacted_corner_sheds_loose_soil_without_wraparound(device):
     assert np.count_nonzero(bed.c.numpy()) == 1 and bed.c.numpy().min() >= 0
 
 
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+def test_relaxation_into_compacted_rut_cannot_raise_column_energy(device, dx):
+    h = np.zeros((2, 10, 10), np.float32)
+    h[:, :, 5:] = -0.6 * dx
+    c = np.zeros_like(h)
+    c[1, :, 5:] = 0.15
+    bed = Bed(device, h, c, dx=dx)
+
+    def energy():
+        top = bed.h.numpy().astype(float)
+        mass = (2 + top + bed.c.numpy()) * bed.density * dx**2
+        return (mass * 9.81 * (top - 2) / 2).sum(axis=(1, 2))
+
+    initial = energy()
+    bed.advance(8)
+    assert energy()[0] < initial[0]
+    assert energy()[1] <= initial[1] + 1e-8
+    np.testing.assert_allclose(bed.mass(), bed.initial, rtol=0, atol=1e-6)
+
+
 def test_pit_and_heap_relax_at_consistent_rates_across_grids(device):
     slopes = []
     for dx in (0.1, 0.05):

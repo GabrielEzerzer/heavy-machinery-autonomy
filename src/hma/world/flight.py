@@ -1,5 +1,5 @@
-"""Ballistic soil packets land in slot order on the shared post-cut bed.
-Required work accumulates the extra joules needed when even a level fill exceeds impact energy.
+"""Packet positions track mass centres. Impacts land in slot order on the post-cut bed.
+Only same-step side spills can draw extra work from the bucket to complete a level fill.
 """
 
 import math
@@ -159,7 +159,15 @@ def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie
 
 
 @wp.func
-def _deposit(state: Flight, w: int, k: int, height: wp.array3d(dtype=float), dx: F, kg_per_m: F):
+def _deposit(
+    state: Flight,
+    w: int,
+    k: int,
+    height: wp.array3d(dtype=float),
+    compaction: wp.array3d(dtype=float),
+    dx: F,
+    kg_per_m: F,
+):
     n = height.shape[1]
     x = float(state.particles[w, k, 0] / dx) + 0.5 * float(n - 1)
     y = float(state.particles[w, k, 1] / dx) + 0.5 * float(n - 1)
@@ -178,7 +186,7 @@ def _deposit(state: Flight, w: int, k: int, height: wp.array3d(dtype=float), dx:
             offset = wp.vec2(float(i) - x, float(j) - y)
             local, interior = _weight(offset, outward, r, margin, tie)
             if local > F(0.0):
-                h = F(height[w, i, j])
+                h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j])
                 if not wp.isfinite(h):
                     state.error[w] = 1
                     return
@@ -206,7 +214,7 @@ def _deposit(state: Flight, w: int, k: int, height: wp.array3d(dtype=float), dx:
             highest = F(0.0)
             for i in range(i0, i1):
                 for j in range(j0, j1):
-                    h = F(height[w, i, j]) - bottom
+                    h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
                     offset = wp.vec2(float(i) - x, float(j) - y)
                     _, interior = _weight(offset, outward, r, margin, tie)
                     if h < level and interior:
@@ -223,6 +231,9 @@ def _deposit(state: Flight, w: int, k: int, height: wp.array3d(dtype=float), dx:
                 end = state.launch[w].spill_end
                 if k >= end - 2 and k < end:
                     state.launch[w].spill_work += cost
+                elif cost > F(0.0):
+                    state.error[w] = 4
+                    return
                 spread = F(0.0)
                 if shortfall < F(0.0):
                     spread = -shortfall / (excess - shortfall)
@@ -234,7 +245,7 @@ def _deposit(state: Flight, w: int, k: int, height: wp.array3d(dtype=float), dx:
             if local > F(0.0):
                 depth = spread * scale * local
                 if spread < F(1.0) and interior:
-                    h = F(height[w, i, j]) - bottom
+                    h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
                     depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
                 height[w, i, j] += float(depth)
     state.airborne[w] -= mass
@@ -244,7 +255,13 @@ def _deposit(state: Flight, w: int, k: int, height: wp.array3d(dtype=float), dx:
 
 
 @wp.kernel
-def land(state: Flight, height: wp.array3d(dtype=float), dx: F, kg_per_m: F):
+def land(
+    state: Flight,
+    height: wp.array3d(dtype=float),
+    dx: F,
+    kg_per_m: F,
+    compaction: wp.array3d(dtype=float),
+):
     w = wp.tid()
     count = state.count[w]
     state.count[w] = 0
@@ -261,7 +278,10 @@ def land(state: Flight, height: wp.array3d(dtype=float), dx: F, kg_per_m: F):
             j -= 1
         state.hits[w, j] = k
     for i in range(count):
-        _deposit(state, w, state.hits[w, i], height, dx, kg_per_m)
+        _deposit(state, w, state.hits[w, i], height, compaction, dx, kg_per_m)
+        if state.error[w] != 0:
+            return
+    state.launch[w].spill_end = 0
     if state.live[w] == 0:
         state.airborne[w] = F(0.0)
 
