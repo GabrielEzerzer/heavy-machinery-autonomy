@@ -14,7 +14,15 @@ STREAMS = 5
 
 
 @wp.struct
+class Launch:
+    dumped: F
+    momentum: wp.vec3d
+    angular: wp.vec3d
+
+
+@wp.struct
 class Flight:
+    launch: wp.array(dtype=Launch)
     particles: wp.array3d(dtype=F)
     velocity: wp.array2d(dtype=wp.vec3d)
     outward: wp.array2d(dtype=wp.vec2)
@@ -29,6 +37,7 @@ class Flight:
 def allocate(count, dt, device):
     slots = STREAMS * math.ceil(3.0 / dt)
     state = Flight()
+    state.launch = wp.zeros(count, dtype=Launch, device=device)
     state.particles = wp.zeros((count, slots, 4), dtype=F, device=device)
     state.velocity = wp.zeros((count, slots), dtype=wp.vec3d, device=device)
     state.outward = wp.zeros((count, slots), dtype=wp.vec2, device=device)
@@ -62,6 +71,13 @@ def emit(
     state.outward[w, k] = wp.vec2(outward[0], outward[1])
     state.airborne[w] += mass
     state.live[w] += 1
+    launch = state.launch[w]
+    if lane >= 2:
+        launch.dumped += mass
+    momentum = mass * wp.vec3d(speed)
+    launch.momentum += momentum
+    launch.angular += wp.cross(wp.vec3d(point), momentum)
+    state.launch[w] = launch
 
 
 @wp.func
@@ -193,6 +209,7 @@ def clear(mask: wp.array(dtype=wp.bool), state: Flight):
         state.velocity[w, k] = wp.vec3d()
         state.outward[w, k] = wp.vec2()
         if k == 0:
+            state.launch[w] = Launch()
             state.airborne[w] = F(0.0)
             state.cursor[w] = 0
             state.live[w] = 0

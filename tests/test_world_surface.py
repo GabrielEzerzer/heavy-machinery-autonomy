@@ -5,6 +5,7 @@ import mujoco as mj
 import numpy as np
 import pytest
 
+from hma.world.material import SAND
 from hma.world.surface import add_surface, heights, paint, update_surface
 from hma.world.viewer import Offscreen, _Dig, _viewer
 
@@ -27,6 +28,8 @@ def _model(dx=0.1, surface=True):
 
 class _World:
     scene = "dig"
+    material = "sand"
+    soil = SAND
 
     def __init__(self):
         self.model = _model()
@@ -65,7 +68,7 @@ def _ray(model, data, x, y):
     )
 
 
-@pytest.mark.parametrize("dx", [0.1, 0.05])
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
 def test_surface_is_visual_and_maps_cells_to_world(dx):
     model, plain = _model(dx), _model(surface=False)
     n = round(20 / dx)
@@ -198,7 +201,7 @@ def test_dig_readout_pauses_at_finish_and_resets_like_a_cycle(monkeypatch):
     view.toolbar(None, None, None)
     labels, values = overlays[0]
     assert labels.splitlines()[0] == "ZX120    Replay"
-    assert values.splitlines() == ["Dig", "312 kg", "0 kg", "1,199 kg", "35 kg", "1,234 kg"]
+    assert values.splitlines() == ["Dig", "sand", "312 kg", "0 kg", "1,199 kg", "35 kg", "1,234 kg"]
     assert overlays[1][1].splitlines() == ["61.2 / 58.9 kN", "14.3 kN", "41.2 kW"]
     view.command(glfw.KEY_F1)
     view.toolbar(None, None, None)

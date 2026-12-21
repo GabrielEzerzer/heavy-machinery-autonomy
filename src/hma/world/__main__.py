@@ -2,6 +2,8 @@
 
 import argparse
 
+from hma.world.material import SOILS
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m hma.world", description=__doc__)
@@ -39,8 +41,13 @@ def main() -> None:
     files = parser.add_mutually_exclusive_group()
     files.add_argument("--record", metavar="FILE", help="save a cycle and exit without a window")
     files.add_argument("--replay", metavar="FILE", help="view a saved cycle without stepping")
+    parser.add_argument(
+        "--material", choices=SOILS, help="uniform soil for a new dig (default sand)"
+    )
     args = parser.parse_args()
     cycle = args.scene in ("cycle", "hydraulic")
+    if args.material and (args.scene != "dig" or args.replay):
+        parser.error("--material requires a new dig")
     if (args.record or args.replay) and not cycle and args.scene != "dig":
         parser.error("--record and --replay require --scene cycle, hydraulic or dig")
     if args.replay and args.device:
@@ -59,7 +66,7 @@ def main() -> None:
         if args.scene == "dig":
             from hma.world.dig import Dig
 
-            world = Dig(device=args.device or "cuda:0", replay=args.replay)
+            world = Dig(device=args.device or "cuda:0", replay=args.replay, material=args.material)
         elif cycle:
             from hma.world.cycle import Cycle
 

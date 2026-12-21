@@ -8,6 +8,7 @@ import mujoco as mj
 import numpy as np
 
 EXTENT = 20.0
+CELL_SIZES = (0.1, 0.05, 0.025)
 LOW, HIGH = -2.0, 2.0
 _GRID, _SKIRT = 1.0, 60.0
 _GROUND = np.array([0.6, 0.5, 0.37])
@@ -21,8 +22,8 @@ def _section(root, name):
 
 
 def add_surface(root: ET.Element, dx: float = 0.1) -> None:
-    if dx not in (0.1, 0.05):
-        raise ValueError("Expected a cell size of 0.1 or 0.05 m")
+    if dx not in CELL_SIZES:
+        raise ValueError("Expected a cell size of 0.1, 0.05 or 0.025 m")
     n = round(EXTENT / dx)
     radius = (n - 1) * dx / 2
     asset = _section(root, "asset")

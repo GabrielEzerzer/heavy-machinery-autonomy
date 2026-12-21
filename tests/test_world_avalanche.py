@@ -44,6 +44,24 @@ class Bed:
         return self.h.numpy().copy()
 
 
+def test_slope_stays_behind_blade_until_withdrawal(device):
+    h = np.zeros((1, 200, 200), dtype=np.float32)
+    h[:, :100] = 0.2
+    bed = Bed(device, h)
+    pose = np.zeros((1, 2, 7), dtype=np.float32)
+    pose[:, :, 6] = 1
+    points = wp.zeros(1, dtype=wp.vec3, device=device)
+    for z in (-1.24, 1.0):
+        pose[0, 1, 2] = z
+        tool = wp.array(pose, dtype=wp.transform, device=device)
+        for _ in range(bed.flow.period):
+            bed.flow.apply(bed.h, bed.c, tool, points)
+        surface = bed.h.numpy()
+        assert surface[0, 100, 110] > 0
+        assert (surface[0, 100, 100] > 0) == (z > 0)
+        np.testing.assert_allclose(bed.mass(), bed.initial, atol=0.001, rtol=0)
+
+
 def test_only_oversteep_diagonal_flows(device):
     x, y = np.indices((8, 8))
     h = np.array([0.05 * x, 0.04 * (x + y), 0.045 * (x + y)], dtype=np.float32)

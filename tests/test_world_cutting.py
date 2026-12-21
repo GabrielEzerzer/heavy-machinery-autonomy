@@ -1,9 +1,12 @@
-"""Prescribed lip motions on one flat, nominal-density material."""
+"""Prescribed lip motions on flat and previously worked beds."""
 
 import os
+from dataclasses import replace
 
 import numpy as np
 import pytest
+
+from hma.world.material import SAND, SOILS
 
 wp = pytest.importorskip("warp")
 
@@ -14,11 +17,12 @@ def device(request):
 
 
 class Bed:
-    def __init__(self, device, count=1, dx=0.05, dt=0.025):
+    def __init__(self, device, count=1, dx=0.05, dt=0.025, soil=SAND):
         from hma.world.cutting import Cutting
 
         self.dx = dx
-        self.tool = Cutting(count, dx, dt, device)
+        self.tool = Cutting(count, dx, dt, device, soil)
+        self.density = soil.density
         n = round(20 / dx)
         self.h = wp.zeros((count, n, n), dtype=float, device=device)
         self.c = wp.zeros_like(self.h)
@@ -65,7 +69,7 @@ class Bed:
         np.testing.assert_allclose(packets[:, :, 3].sum(axis=1), airborne, atol=1e-8)
         np.testing.assert_array_equal(packets[packets[:, :, 3] == 0], 0)
         ground = self.h.numpy().astype(float) + self.c.numpy()
-        mass = ground.sum(axis=(1, 2)) * (1600 * self.dx**2)
+        mass = ground.sum(axis=(1, 2)) * (self.density * self.dx**2)
         np.testing.assert_allclose(mass + inventory[:, 1] + airborne, 0, atol=0.001)
         return inventory
 
@@ -99,6 +103,84 @@ def test_only_cross_lip_motion_meets_blade_resistance(device):
     bed.h.fill_(-2)
     bed.step(0, -2.2, velocity=(-1, 0, -1))
     np.testing.assert_array_equal(bed.f.numpy(), 0)
+
+
+@pytest.mark.parametrize("soil", [SAND, SOILS["dense-sand"], SOILS["clay"]])
+def test_passive_pressure_on_compacted_and_loose_soil(device, soil):
+    bed = Bed(device, count=2, soil=soil)
+    bed.h[1].fill_(-0.05)
+    bed.c[1].fill_(0.05)
+    bed.step(0, [-0.2, -0.25], velocity=[[-1, 0, 0], [1, 0, 0]])
+    weight = 0.1 * soil.passive * soil.density * 9.81
+    loose = weight + 2 * soil.cohesion * np.sqrt(soil.passive)
+    harder = (weight + soil.yield_pressure + 0.025 * soil.hardening) * 0.05 / 1.95
+    force = 0.85 * 0.2 * np.array([loose, -loose - harder])
+    np.testing.assert_allclose(bed.f.numpy()[:, 1, 3], force, rtol=5e-6)
+    np.testing.assert_array_equal(bed.check_mass(), 0)
+
+
+def test_backward_lift_displaces_without_filling(device):
+    bed = Bed(device)
+    bed.step(0, -0.3)
+    bed.step(0.1, -0.1, velocity=(1, 0, 2))
+    cut, carried, spill, _ = bed.check_mass()[0]
+    assert cut == spill > 0
+    assert carried == 0
+
+
+def test_adhesion_delays_flow_without_trapping_inverted_load(device):
+    clay = SOILS["clay"]
+    dumped = []
+    for soil in (clay, replace(clay, adhesion=0)):
+        bed = Bed(device, soil=soil)
+        bed.step(2, -0.3)
+        bed.step(0, -0.3)
+        bed.step(0, 2)
+        assert bed.check_mass()[0, 1] == pytest.approx(soil.capacity)
+        bed.step(0, 2, pitch=126)
+        dumped.append(bed.check_mass()[0, 3])
+        for _ in range(24):
+            bed.step(0, 2, pitch=-10)
+        assert bed.check_mass()[0, 3] == pytest.approx(soil.capacity)
+    assert dumped[0] == 0 < dumped[1]
+
+
+def test_cut_work_includes_lifting_soil_from_mid_depth(device):
+    bed = Bed(device, count=3, dx=0.1, dt=1 / 256)
+    pitch = np.array([125, 133, 137])
+    depth = np.array([0.05, 0.1, 0.2])
+    speed = np.array([1, 0.5, 1.5])
+    velocity = np.zeros((3, 3))
+    velocity[:, 0] = -speed
+    bed.step(speed, -depth, pitch=pitch)
+    force = []
+    for t in np.arange(1, 257) / 256:
+        bed.step((1 - t) * speed, -depth, pitch=pitch, velocity=velocity)
+        force.append(bed.f.numpy()[:, 1, 3].copy())
+    mass = bed.check_mass()[:, 1]
+    np.testing.assert_allclose(mass, 1600 * 0.85 * depth * speed, atol=0.001)
+    angle = np.radians(pitch)
+    lift = 0.68 * np.sin(angle) + 0.4 * np.cos(angle) - 0.5 * depth
+    passive = 0.5 * 0.85 * 3 * 1600 * 9.81 * depth**2
+    work = np.mean(force, axis=0, dtype=float) * speed
+    assert work[0] >= 201.85
+    np.testing.assert_allclose(work - passive * speed, mass * 9.81 * lift, rtol=2e-5)
+    np.testing.assert_allclose(np.max(force, axis=0) * speed, work, rtol=2e-5)
+
+
+def test_short_cut_ending_at_drop_pays_for_lift(device):
+    bed = Bed(device, dx=0.1, dt=1 / 256)
+    ground = bed.h.numpy().copy()
+    ground[:, :100] = -0.05
+    bed.h.assign(ground)
+    bed.step(0.1, -0.05, pitch=125)
+    work = 0.0
+    for x in np.linspace(0.1, 0, 65)[1:]:
+        bed.step(x, -0.05, pitch=125, velocity=(-0.4, 0, 0))
+        work += bed.f.numpy()[0, 1, 3] * 0.4 / 256
+    bed.tool.check()
+    assert bed.tool.inventory.numpy()[0, 1] == pytest.approx(6.8)
+    assert work >= 20.185
 
 
 def test_inverted_bucket_empties_through_open_face(device):
@@ -168,6 +250,8 @@ def test_fill_overflow_curl_weight_and_dump(device):
     for x in np.linspace(3, 0, 121):
         bed.step(x, -0.25, velocity=(-1, 0, 0))
     np.testing.assert_allclose(bed.check_mass()[0], [1020, 720, 300, 0], atol=0.001)
+    passive = 0.5 * 0.85 * 3 * 1600 * 9.81 * 0.25**2
+    assert bed.f.numpy()[0, 1, 3] == pytest.approx(passive, rel=5e-6)
     grid = bed.h.numpy()[0]
     assert np.max(grid[:, :190]) > 0.01 and np.max(grid[:, 210:]) > 0.01
     assert np.max(grid[:, 192:208]) == 0
@@ -228,6 +312,10 @@ def test_slewed_cuts_converge_and_hold_until_tipped(device):
         for x in np.linspace(1, 0, 41):
             bed.step(x, -0.2, velocity=v, yaw=yaw)
         load = bed.check_mass()[:, 1]
+        drag = -(bed.f.numpy()[:, 1, 3:] * v).sum(axis=1)
+        lift = (0.68 - 0.4) / np.sqrt(2) - 0.1
+        expected = 0.85 * 0.2 * 1600 * 9.81 * (0.1 * 3 + lift)
+        np.testing.assert_allclose(drag, expected, rtol=5e-6)
         np.testing.assert_allclose(load[[0, -1]], 272, atol=0.001)
         np.testing.assert_allclose(load, 272, rtol=0.005)
         errors.append(np.mean(np.abs(load / 272 - 1)))

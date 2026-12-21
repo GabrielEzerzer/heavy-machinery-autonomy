@@ -1,21 +1,26 @@
-"""Each soil column stores half the spring stiffness times covered area times penetration squared.
-Both the capsule normal and the lateral coverage gradient contribute to the reaction.
+"""Columns store normal compression and bounded tangential stretch under the tracks.
+Weight stretch by the square root of coverage so a growing patch cannot create spring energy.
 """
 
 import math
 
+import numpy as np
 import warp as wp
 
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_HEIGHT, TUMBLER
 from hma.world.drive import RADIUS, ROLLERS
+from hma.world.material import SAND
 
 _DEPTH = 2.0
-_YIELD = 1600.0 * 9.81 * _DEPTH / 2.0
-_STIFFNESS = 4.0e6
-_HARDENING = 1.5e6
+_STIFFNESS = SAND.stiffness
 _DAMPING = 1.8e5
-_SHEAR = 7.0e4
-_FRICTION = math.tan(math.radians(30))
+_SHEAR_DAMPING = 7.0e4
+_FRICTION = SAND.friction
+
+
+@wp.func
+def _bounded(value: wp.vec3, limit: float):
+    return value * wp.min(1.0, limit / wp.max(1.0e-12, wp.length(value)))
 
 
 @wp.kernel
@@ -27,6 +32,12 @@ def _patch(
     v: wp.array2d(dtype=float),
     dx: float,
     dt: float,
+    modulus: float,
+    hardening: float,
+    yield_pressure: float,
+    friction: float,
+    cohesion: float,
+    history: wp.array3d(dtype=wp.vec4),
     rows: wp.array3d(dtype=wp.spatial_vector),
     drive: wp.array2d(dtype=wp.vec2),
 ):
@@ -55,9 +66,13 @@ def _patch(
     span = rows.shape[1]
     ix = int(wp.floor(centre[0] / dx + 0.5 * float(n))) - span // 2 + row
     start = int(wp.floor(centre[1] / dx + 0.5 * float(n))) - span // 2
-    if ix >= 0 and ix < n and vertical[2] > 1.0e-8:
-        x = (float(ix) + 0.5 - 0.5 * float(n)) * dx - centre[0]
-        for iy in range(wp.max(start, 0), wp.min(start + span, n)):
+    a = (ix % span + span) % span
+    x = (float(ix) + 0.5 - 0.5 * float(n)) * dx - centre[0]
+    for iy in range(start, start + span):
+        b = (iy % span + span) % span
+        previous = history[w, a, b]
+        history[w, a, b] = wp.vec4()
+        if ix >= 0 and ix < n and iy >= 0 and iy < n and vertical[2] > 1.0e-8:
             y = (float(iy) + 0.5 - 0.5 * float(n)) * dx - centre[1]
             h = height[w, ix, iy]
             if h <= -_DEPTH:
@@ -92,10 +107,10 @@ def _patch(
             if depth <= 0.0:
                 continue
             c = compaction[w, ix, iy]
-            excess = _STIFFNESS * depth * axis[2] - (_YIELD + _HARDENING * c)
+            excess = modulus * depth * axis[2] - (yield_pressure + hardening * c)
             flow = cover * dt / (0.025 + cover * dt)
             limit = wp.max(0.0, 0.1 * wp.min(_DEPTH, _DEPTH + h + c) - c)
-            stiffness = _STIFFNESS * axis[2] * axis[2] + _HARDENING
+            stiffness = modulus * axis[2] * axis[2] + hardening
             sink = wp.clamp(flow * excess / stiffness, 0.0, limit)
             surface = h - sink
             height[w, ix, iy] = surface
@@ -103,18 +118,28 @@ def _patch(
 
             depth -= sink * axis[2]
             tangent = wp.cross(lateral, axis)
-            edge = 0.5 * _STIFFNESS * depth * depth * dx * dx * gradient * lateral
+            edge = 0.5 * modulus * depth * depth * dx * dx * gradient * lateral
             moment = wp.cross(r, edge)
             r[2] -= drop + sink
             r -= depth * axis
             speed = linear + wp.cross(omega, r)
-            pressure = wp.max(0.0, _STIFFNESS * depth - _DAMPING * wp.dot(speed, axis))
+            pressure = wp.max(0.0, modulus * depth - _DAMPING * wp.dot(speed, axis))
             index = wp.where(local[1] > 0.0, 0, 1)
             slip = speed - wp.dot(speed, axis) * axis - belt[index] * tangent
-            shear = -wp.min(_SHEAR, _FRICTION * pressure / wp.max(1.0e-8, wp.length(slip)))
+            key = wp.sign(local[1]) * float(ix * n + iy + 1)
+            stretch = wp.vec3()
+            if previous[3] == key:
+                stretch = wp.vec3(previous[0], previous[1], previous[2])
+                stretch -= wp.dot(stretch, axis) * axis
+            weight = wp.sqrt(cover)
+            k = 0.5 * modulus
+            limit = wp.where(pressure > 0.0, friction * pressure + cohesion, 0.0)
+            stretch = _bounded(stretch + dt * weight * slip, weight * limit / k)
+            history[w, a, b] = wp.vec4(stretch[0], stretch[1], stretch[2], key)
+            shear = -_bounded(k / weight * stretch + _SHEAR_DAMPING * slip, limit)
             area = cover * dx * dx
-            force = area * (shear * slip + pressure * axis)
-            traction[index] += area * shear * wp.dot(slip, tangent)
+            force = area * (shear + pressure * axis)
+            traction[index] += area * wp.dot(shear, tangent)
             wrench = wp.spatial_vector(moment + wp.cross(r, force), edge + force)
             if index == 0:
                 left += wrench
@@ -151,20 +176,57 @@ def _reduce(
             forces[w, 10 + ROLLERS * side + i] -= RADIUS * traction / float(ROLLERS)
 
 
+@wp.kernel
+def _reset(mask: wp.array(dtype=wp.bool), history: wp.array3d(dtype=wp.vec4)):
+    w, i, j = wp.tid()
+    if mask[w]:
+        history[w, i, j] = wp.vec4()
+
+
 class Footprint:
-    def __init__(self, count, dx, dt, device):
+    def __init__(self, count, dx, dt, device, soil=SAND):
         radius = math.hypot(TUMBLER + TRACK_HEIGHT / 2, (GAUGE + SHOE_WIDTH) / 2, TRACK_HEIGHT)
         span = 2 * math.ceil(radius / dx + 1) + 1
         self.dx, self.dt = dx, dt
+        self.soil = soil
+        self.history = wp.zeros((count, span, span), dtype=wp.vec4, device=device)
         self.rows = wp.empty((count, span, 2), dtype=wp.spatial_vector, device=device)
         self.drive = wp.empty((count, span), dtype=wp.vec2, device=device)
         self.loads = wp.empty((count, 2), dtype=float, device=device)
 
+    def reset(self, mask=None):
+        if mask is None:
+            self.history.zero_()
+        else:
+            mask = np.asarray(mask)
+            if mask.shape != (self.history.shape[0],) or mask.dtype != np.bool_:
+                raise ValueError("Expected one boolean per world")
+            device = self.history.device
+            selected = wp.array(mask, dtype=wp.bool, device=device)
+            wp.launch(_reset, self.history.shape, [selected, self.history], device=device)
+
     def apply(self, height, compaction, pose, velocity, v, forces):
+        soil = self.soil
         wp.launch(
             _patch,
             dim=self.rows.shape[:2],
-            inputs=[height, compaction, pose, velocity, v, self.dx, self.dt, self.rows, self.drive],
+            inputs=[
+                height,
+                compaction,
+                pose,
+                velocity,
+                v,
+                self.dx,
+                self.dt,
+                soil.stiffness,
+                soil.hardening,
+                soil.yield_pressure,
+                soil.friction,
+                soil.cohesion,
+                self.history,
+                self.rows,
+                self.drive,
+            ],
             device=self.rows.device,
         )
         wp.launch(

@@ -9,16 +9,17 @@ import pytest
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_CHAINS, TRACK_HEIGHT, TUMBLER
 from hma.world.articulation import articulated_model, joint_torques
 from hma.world.drive import RADIUS, drive_torques
+from hma.world.material import SAND, SOILS
 
 wp = pytest.importorskip("warp")
 
 
 class _Bed:
-    def __init__(self, dx=0.1, hz=256, count=1, device="cpu"):
+    def __init__(self, dx=0.1, hz=256, count=1, device="cpu", soil=SAND):
         from hma.world.footprint import Footprint
 
         n = round(20 / dx)
-        self.tracks = Footprint(count, dx, 1 / hz, device)
+        self.tracks = Footprint(count, dx, 1 / hz, device, soil)
         self.height = wp.zeros((count, n, n), dtype=float, device=device)
         self.compaction = wp.zeros_like(self.height)
         self.pose = wp.zeros((count, 2), dtype=wp.transform, device=device)
@@ -31,6 +32,99 @@ class _Bed:
         self.tracks.apply(
             self.height, self.compaction, self.pose, self.velocity, self.v, self.forces
         )
+
+
+@pytest.mark.parametrize(("dx", "hz"), [(0.1, 256), (0.05, 512)])
+def test_parked_belts_hold_below_yield_slide_above_it_and_roll_when_released(dx, hz):
+    bed = _Bed(dx, hz, count=8)
+    pose = bed.pose.numpy()[:, 0]
+    velocity = bed.velocity.numpy()[:, 0, 3:]
+    rollers = bed.v.numpy()[:, 10:]
+    forces = bed.forces.numpy()
+    pose[:, 6] = 1
+    slope = np.radians([10, -10])
+    pose[-2:, 4], pose[-2:, 6] = -np.sin(slope / 2), np.cos(slope / 2)
+    h = bed.height.numpy()
+    x = (np.arange(h.shape[1]) + 0.5 - h.shape[1] / 2) * dx
+    h[-2:] = np.tan(slope)[:, None, None] * x[:, None]
+    load = np.zeros_like(velocity)
+    load[1:4, 0] = [10_000, -30_000, 80_000]
+    load[4:6, 1] = [-10_000, 80_000]
+    for i in range(3 * hz + hz // 4):
+        if i == 2 * hz:
+            start = pose[:, :2].copy()
+        if i == 3 * hz:
+            delta = pose[:, :2] - start
+            assert np.max(np.abs(delta[[0, 1, 2, 4, 6, 7]])) < 0.0001
+            assert abs(pose[0, 0]) < 0.0001
+            assert 0 < pose[1, 0] < -pose[2, 0] < 0.01
+            assert -0.01 < pose[4, 1] < 0
+            assert delta[3, 0] > 0.5 and delta[5, 1] > 0.5
+        bed.step()
+        reaction = forces[:, :3] + (load if i >= hz else 0)
+        velocity += (reaction / 12_000 - [0, 0, 9.81]) / hz
+        if i >= 3 * hz:
+            torque = forces[-2:, 10:].sum(axis=1, keepdims=True)
+            rollers[-2:] += torque / (TRACK_CHAINS * RADIUS**2 * hz)
+        pose[:, :3] += velocity / hz
+    assert velocity[6, 0] < -0.25 and velocity[7, 0] > 0.25
+
+
+@pytest.mark.parametrize("soil", [SAND, SOILS["clay"]])
+def test_shear_is_bounded_and_passive_through_sliding_and_reversal(soil):
+    bed = _Bed(soil=soil)
+    bed.height.fill_(-0.5)
+    bed.height.numpy()[0, 104, 109] = 0
+    bed.pose.numpy()[0, 0, [2, 6]] = [-0.01, 1]
+    bed.compaction.fill_(0.1)
+    force = bed.forces.numpy()[0]
+    slip = bed.velocity.numpy()[0, 0, 3:5]
+    bound = (soil.friction * soil.stiffness * 0.01 + soil.cohesion) * 0.1**2
+    work = 0.0
+    for speed in [1.0] * 32 + [0.0, -0.01] + [-1.0] * 32:
+        slip[:] = [0.6 * speed, 0.8 * speed]
+        bed.step()
+        assert force[2] == pytest.approx(soil.stiffness * 0.01 * 0.1**2, rel=2e-6)
+        assert np.linalg.norm(force[:2]) <= bound + 0.001
+        power = force[:2] @ slip
+        if speed == 0:
+            np.testing.assert_allclose(force[:2], -bound * np.array([0.6, 0.8]), atol=0.001)
+        elif speed == -0.01:
+            assert power > 0
+        work += power / 256
+        stretch = bed.tracks.history.numpy()[0, :, :, :3]
+        energy = 0.25 * soil.stiffness * 0.1**2 * np.sum(stretch**2)
+        assert work + energy <= 0.0001
+    np.testing.assert_allclose(force[:2], bound * np.array([0.6, 0.8]), atol=0.001)
+
+
+def test_shear_history_follows_columns_and_clears_on_lift_loss_of_load_and_reset():
+    bed = _Bed(count=6)
+    pose = bed.pose.numpy()[:, 0]
+    pose[:, 2], pose[:, 6] = -0.01, 1
+    bed.compaction.fill_(0.1)
+    velocity = bed.velocity.numpy()[:, 0, 3:]
+    velocity[:, 0] = 0.1
+    bed.step()
+    bed.tracks.reset(np.array([True, False, False, False, False, False]))
+    velocity[:] = 0
+    pose[1, 2] = 0.01
+    velocity[2, 2] = 1
+    pose[3, 0] = bed.tracks.history.shape[1] * bed.tracks.dx
+    pose[4, 0] = -0.0001
+    bed.step()
+    force = bed.forces.numpy()[:, 0]
+    np.testing.assert_allclose(force[:4], 0, atol=0.01)
+    assert force[5] < -1000
+    assert force[4] == pytest.approx(force[5], rel=0.01)
+    pose[:, 0], pose[:, 2] = 0, -0.01
+    velocity[:] = 0
+    bed.step()
+    np.testing.assert_allclose(force[:4], 0, atol=0.01)
+    assert force[5] < -1000
+    bed.tracks.reset()
+    bed.step()
+    np.testing.assert_allclose(force, 0, atol=0.01)
 
 
 @pytest.mark.parametrize("dx", [0.1, 0.05])
@@ -203,7 +297,9 @@ def test_passive_loaded_coast_on_flat_grades_step_and_trench(sign, dx, hz):
         work += np.sum(reaction * (speed + 0.5 * delta), axis=1) / hz
         speed += delta
         pose[:, [0, 2]] += speed[:, :2] / hz
-        assert np.all(work + elastic() <= initial + 0.01)
+        stretch = bed.tracks.history.numpy()[..., :3]
+        shear = 0.25 * SAND.stiffness * dx**2 * np.sum(stretch**2, axis=(1, 2, 3))
+        assert np.all(work + elastic() + shear <= initial + 0.01)
     flat, uphill, downhill, step, trench = sign * speed[:, 0]
     assert 0 < uphill < step < flat < downhill
     assert trench > 0 and sign * pose[4, 0] + TUMBLER > 2.2
@@ -382,3 +478,10 @@ def test_cuda_graph_matches_cpu():
             )
         np.testing.assert_allclose(cpu.forces.numpy(), gpu.forces.numpy(), atol=0.01, rtol=1e-5)
         np.testing.assert_allclose(cpu.tracks.loads.numpy(), gpu.tracks.loads.numpy(), rtol=1e-5)
+        history = gpu.tracks.history.numpy()
+        np.testing.assert_allclose(cpu.tracks.history.numpy()[..., :3], history[..., :3], atol=1e-7)
+        selected = np.arange(7) % 2 == 0
+        gpu.tracks.reset(selected)
+        after = gpu.tracks.history.numpy()
+        np.testing.assert_array_equal(after[selected], 0)
+        np.testing.assert_array_equal(after[~selected], history[~selected])

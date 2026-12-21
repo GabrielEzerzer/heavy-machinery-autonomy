@@ -1,4 +1,4 @@
-"""Dry soil above repose diffuses downhill with an assumed 50 mm mobile layer.
+"""Surface soil above repose diffuses downhill with an assumed 50 mm mobile layer.
 Each pair exchanges loose mass in float32 height increments for a two-metre bed.
 """
 
@@ -7,7 +7,10 @@ import math
 import numpy as np
 import warp as wp
 
-_REPOSE = math.tan(math.radians(30))
+from hma.world.cutting import _TIP, _WIDTH
+from hma.world.material import SAND
+
+_SLIP_DEPTH = 0.5
 _DIFFUSIVITY = math.sqrt(9.81 * 0.05**3)
 _UNITS = 2.0**23
 _DIAGONAL = math.sqrt(2)
@@ -27,11 +30,41 @@ def _reset(clock: wp.array(dtype=int), mask: wp.array(dtype=wp.bool)):
 
 
 @wp.kernel
+def _steel(
+    clock: wp.array(dtype=int),
+    ceiling: wp.array3d(dtype=float),
+    pose: wp.array2d(dtype=wp.transform),
+    points: wp.array(dtype=wp.vec3),
+    dx: float,
+):
+    w, lane = wp.tid()
+    if clock[w] == 0:
+        n = ceiling.shape[1]
+        rows = int(wp.ceil(0.4 / dx))
+        cols = int(wp.ceil(2.0 * _WIDTH / dx))
+        for k in range(lane, points.shape[0] + (rows + 1) * (cols + 1), 256):
+            point = wp.vec3()
+            if k < points.shape[0]:
+                point = points[k]
+            else:
+                index = k - points.shape[0]
+                t = float(index // (cols + 1)) / float(rows)
+                y = _WIDTH * (float(index % (cols + 1)) / float(cols) - 0.5)
+                point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
+            p = wp.transform_point(pose[w, 1], point)
+            i = int(wp.floor(p[0] / dx + 0.5 * float(n)))
+            j = int(wp.floor(p[1] / dx + 0.5 * float(n)))
+            if i >= 0 and j >= 0 and i < n and j < n:
+                wp.atomic_min(ceiling, w, i, j, p[2])
+
+
+@wp.kernel
 def _relax(
     clock: wp.array(dtype=int),
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
     surface: wp.array3d(dtype=float),
+    ceiling: wp.array3d(dtype=float),
     rise: float,
     rate: float,
     stride: int,
@@ -50,6 +83,8 @@ def _relax(
                 diagonal = x != i and y != j
                 excess = wp.abs(delta) - rise * (_DIAGONAL if diagonal else 1.0)
                 if excess > 0.0:
+                    if wp.min(ceiling[w, i, j], ceiling[w, x, y]) <= wp.max(h, height[w, x, y]):
+                        continue
                     amount = int(wp.round(excess * rate * (0.5 if diagonal else 1.0)))
                     if delta > 0.0:
                         incoming += amount
@@ -68,36 +103,61 @@ def _commit(
     clock: wp.array(dtype=int),
     height: wp.array3d(dtype=float),
     surface: wp.array3d(dtype=float),
+    ceiling: wp.array3d(dtype=float),
     stride: int,
 ):
     w, start, j = wp.tid()
     if clock[w] == 0:
         for i in range(start, height.shape[1], stride):
             height[w, i, j] = surface[w, i, j]
+            ceiling[w, i, j] = wp.inf
 
 
 class Avalanche:
-    def __init__(self, count, dx, dt, device):
+    def __init__(self, count, dx, dt, device, soil=SAND):
         self.device = wp.get_device(device)
         self.clock = wp.zeros(count, dtype=int, device=self.device)
         n = round(20 / dx)
         self.surface = wp.empty((count, n, n), dtype=float, device=self.device)
-        hz = 32 if dx >= 0.1 else 64
+        self.ceiling = wp.full_like(self.surface, value=wp.inf)
+        self.dx = dx
+        hz = 32 if dx >= 0.1 else 64 if dx >= 0.05 else 256
         self.period = max(1, round(1 / (dt * hz)))
         self.rate = min(1 / 8, _DIFFUSIVITY * self.period * dt / (2 * dx**2)) * _UNITS
-        self.rise = dx * _REPOSE
+        self.rise = dx * (soil.friction + soil.cohesion / (soil.density * 9.81 * _SLIP_DEPTH))
         self.stride = 16 if self.device.is_cuda else 1
 
-    def apply(self, height, compaction):
+    def apply(self, height, compaction, pose=None, points=None):
         dim = (height.shape[0], self.stride, height.shape[2])
         wp.launch(_tick, self.clock.shape, [self.clock, self.period], device=self.device)
+        if pose is not None:
+            wp.launch(
+                _steel,
+                (height.shape[0], 256),
+                [self.clock, self.ceiling, pose, points, self.dx],
+                device=self.device,
+            )
         wp.launch(
             _relax,
             dim,
-            [self.clock, height, compaction, self.surface, self.rise, self.rate, self.stride],
+            [
+                self.clock,
+                height,
+                compaction,
+                self.surface,
+                self.ceiling,
+                self.rise,
+                self.rate,
+                self.stride,
+            ],
             device=self.device,
         )
-        wp.launch(_commit, dim, [self.clock, height, self.surface, self.stride], device=self.device)
+        wp.launch(
+            _commit,
+            dim,
+            [self.clock, height, self.surface, self.ceiling, self.stride],
+            device=self.device,
+        )
 
     def reset(self, mask=None):
         if mask is None:

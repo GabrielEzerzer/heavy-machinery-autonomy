@@ -64,6 +64,23 @@ def test_wrench_and_twist_against_native_free_base():
         )
 
 
+def test_material_and_refinement_inputs():
+    from dataclasses import replace
+
+    from hma.world.material import SAND, SOILS
+
+    with pytest.raises(ValueError, match="material"):
+        Dig(device="cpu", material="unknown")
+    for kwargs in ({"density": 0}, {"angle": 90}, {"cohesion": -1}, {"adhesion": np.nan}):
+        with pytest.raises(ValueError):
+            replace(SAND, **kwargs)
+    pytest.importorskip("warp")
+    w = Dig(device="cpu", material="dense-sand", dx=0.025, hz=1024)
+    assert w.soil == SOILS["dense-sand"]
+    assert w.height.shape == (800, 800)
+    assert w.model.opt.timestep == 1 / 1024
+
+
 def test_cpu_settles_repeats_and_rejects_bad_samples():
     pytest.importorskip("warp")
     with pytest.raises(ValueError):
@@ -183,6 +200,12 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
         assert not sim.height.any() and not heights(sim.model).any()
     with np.load(path) as a:
         bad = dict(a)
+    assert bad["material"].item() == "sand"
+    with pytest.raises(ValueError, match="material"):
+        Dig(replay=path, material="sand")
+    np.savez(path, **(bad | {"material": "clay"}))
+    with pytest.raises(ValueError, match="terrain disagrees"):
+        Dig(replay=path)
     w._values.fill(0)
     with pytest.raises(ValueError, match="terrain disagrees"):
         w._validate()
@@ -236,6 +259,7 @@ def test_port_response_and_soil_isolation():
             terrain.tool.airborne,
             terrain.tool.particles,
             terrain.shell.stored,
+            terrain.tracks.history,
             terrain.tracks.loads,
             terrain.wrench,
         )
