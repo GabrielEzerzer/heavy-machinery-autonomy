@@ -12,6 +12,7 @@ import numpy as np
 from hma.machine.kinematics import BOOM_PIVOT, inverse_kinematics
 from hma.world import hydraulic
 from hma.world.articulation import articulated_model, sync
+from hma.world.clearance import Clearance
 from hma.world.cycle import _signature
 from hma.world.excavator import POSES
 from hma.world.surface import update_surface
@@ -25,7 +26,7 @@ def _target(swing, reach, height, pitch):
     return q
 
 
-def schedule():
+def schedule(*, legacy=False):
     """Sample each joint ramp at the controller rate, with a deeper second pass."""
     rows, stages = [], []
     start = np.r_[np.radians(POSES["Ready"]), 0, 0]
@@ -40,15 +41,21 @@ def schedule():
 
     ready = start[:4]
     move("Settle", 1, ready)
-    reach = _target(-10, 6, 0.4, 126)
+    reach = _target(-10, 6, 0.4, 126) if legacy else _target(-10, 6.6, 0.42, 105)
     carry = _target(-10, 3.4, 1.7, 167)
     aside = _target(65, 3.4, 1.7, 167)
     dump = _target(65, 5, 1.6, 90)
-    for i, depth in enumerate((0.16, 0.30), 1):
+    depths = (0.16, 0.30) if legacy else (0.1, 0.24)
+    for i, depth in enumerate(depths, 1):
         move(f"Reach {i}", 3.5, reach)
-        move(f"Enter {i}", 1.5, _target(-10, 6, -depth, 126))
-        move(f"Cut {i}", 1.75, _target(-10, 5, -depth, 130))
-        move(f"Cut {i}", 1.5, _target(-10, 4, -depth, 140))
+        if legacy:
+            move(f"Enter {i}", 1.5, _target(-10, 6, -depth, 126))
+            move(f"Cut {i}", 1.75, _target(-10, 5, -depth, 130))
+            move(f"Cut {i}", 1.5, _target(-10, 4, -depth, 140))
+        else:
+            move(f"Enter {i}", 2.25, _target(-10, 5.55, -depth, 124))
+            move(f"Cut {i}", 1.25, _target(-10, 4.85, -depth, 124))
+            move(f"Cut {i}", 1.5, _target(-10, 4, -depth, 124))
         move(f"Curl {i}", 1.25, _target(-10, 3.3, 0.15, 155))
         move(f"Lift {i}", 2, carry)
         move(f"Swing {i}", 4.5, aside)
@@ -56,12 +63,12 @@ def schedule():
         move(f"Dump {i}", 1, dump)
         move(f"Retract {i}", 2.5, aside)
         move(f"Return {i}", 4.5, carry)
-    move("Stow", 4, _target(65, 2.4, 2.4, 167))
+    move("Stow", 4, _target(65 if legacy else 85, 2.4, 2.4, 167))
     travel = start[:4]
     move("Drive", 1, travel, 0.75)
-    move("Cross cut", 9.5, travel, 0.75)
+    move("Cross cut" if legacy else "Along cut", 9.5, travel, 0.75)
     move("Brake", 1, travel)
-    move("Hold", 1.5, travel)
+    move("Hold", 1.5 if legacy else 2, travel)
     return np.vstack(rows), stages
 
 
@@ -89,6 +96,7 @@ class Dig:
                 from hma.world.terrain import Terrain
 
                 self.terrain = Terrain(model, 1, dx, device)
+                self._clearance = Clearance(model)
                 if device != "cpu":
                     from hma.world.batch import Batch
 
@@ -124,6 +132,7 @@ class Dig:
         mj.mj_resetDataKeyframe(self.model, self.data, 0)
         sync(self.model, self.data)
         self.inventory = np.zeros(4)
+        self.particles = np.empty((0, 4))
         self.loads = np.zeros(2)
         self.wrench = np.zeros(6)
         self.height = np.zeros((round(20 / self._dx),) * 2, dtype=np.float32)
@@ -151,6 +160,10 @@ class Dig:
         self.height[:] = terrain.height.numpy()[0]
         self.compaction[:] = terrain.compaction.numpy()[0]
         self.inventory[:] = terrain.tool.inventory.numpy()[0]
+        packets = terrain.tool.particles.numpy()[0]
+        self.particles = packets[packets[:, 3] > 0]
+        if not np.isclose(self.airborne, terrain.tool.airborne.numpy()[0], atol=1e-6, rtol=0):
+            raise RuntimeError("Airborne soil inventory mismatch")
         if self.index:
             self.loads[:] = terrain.tracks.loads.numpy()[0]
             self.wrench[:] = terrain.wrench.numpy()[0, 1]
@@ -159,6 +172,7 @@ class Dig:
             or not np.isfinite(self.data.qvel).all()
             or not np.isfinite(self.data.ctrl).all()
             or not np.isfinite(self.inventory).all()
+            or not np.isfinite(packets).all()
             or not np.isfinite(self.loads).all()
             or not np.isfinite(self.wrench).all()
             or not np.isfinite(self.height).all()
@@ -168,12 +182,17 @@ class Dig:
         ):
             raise RuntimeError("Invalid excavation dynamics")
 
+    @property
+    def airborne(self):
+        return self.particles[:, 3].sum()
+
     def _cpu(self, commands):
         m, d = self.model, self.data
         for row in commands:
             mj.mj_step1(m, d)
+            self._clearance.check(d)
             self.terrain.apply_cpu(m, d)
-            self.circuit.apply(d, hydraulic.demands(m, d, row[:4], *row[4:]))
+            self.circuit.apply(d, self.circuit.request(m, d, row[:4], *row[4:]))
             mj.mj_step2(m, d)
             self.circuit.settle(d)
 
@@ -194,6 +213,9 @@ class Dig:
                 self.batch.run(commands[:, None, :])
             self._sample()
         sync(self.model, self.data)
+        if self._frames is None and self.batch is None:
+            self._clearance.check(self.data)
+            self.terrain.check_end(self.data)
         update_surface(self.model, self.height)
 
     def record(self, path):
@@ -201,7 +223,7 @@ class Dig:
             raise ValueError("Record a new run to an unused path")
         self.reset()
         frames, samples, cells, values = [], [], [], []
-        offsets = [0]
+        offsets, packet_offsets, packets = [0], [0], []
         previous = np.zeros((2, self.height.size), dtype=np.float32)
         d = self.data
         while True:
@@ -218,6 +240,8 @@ class Dig:
                 )
             )
             samples.append(self.oil.copy())
+            packets.append(self.particles)
+            packet_offsets.append(packet_offsets[-1] + len(self.particles))
             surface = np.stack((self.height.ravel(), self.compaction.ravel()))
             changed = np.flatnonzero(np.any(previous != surface, axis=0)).astype(np.int32)
             cells.append(changed)
@@ -245,6 +269,8 @@ class Dig:
                 offsets=offsets,
                 cells=np.concatenate(cells),
                 values=np.vstack(values),
+                particles=np.vstack(packets),
+                packet_offsets=packet_offsets,
             )
 
     def _read(self, path):
@@ -255,6 +281,12 @@ class Dig:
             with archive as a:
                 self._dx, self.hz = a["dx"].item(), a["hz"].item()
                 self._identity = a["model_sha256"].item()
+                if "particles" not in a:
+                    self.commands, self._stages = schedule(legacy=True)
+                    self._packets = np.empty((0, 4))
+                    self._packet_offsets = np.zeros(len(self.commands) + 2, np.int64)
+                else:
+                    self._packets, self._packet_offsets = a["particles"], a["packet_offsets"]
                 if not np.array_equal(a["commands"], self.commands):
                     raise ValueError("Recording uses different targets")
                 self._frames, self._oil = a["frames"], a["oil"]
@@ -265,9 +297,23 @@ class Dig:
     def _validate(self):
         count = len(self.commands) + 1
         f, offsets, cells, values = self._frames, self._offsets, self._cells, self._values
+        packets, starts = self._packets, self._packet_offsets
         if (
             self._identity != self._signature
-            or not all(isinstance(a, np.ndarray) for a in (f, offsets, cells, values))
+            or not all(
+                isinstance(a, np.ndarray) for a in (f, offsets, cells, values, packets, starts)
+            )
+            or starts.shape != (count + 1,)
+            or starts.dtype != np.int64
+            or starts[0] != 0
+            or starts[1] != 0
+            or np.any(starts[1:] < starts[:-1])
+            or np.any(np.diff(starts) > 15 * self.hz)
+            or packets.shape != (starts[-1], 4)
+            or packets.dtype != np.float64
+            or not np.isfinite(packets).all()
+            or np.any(packets[:, 3] <= 0)
+            or np.any(np.abs(packets[:, :2]) > 10)
             or f.shape != (count, self.model.nq + self.model.nv + self.model.nu + 12)
             or f.dtype != np.float64
             or not np.isfinite(f).all()
@@ -290,11 +336,25 @@ class Dig:
             or values.shape != (cells.size, 2)
             or values.dtype != np.float32
             or not np.isfinite(values).all()
-            or np.any(np.abs(values) > 2)
-            or np.any(values[:, 1] < 0)
+            or np.any(values[:, 0] < -2)
+            or np.any((values[:, 1] < 0) | (values[:, 1] > 0.201))
         ):
             raise ValueError("Invalid excavation recording")
         hydraulic.validate(self._oil, np.zeros((6, 2), bool), hydraulic.RATED, count)
+        columns = np.zeros(round(20 / self._dx) ** 2)
+        ground = 0.0
+        for i in range(count):
+            change = slice(offsets[i], offsets[i + 1])
+            ids = cells[change]
+            if np.any(np.diff(ids) <= 0):
+                raise ValueError("Invalid soil column order")
+            updated = values[change].sum(axis=1, dtype=float)
+            ground += (updated - columns[ids]).sum() * (1600 * self._dx**2)
+            columns[ids] = updated
+            air = packets[starts[i] : starts[i + 1], 3].sum()
+            cut, held, spill, dumped = f[i, -12:-8]
+            if air > spill + dumped + 1e-6 or abs(ground + held + air) > max(0.1, 0.001 * cut):
+                raise ValueError("Recorded terrain disagrees with soil inventory")
 
     def _restore(self, before):
         f = self._frames[self.index]
@@ -304,6 +364,8 @@ class Dig:
         d.qvel[:] = f[m.nq : m.nq + m.nv]
         d.ctrl[:] = f[-12 - m.nu : -12]
         self.inventory[:] = f[-12:-8]
+        a, b = self._packet_offsets[self.index : self.index + 2]
+        self.particles = self._packets[a:b]
         self.loads[:] = f[-8:-6]
         self.wrench[:] = f[-6:]
         self.oil = self._oil[self.index]

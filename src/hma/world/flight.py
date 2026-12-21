@@ -1,0 +1,200 @@
+"""Ballistic soil packets. Each release reserves two side streams and three lip streams.
+All trajectories see the same post-cut columns before impacts are committed in slot order.
+"""
+
+import math
+
+import warp as wp
+
+wp.set_module_options({"enable_backward": False})
+
+F = wp.float64
+_G = wp.constant(F(9.81))
+STREAMS = 5
+
+
+@wp.struct
+class Flight:
+    particles: wp.array3d(dtype=F)
+    velocity: wp.array2d(dtype=wp.vec3d)
+    outward: wp.array2d(dtype=wp.vec2)
+    airborne: wp.array(dtype=F)
+    cursor: wp.array(dtype=int)
+    live: wp.array(dtype=int)
+    hits: wp.array2d(dtype=int)
+    count: wp.array(dtype=int)
+    error: wp.array(dtype=int)
+
+
+def allocate(count, dt, device):
+    slots = STREAMS * math.ceil(3.0 / dt)
+    state = Flight()
+    state.particles = wp.zeros((count, slots, 4), dtype=F, device=device)
+    state.velocity = wp.zeros((count, slots), dtype=wp.vec3d, device=device)
+    state.outward = wp.zeros((count, slots), dtype=wp.vec2, device=device)
+    state.airborne = wp.zeros(count, dtype=F, device=device)
+    state.cursor = wp.zeros(count, dtype=int, device=device)
+    state.live = wp.zeros_like(state.cursor)
+    state.hits = wp.empty((count, slots), dtype=int, device=device)
+    state.count = wp.zeros_like(state.cursor)
+    state.error = wp.zeros_like(state.cursor)
+    return state
+
+
+@wp.func
+def emit(
+    state: Flight,
+    w: int,
+    lane: int,
+    point: wp.vec3,
+    speed: wp.vec3,
+    mass: F,
+    outward: wp.vec3,
+):
+    k = state.cursor[w] + lane
+    if state.particles[w, k, 3] != F(0.0):
+        state.error[w] = 2
+        return
+    for axis in range(3):
+        state.particles[w, k, axis] = F(point[axis])
+    state.particles[w, k, 3] = mass
+    state.velocity[w, k] = wp.vec3d(speed)
+    state.outward[w, k] = wp.vec2(outward[0], outward[1])
+    state.airborne[w] += mass
+    state.live[w] += 1
+
+
+@wp.func
+def _crossing(x: F, v: F, i: int, n: int, dx: F, dt: F):
+    if v == F(0.0):
+        return dt
+    face = i + int(v > F(0.0))
+    return ((F(face) - F(0.5) * F(n)) * dx - x) / v
+
+
+@wp.func
+def _contact(height: wp.array3d(dtype=float), w: int, p: wp.vec3d, v: wp.vec3d, dx: F, dt: F):
+    n = height.shape[1]
+    half = F(0.5) * F(n)
+    i = int(wp.floor(p[0] / dx + half))
+    j = int(wp.floor(p[1] / dx + half))
+    t = F(0.0)
+    while True:
+        if i < 0 or i >= n or j < 0 or j >= n:
+            return t, 3
+        h = F(height[w, i, j])
+        if not wp.isfinite(h):
+            return t, 1
+        z = p[2] + t * (v[2] - F(0.5) * _G * t)
+        if z < h or (z == h and v[2] <= _G * t):
+            return t, -1
+        tx = _crossing(p[0], v[0], i, n, dx, dt)
+        ty = _crossing(p[1], v[1], j, n, dx, dt)
+        t = wp.clamp(wp.min(tx, ty), t, dt)
+        if t > F(0.0) and p[2] + t * (v[2] - F(0.5) * _G * t) <= h:
+            root = wp.sqrt(wp.max(F(0.0), v[2] * v[2] + F(2.0) * _G * (p[2] - h)))
+            return (v[2] + root) / _G, -1
+        if t >= dt:
+            break
+        if tx <= ty:
+            i += 1 if v[0] > F(0.0) else -1
+        if ty <= tx:
+            j += 1 if v[1] > F(0.0) else -1
+    return dt, 0
+
+
+@wp.kernel
+def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
+    w, k = wp.tid()
+    mass = state.particles[w, k, 3]
+    if mass == F(0.0):
+        return
+    p = wp.vec3d(state.particles[w, k, 0], state.particles[w, k, 1], state.particles[w, k, 2])
+    v = state.velocity[w, k]
+    if not wp.isfinite(p) or not wp.isfinite(v) or not wp.isfinite(mass) or mass < F(0.0):
+        wp.atomic_max(state.error, w, 1)
+        return
+    t, result = _contact(height, w, p, v, dx, dt)
+    if result > 0:
+        wp.atomic_max(state.error, w, result)
+        return
+    gravity = wp.vec3d(F(0.0), F(0.0), -_G)
+    p += t * (v + (F(0.5) * t) * gravity)
+    state.velocity[w, k] = v + t * gravity
+    for axis in range(3):
+        state.particles[w, k, axis] = p[axis]
+    if result < 0:
+        index = wp.atomic_add(state.count, w, 1)
+        state.hits[w, index] = k
+
+
+@wp.func
+def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float):
+    taper = wp.max(0.0, radius - wp.length(offset))
+    return F(taper * wp.max(0.0, margin + wp.dot(offset, outward)))
+
+
+@wp.func
+def _deposit(state: Flight, w: int, k: int, height: wp.array3d(dtype=float), dx: F, kg_per_m: F):
+    n = height.shape[1]
+    x = float(state.particles[w, k, 0] / dx) + 0.5 * float(n - 1)
+    y = float(state.particles[w, k, 1] / dx) + 0.5 * float(n - 1)
+    outward = state.outward[w, k]
+    margin = wp.max(0.75, 0.06 / float(dx))
+    r = wp.max(1.0, 0.30 / float(dx))
+    i0, i1 = wp.max(0, int(x - r)), wp.min(n, int(x + r) + 1)
+    j0, j1 = wp.max(0, int(y - r)), wp.min(n, int(y + r) + 1)
+    weight = F(0.0)
+    for i in range(i0, i1):
+        for j in range(j0, j1):
+            weight += _weight(wp.vec2(float(i) - x, float(j) - y), outward, r, margin)
+    mass = state.particles[w, k, 3]
+    scale = mass / (kg_per_m * weight)
+    for i in range(i0, i1):
+        for j in range(j0, j1):
+            local = _weight(wp.vec2(float(i) - x, float(j) - y), outward, r, margin)
+            if local > F(0.0):
+                height[w, i, j] += float(scale * local)
+    state.airborne[w] -= mass
+    state.live[w] -= 1
+    for axis in range(4):
+        state.particles[w, k, axis] = F(0.0)
+
+
+@wp.kernel
+def land(state: Flight, height: wp.array3d(dtype=float), dx: F, kg_per_m: F):
+    w = wp.tid()
+    count = state.count[w]
+    state.count[w] = 0
+    if state.error[w] != 0:
+        return
+    for i in range(1, count):
+        k = state.hits[w, i]
+        j = i
+        while j > 0:
+            previous = state.hits[w, j - 1]
+            if previous < k:
+                break
+            state.hits[w, j] = previous
+            j -= 1
+        state.hits[w, j] = k
+    for i in range(count):
+        _deposit(state, w, state.hits[w, i], height, dx, kg_per_m)
+    if state.live[w] == 0:
+        state.airborne[w] = F(0.0)
+
+
+@wp.kernel
+def clear(mask: wp.array(dtype=wp.bool), state: Flight):
+    w, k = wp.tid()
+    if mask[w]:
+        for axis in range(4):
+            state.particles[w, k, axis] = F(0.0)
+        state.velocity[w, k] = wp.vec3d()
+        state.outward[w, k] = wp.vec2()
+        if k == 0:
+            state.airborne[w] = F(0.0)
+            state.cursor[w] = 0
+            state.live[w] = 0
+            state.count[w] = 0
+            state.error[w] = 0

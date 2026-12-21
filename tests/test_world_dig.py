@@ -83,6 +83,53 @@ def test_cpu_settles_repeats_and_rejects_bad_samples():
         w._sample()
 
 
+def test_unsupported_terrain_states_and_mismatches():
+    pytest.importorskip("warp")
+    from hma.world.terrain import Terrain
+
+    w = Dig(device="cpu")
+    with pytest.raises(ValueError, match="cell size"):
+        Terrain(w.model, 1, 0.05, "cpu")
+    with pytest.raises(ValueError, match="one matching"):
+        Terrain(w.model, 2, 0.1, "cpu").apply_cpu(w.model, w.data)
+    for pos in ([0, 9, 0], [0, 0, -2.01], [0, 0, -0.5]):
+        w.reset()
+        w.data.qpos[:3] = pos
+        with pytest.raises(RuntimeError, match="soil bed"):
+            w.step()
+    w.reset()
+    w.data.qpos[3:7] = [0, 1, 0, 0]
+    with pytest.raises(RuntimeError, match="overturned"):
+        w.step()
+
+
+def _entry(w, number):
+    w.step(w._stages.index(f"Enter {number}") - w.index)
+    mesh = w.model.mesh(w.model.geom("bucket_runner_2").dataid[0])
+    start = mesh.vertadr[0]
+    vertices = w.model.mesh_vert[start : start + mesh.vertnum[0]]
+    tip = w.data.site("bucket_tip").xpos
+    before = w.inventory[0]
+    entry = False
+    while w.index < w._stages.index(f"Lift {number}"):
+        old = tip.copy()
+        w.step()
+        runner = w.data.geom("bucket_runner_2")
+        points = vertices @ runner.xmat.reshape(3, 3).T + runner.xpos
+        i, j = np.floor(points[:, :2] / w._dx + len(w.height) / 2).astype(int).T
+        assert (w.height[i, j] - points[:, 2]).max() < 0.05
+        axis = w.data.body("bucket").xmat.reshape(3, 3) @ [0.134, 0, 0.124]
+        travel = tip - old
+        if not entry and w.inventory[0] > before:
+            assert axis @ travel > np.cos(np.radians(35)) * np.linalg.norm(axis) * np.linalg.norm(
+                travel
+            )
+            entry = True
+        if w.stage == f"Cut {number}":
+            assert axis @ travel > 0
+    assert entry
+
+
 @CUDA
 def test_persistent_cuts_replay_and_reset(tmp_path):
     from hma.world.viewer import _Dig
@@ -101,14 +148,22 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
     assert w.loads.sum() == pytest.approx(12000 * 9.81, rel=0.01)
     assert np.min(w.height) < -0.01
     previous = 0.0
+    floor = 0.0
     for i in (1, 2):
+        _entry(w, i)
+        assert w.height.min() < floor
+        floor = w.height.min()
         w.step(w._stages.index(f"Swing {i}") + 1 - w.index)
         held = w.inventory[1]
         assert held > 100
         while w.stage == f"Swing {i}":
             assert w.inventory[1] == pytest.approx(held)
             w.step()
-        w.step(w._stages.index(f"Retract {i}") - w.index)
+        peak = 0.0
+        while w.index < w._stages.index(f"Retract {i}"):
+            w.step()
+            peak = max(peak, w.airborne)
+        assert peak > 0 and w.airborne == 0
         cut, load, spill, dumped = w.inventory
         assert load == 0
         assert dumped == pytest.approx(previous + held)
@@ -116,7 +171,6 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
         assert cut == pytest.approx(dumped + spill)
         np.testing.assert_allclose(heights(w.model), w.height, atol=3e-7)
         previous = dumped
-    assert w.height.min() < -0.3
     w.step(len(w.commands))
     assert w.finished and w.data.qpos[0] > 7.5
     np.testing.assert_array_equal(w.data.qpos, live.data.qpos)
@@ -129,6 +183,14 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
         assert not sim.height.any() and not heights(sim.model).any()
     with np.load(path) as a:
         bad = dict(a)
+    w._values.fill(0)
+    with pytest.raises(ValueError, match="terrain disagrees"):
+        w._validate()
+    w._values = bad["values"]
+    w._packets[0, 3] = -1
+    with pytest.raises(ValueError):
+        w._validate()
+    w._packets = bad["particles"]
     w._frames[10, -8] = -50000
     with pytest.raises(ValueError):
         w._validate()
@@ -145,6 +207,13 @@ def test_port_response_and_soil_isolation():
 
     m = articulated_model(tracks=True, soil_dx=0.1)
     terrain = Terrain(m, 3, 0.1, "cuda:0")
+    for count in (1, 4):
+        with pytest.raises(ValueError, match="world count"):
+            Batch(m, count, terrain=terrain)
+    m.opt.timestep /= 2
+    with pytest.raises(ValueError, match="timestep"):
+        Batch(m, 3, terrain=terrain)
+    m.opt.timestep *= 2
     batch = Batch(m, 3, terrain=terrain)
     commands, stages = schedule()
     middle = stages.index("Cut 1") + FPS
@@ -164,6 +233,9 @@ def test_port_response_and_soil_isolation():
             terrain.height,
             terrain.compaction,
             terrain.tool.inventory,
+            terrain.tool.airborne,
+            terrain.tool.particles,
+            terrain.shell.stored,
             terrain.tracks.loads,
             terrain.wrench,
         )
@@ -193,3 +265,13 @@ def test_port_response_and_soil_isolation():
         np.testing.assert_array_equal(actual, expected)
     batch.run(oil["command"][None], valves=True)
     np.testing.assert_array_equal(batch.snapshot()[3]["command"], oil["command"])
+    q = batch.d.qpos.numpy()
+    q[1, 1] = 9
+    batch.d.qpos.assign(q)
+    with pytest.raises(RuntimeError, match="soil bed"):
+        batch.run(block[:2])
+    batch.reset(np.array([True, False, False]))
+    with pytest.raises(RuntimeError, match="soil bed"):
+        terrain.check()
+    batch.reset(np.array([False, True, False]))
+    terrain.check()

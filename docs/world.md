@@ -1,6 +1,6 @@
 # V2 simulation environment
 
-Watch the ZX120 [dig twice and cross its trench](#dig-twice-and-cross-the-trench), inspect the machine or run the rigid ground checks. The [V1 demo](../README.md) runs separately.
+Watch the ZX120 [dig twice and drive along the cut](#dig-twice-and-drive-along-the-cut), inspect the machine or run the rigid ground checks. The [V1 demo](../README.md) runs separately.
 
 ## Inspect the excavator
 
@@ -44,9 +44,9 @@ python -m pip install -e .
 python -m hma.world --device cpu --scene drop
 ```
 
-## Dig twice and cross the trench
+## Dig twice and drive along the cut
 
-Install the GPU extra above. The soil kernels use Warp even on the CPU. Press Space to start, Right to advance one display frame, R to reset the machine and soil, and Home to restore the camera. The 71 s script sends joint targets and belt speeds at 32 Hz. The six hydraulic functions share the engine. The bucket follows the resulting motion and carries its first load to the side before making a deeper pass.
+Install the GPU extra above. The soil kernels use Warp even on the CPU. Press Space to start, Right to advance one frame, R to reset and Home to restore the camera. The 72 s script sends joint targets and belt speeds at 32 Hz. Both passes draw the teeth towards the tracks before curling the bucket. The right track then runs along the cut and climbs out at its far end.
 
 ```sh
 python -m hma.world --scene dig
@@ -55,30 +55,36 @@ python -m hma.world --scene dig --record ../dig.npz
 python -m hma.world --scene dig --replay ../dig.npz
 ```
 
-Recording runs without a window and requires a new path. Replay uses the base install with compatible model and package versions. It restores the machine and changed soil columns at 32 Hz. Forces and hydraulic readings come from the last physics step of each frame. Track loads are vertical reactions. Tool force includes the weight of the soil in the bucket. The brown shape in the bucket represents the carried mass. The ground mesh uses the contact heights at the cell centres. The flat border outside the 20 m square is scenery.
+Record to a new path. Replay needs only the base install with compatible model and package versions. It restores the machine, changed columns and falling soil at 32 Hz. Older 71 s recordings still play with their original motion and instantaneous deposits.
 
-### What changes on the second pass
+The viewer draws the contact heights at cell centres. The flat border is scenery. Track loads are vertical reactions. Tool force includes the carried weight and inertial reaction. Readings come from the final physics step of each frame. Released and spilled masses are cumulative. Some of that material can still be in flight.
 
-The [surface](../src/hma/world/terrain.py) starts with 2 m of soil at 1,600 kg/m³ and 30° friction. The [tracks](../src/hma/world/footprint.py) press on the columns under each sole. Permanent shortening lowers the surface without removing mass. Horizontal traction opposes slip up to the friction limit. There is no rigid support plane in this scene.
+### How the machine interacts with soil
 
-The [cutting edge](../src/hma/world/cutting.py) sweeps a width of 850 mm. A column is cut when the lip crosses its centre. Drag uses passive earth pressure sampled over 130 mm ahead of the teeth. The tool load enters both the equations of motion and the controller's pressure request. The controller has perfect knowledge of that load. Retained soil adds weight at a fixed point, up to 720 kg. Excess goes to the sides. Tipping discharges soil directly onto the ground.
+- The [bed](../src/hma/world/terrain.py) starts with 2 m of dry soil at 1,600 kg/m³ and 30° friction. The [tracks](../src/hma/world/footprint.py) press on columns under the shoes and around the curved ends. Entering a column costs work. Slip includes the full belt direction. Permanent shortening lowers the surface without removing mass and is limited to 10% of available depth, up to 200 mm. There is no rigid support plane.
+- The [850 mm lip](../src/hma/world/cutting.py) sweeps 16 sample heights per cell. It displaces soil and resists motion across the blade. Samples on the [bucket steel](../src/hma/world/shell.py) carry pressure and oppose motion into the soil. Sliding resistance reaches half the soil friction coefficient (0.5 × tan 30°) times the vertical load at 0.05 m/s. The shell can return stored elastic work on withdrawal. The lip alone removes material. Side and rear contact can resist motion without moving soil aside.
+- The bucket holds up to 720 kg. A [compliant point mass](../src/hma/world/payload.py) models acceleration and pickup of stationary material. Gravity can empty the bucket via the lip or the open mouth. [Falling soil](../src/hma/world/flight.py) follows ballistic paths from three lip and two spill positions. Impacts spread mass across nearby columns. [Slopes above 30°](../src/hma/world/avalanche.py) gradually relax through eight neighbours at 32 or 64 Hz. The rate assumes a 50 mm mobile layer.
+- The [controller](../src/hma/world/hydraulic.py) estimates attachment load from measured port pressures, changes in joint speed and nominal dynamics with a 25 ms filter. Changing the hidden soil force alone leaves requests unchanged until measurements respond. Base acceleration can bias the estimate. The simulated measurements are ideal. Zero travel commands use pressure and belt speed to hold the brakes.
+- The run stops if the bucket or track bounds leave the bed, base tilt exceeds 60° or a sampled belly point hits soil. A [clearance check](../src/hma/world/clearance.py) rejects potential implement interference with the base or house on both rigid and deformable ground. These conservative checks discard the run. They do not model impacts, rollover or every linkage.
 
-| CUDA run | Cut | Spilled | Dumped | Positive motor work | Peak resistance without payload weight |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 256 Hz, 100 mm | 1,280 kg | 73 kg | 1,208 kg | 178.7 kJ | 1.51 kN |
-| 512 Hz, 100 mm | 1,274 kg | 73 kg | 1,201 kg | 178.3 kJ | 1.51 kN |
-| 256 Hz, 50 mm | 1,274 kg | 74 kg | 1,200 kg | 178.5 kJ | 1.57 kN |
-| 512 Hz, 50 mm | 1,274 kg | 74 kg | 1,200 kg | 178.3 kJ | 1.57 kN |
+### What the two passes show
 
-Values are rounded independently. At 256 Hz with 100 mm cells, the first pass carried 720 kg and the second 488 kg. Before travel, the deepest cut increased from 279 to 427 mm. The ground mass change plus the carried load stayed within 0.00006 kg of zero across the four runs and the matching 256 Hz CPU reference, sampled at 32 Hz. Count spill and discharge in the ground only.
+| CUDA run | First carry | Second carry | Total cut | Spill | Released | Positive motor work | Peak resistance |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 Hz, 100 mm | 245 kg | 123 kg | 375 kg | 6.7 kg | 368 kg | 186.6 kJ | 23.42 kN |
+| 512 Hz, 100 mm | 248 kg | 122 kg | 377 kg | 6.8 kg | 370 kg | 187.1 kJ | 23.43 kN |
+| 256 Hz, 50 mm | 198 kg | 152 kg | 357 kg | 6.9 kg | 350 kg | 186.2 kJ | 23.60 kN |
+| 512 Hz, 50 mm | 200 kg | 152 kg | 359 kg | 7.1 kg | 352 kg | 186.3 kJ | 23.61 kN |
 
-Two controls use the same commands. Removing soil ahead of the machine lowered boom inlet pressure at the start of the first swing from 10.62 to 7.10 MPa. Restoring the ground ahead of the tracks just before travel reduced peak absolute roll from 11.82° to 0.23° at 32 Hz. With the cut intact, the machine reached 8.02 m along the initial travel axis.
+Values are rounded independently. Resistance excludes payload weight and inertia. Across these runs and the CPU reference at 256 Hz and 100 mm, ground mass change plus carried and airborne mass stayed within 0.000017 kg of zero at 32 Hz. The largest rolling 250 ms hydraulic energy imbalance was 0.205% of shaft input at 256 Hz and 0.052% at 512 Hz. Peak shaft demand varied from 47.6 to 59.1 kW.
 
-**The crossing exposes a contact error.** Each column shortens by at most 10% of its available depth, up to 200 mm. All five runs reached this cap at the far rim. Vertical springs can push the sole up through a steep edge without a corresponding horizontal wall force. At 256 Hz on the 100 mm grid, support briefly reached 153 kN and forward speed reached 1.64 m/s against a 0.75 m/s command. Pitch ranged from −11.23° to +8.45° during travel. Both tracks stayed loaded. [Doubling the shortening limit](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/164#issuecomment-7887650012) increased peak roll to 12.42°. Do not use the crossing to infer obstacle clearance or stability on real ground.
+**Entry.** Repeating the old nearly vertical approach produced about 17 kN of tool reaction and put the centre runner 16 and 9 mm below initial grade at the ends of the two approaches. With the new draw, the teeth travelled within 2.3° of their axes at first removal on pass one and within 13.1° on pass two. The centre wear strip pressed up to 35 mm into the local surface. These checks use the visible steel and recorded columns.
 
-The largest hydraulic energy imbalance in a rolling 250 ms window was 0.22% of shaft input at 256 Hz and 0.055% at 512 Hz. Peak shaft demand was 47.3 kW. The cuts did not exhaust engine power. Cutting resistance was small compared with the full load's 7.06 kN weight. Weight alone misses inertial forces when the bucket accelerates. The assumed vertical edge resistance switches off when the edge moves upward.
+**Resolution.** The 256 Hz, 100 mm cut deepened from 111 to 172 mm by the start of each swing. Halving cell width reduced the first load by 46 kg and increased the second by 28 kg. The difference in total cut was under 5%. The outer cheeks still overlapped individual columns by up to 95 mm on the coarse grid and 92 mm on the fine grid. Contact is compliant, and the column average cannot resolve every edge.
 
-The independent columns can leave walls steeper than 75°. There is no slope failure, bucket shell or chassis contact, material in flight or change in payload inertia. A straight 45° pull overcounted mass by 14% on the 100 mm grid and 6.5% on the 50 mm grid. The base crept about 69 mm during digging. A separate drive into a 1.5 m drop produced an invalid state and stopped. Keep deep drops and the boundary of the grid outside the test. See the [soil limits](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/164) and [hydraulic assumptions](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/158).
+**Controls.** At 256 Hz and 100 mm, removing the soil ahead lowered boom pressure at the first swing from 8.28 to 7.08 MPa. Restoring that area just before travel reduced peak absolute roll from 2.37° to 0.20°. With the cut intact, both tracks remained loaded. The base had already moved 0.20 m forward before commanded travel and finished at 7.67 m along its initial axis. Across all five drives, the change in mechanical and estimated spring energy after accounting for motor work and joint damping showed a net loss of 25.1–25.4 kJ. No quarter-second window sampled at 32 Hz showed a net gain.
+
+**Sensitivity.** The friction coefficient for steel on soil is an assumption. With the full internal soil coefficient, the second load fell to 13 kg and the previous, longer drive ran beyond the bed. The current drive ends half a second earlier. These tests cover one scripted task. They cannot establish realistic cutting resistance, conservation of energy during material transfer, performance on other soils or safe operating limits. See the [soil limits](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/164) and [hydraulic assumptions](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/158).
 
 ### Time a batch on CUDA
 
@@ -100,7 +106,7 @@ steps = schedule()[0].repeat(8, axis=0)
 print(measure(batch, np.repeat(steps[:, None], n, axis=1), repeats=3))
 ```
 
-On an 8 GB RTX 2060 Super, one world averaged 270 decisions/s across three warm runs, just over one hour per million decisions. Eight worlds reached 2,083 decisions/s and 64 reached 12,509 decisions/s in aggregate. The 64-world run sampled up to 1,352 MiB in use across the GPU. Samples can miss allocation peaks.
+On an 8 GB RTX 2060 Super, one world averaged 196 decisions/s across three warm runs, about 85 minutes per million decisions. This misses the one-hour budget. Eight worlds reached 1,250 decisions/s and 64 reached 6,231 decisions/s in aggregate, about 2.7 minutes per million with 64 worlds. The 64-world run sampled up to 1,544 MiB in use across the GPU. Samples can miss allocation peaks. The same commands ran in each world. The figures describe total throughput across worlds, and other work on the host can affect them.
 
 The [timing code](../src/hma/world/throughput.py) includes masked resets, state observations, a small neural network forward pass each decision and one gradient update per complete schedule. Its outputs do not steer the machine. Rendering, camera processing, rewards and policy learning are excluded. This measures the cost of scripted simulation with a sample workload.
 
@@ -133,9 +139,9 @@ An [ideal bucket cylinder](../tests/test_world_chambers.py) at 60 L/min against 
 
 In the simultaneous test at 256 Hz, travel alone covered 1.08 m by 1.5 s. Adding the raise and swing left 0.54 m. Reducing the shaft limit to 40 kW left 0.36 m. Giving the boom priority increased its mean inlet flow from 60 to 67 L/min between 0.25 and 1.5 s and reduced travel to 0.52 m. After braking, all three cases reached the raised boom target with spare supply. In a separate skid turn, adding the same motions reduced base rotation speed at 1.5 s from 0.42 to 0.24 rad/s.
 
-The [whole-machine checks](../tests/test_world_hydraulic.py) cover 15 s on CPU and CUDA at 256 and 512 Hz. At both rates the ordinary run braked after 1.54 m, rolled another about 0.256 m, swung 90° and lowered the tip by 0.992 m. Both tracks stayed down and the tool stayed clear. The overload lost right-track support by 10 mm at about 12.65 s and struck the pad at about 13.83 s. No attachment stalled at relief before lift. The power limit does not keep the machine upright.
+The [whole-machine checks](../tests/test_world_hydraulic.py) cover 15 s on CPU and CUDA at 256 and 512 Hz. At 256 Hz on the CPU, the ordinary run braked after 1.54 m, rolled another 0.251 m, swung 90° and lowered the tip by 0.992 m. Both tracks stayed down and the tool stayed clear. The overload lost right-track support by 10 mm at about 12.65 s and struck the pad at about 13.83 s. No attachment stalled at relief before lift. The power limit does not keep the machine upright.
 
-Across the twelve runs, the absolute cycle imbalance stayed below 0.01% of shaft input. The largest imbalance over a rolling quarter second was about 0.55% during simultaneous motion at 256 Hz. At 512 Hz it fell to about 0.14%. The ordinary run used 98.0–99.8 kJ of shaft energy. Tiny positive flow requests can set the common pressure, so small CPU and GPU differences can change pump losses. Accumulated absolute oil balance error stayed below 0.001 mL. Treat short transients, skid turns, relief timing and the simulated load split as uncertain. There are no matching machine pressure and flow measurements here. The tests give no field performance or safe load rating.
+The ordinary CPU run at 256 Hz used 99.6 kJ of shaft energy. On a 10° rigid grade, [pressure feedback](../tests/test_world_brake.py) reduced steady brake creep from 108 to 2.6 mm/s. Small positive flow requests can set the common pressure, so CPU and GPU differences can change pump losses. Treat short transients, skid turns, relief timing and the simulated load split as uncertain. There are no matching machine pressure and flow measurements here. The tests give no field performance or safe load rating.
 
 ### Reading a recording
 

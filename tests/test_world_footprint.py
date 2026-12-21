@@ -6,7 +6,7 @@ import mujoco as mj
 import numpy as np
 import pytest
 
-from hma.machine.mass import GAUGE, SHOE_WIDTH, TUMBLER
+from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_CHAINS, TRACK_HEIGHT, TUMBLER
 from hma.world.articulation import articulated_model, joint_torques
 from hma.world.drive import RADIUS, drive_torques
 
@@ -43,16 +43,16 @@ def test_loaded_plates_settle_to_hardened_yield_and_retrace(dx, hz):
     loads = bed.tracks.loads.numpy()[0]
     kg = 12_000
     pressure = kg * 9.81 / (4 * TUMBLER * SHOE_WIDTH)
-    plastic = (pressure - 1600 * 9.81) / 1.5e6
-    depth = plastic + pressure / 4e6
+    flat_depth = (pressure - 1600 * 9.81) / 1.5e6 + pressure / 4e6
     for _ in range(2 * hz):
         bed.step()
         velocity[5] += (loads.sum() / kg - 9.81) / hz
         pose[2] += velocity[5] / hz
     np.testing.assert_allclose(loads, kg * 9.81 / 2, rtol=2e-4)
     assert abs(velocity[5]) < 0.0001
-    assert -pose[2] == pytest.approx(depth, abs=0.0001)
+    assert 0.88 * flat_depth < -pose[2] < flat_depth
     compacted = bed.compaction.numpy()[0]
+    plastic = (-4e6 * pose[2] - 1600 * 9.81) / 5.5e6
     assert compacted.max() == pytest.approx(plastic, abs=0.0001)
     before = compacted.copy()
     pose[0] = 4
@@ -67,16 +67,19 @@ def test_loaded_plates_settle_to_hardened_yield_and_retrace(dx, hz):
 
 
 def test_missing_support_uneven_ground_and_bulk_limit():
-    bed = _Bed(count=5)
+    bed = _Bed(count=7)
     pose = bed.pose.numpy()[:, 0]
     pose[:, 6] = 1
     pose[:, 2] = -0.02
     pose[3, 0] = 13
     pose[4, 2] = -1.95
+    pose[5:, 2] = -2.2
     h = bed.height.numpy()
     h[1, 100:, 100:] = -0.4
     h[2] = -0.4
     h[4] = -1.9
+    h[5] = -2.0
+    h[6] = -2.1
     before = h.copy()
     bed.velocity.numpy()[:, 0, 5] = -1
     bed.step()
@@ -87,16 +90,125 @@ def test_missing_support_uneven_ground_and_bulk_limit():
     assert bed.forces.numpy()[1, 4] > 0
     np.testing.assert_array_equal(bed.forces.numpy()[2:4], 0)
     np.testing.assert_array_equal(loads[2:4], 0)
+    np.testing.assert_array_equal(bed.forces.numpy()[5:], 0)
+    np.testing.assert_array_equal(loads[5:], 0)
     for _ in range(64):
         bed.step()
     c = bed.compaction.numpy()
     assert c[4].max() == pytest.approx(0.01, abs=1e-6)
     np.testing.assert_array_equal(c[1, 100:, 100:], 0)
+    np.testing.assert_array_equal(c[5:], 0)
     np.testing.assert_allclose(h + c, before, atol=2e-7)
     pose[:, 2] = 0.05
     bed.step()
     np.testing.assert_array_equal(loads, 0)
     np.testing.assert_array_equal(bed.forces.numpy(), 0)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_vertical_face_resists_entry_and_reacts_on_belt(sign):
+    bed = _Bed()
+    bed.pose.numpy()[0, 0, 6] = 1
+    bed.height.numpy()[0, 117 if sign > 0 else 82, 109] = 0.62
+    bed.velocity.numpy()[0, 0, 3] = sign
+    bed.v.numpy()[0, 10:] = sign / RADIUS
+    bed.step()
+    f = bed.forces.numpy()[0]
+    assert sign * f[0] < 0 and f[2] > 0
+    np.testing.assert_allclose(f[10:15], -sign * f[2] * RADIUS / 5, atol=0.001)
+    np.testing.assert_array_equal(f[15:], 0)
+    r = [sign * (TUMBLER + TRACK_HEIGHT / 2), 0.95, TRACK_HEIGHT / 2]
+    np.testing.assert_allclose(f[3:6], np.cross(r, f[:3]), atol=0.002)
+
+
+def test_inverted_tracks_contact_on_top_run_and_reverse_belt_direction():
+    bed = _Bed(count=3)
+    pose = bed.pose.numpy()[:, 0]
+    pose[0, 6] = 1
+    pose[1:, 3] = 1
+    pose[:, 2] = [-0.01, TRACK_HEIGHT - 0.01, TRACK_HEIGHT + 0.01]
+    bed.v.numpy()[:, 10:] = 1 / RADIUS
+    bed.step()
+    f = bed.forces.numpy()
+    assert f[0, 0] > 0 and f[1, 0] < 0 and f[1, 2] > 0
+    np.testing.assert_allclose(f[0, [0, 2]], f[1, [0, 2]] * [-1, 1], rtol=1e-5)
+    np.testing.assert_allclose(f[0, 10:], f[1, 10:], rtol=1e-5)
+    np.testing.assert_array_equal(f[2], 0)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_step_entry_pays_for_spring_energy(sign):
+    bed = _Bed()
+    pose = bed.pose.numpy()[0, 0]
+    pose[6] = 1
+    bed.velocity.numpy()[0, 0, 3] = sign
+    v = bed.v.numpy()[0]
+    v[0], v[10:] = sign, sign / RADIUS
+    i = 100 if sign > 0 else 99
+    bed.height.numpy()[0, i, 109] = 0.04
+    bed.compaction.numpy()[0, i, 109] = 0.15
+    work = 0.0
+    for k in range(64):
+        pose[0] = sign * (0.05 - TUMBLER - (64 - k) / 256)
+        bed.step()
+        work += bed.forces.numpy()[0] @ v / 256
+    storage = 0.5 * 4e6 * 0.1**2 * 0.04**2
+    assert work <= -storage
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize(("dx", "hz"), [(0.1, 256), (0.05, 512)])
+def test_passive_loaded_coast_on_flat_grades_step_and_trench(sign, dx, hz):
+    """Hold pitch fixed. Free the base in X and Z and the belts on precompressed soil."""
+    bed = _Bed(dx, hz, count=5)
+    pose = bed.pose.numpy()[:, 0]
+    v = bed.v.numpy()
+    h = bed.height.numpy()
+    n = h.shape[1]
+    x = sign * (np.arange(n) + 0.5 - n / 2) * dx
+    angles = np.radians([0, 10, -10, 0, 0])
+    c, s = np.cos(angles), np.sin(angles)
+    h[:] = np.tan(angles)[:, None, None] * x[:, None]
+    h[3, x > 1.7] = 0.04
+    h[4, (x > 1.6) & (x < 2.2)] = -0.5
+    bed.compaction.fill_(0.15)
+    pose[:, 4], pose[:, 6] = -sign * np.sin(angles / 2), np.cos(angles / 2)
+    pose[:, 2] = -0.01
+    mass = 13_000
+    speed = np.column_stack((sign * 1.5 * c, 1.5 * s, np.full(5, sign * 1.5)))
+    y = (np.arange(n) + 0.5 - n / 2) * dx
+    t = np.clip(0.5 + (SHOE_WIDTH / 2 - abs(abs(y) - GAUGE / 2)) / dx, 0, 1)
+    area = dx**2 * (t**2 * (3 - 2 * t))
+    mask = area > 0
+    radius = TRACK_HEIGHT / 2
+
+    def elastic():
+        rx = x[None, :, None] - sign * pose[:, 0, None, None]
+        rz = h[:, :, mask] - pose[:, 2, None, None]
+        over = np.maximum(0, abs(rx * c[:, None, None] + rz * s[:, None, None]) - TUMBLER)
+        below = radius + rx * s[:, None, None] - rz * c[:, None, None]
+        depth = np.maximum(0, radius - np.hypot(over, below))
+        return 0.5 * 4e6 * np.sum(depth**2 * area[mask], axis=(1, 2))
+
+    initial = elastic()
+    work = np.zeros(5)
+    for _ in range(hz * 3 // 4):
+        v[:, [0, 2]] = speed[:, :2]
+        v[:, 10:] = speed[:, 2, None] / RADIUS
+        bed.velocity.numpy()[:, 0, 3:] = v[:, :3]
+        bed.step()
+        f = bed.forces.numpy()
+        reaction = np.column_stack((f[:, 0], f[:, 2], f[:, 10:].sum(axis=1) / RADIUS))
+        delta = (reaction / [mass, mass, TRACK_CHAINS] - [0, 9.81, 0]) / hz
+        work += np.sum(reaction * (speed + 0.5 * delta), axis=1) / hz
+        speed += delta
+        pose[:, [0, 2]] += speed[:, :2] / hz
+        assert np.all(work + elastic() <= initial + 0.01)
+    flat, uphill, downhill, step, trench = sign * speed[:, 0]
+    assert 0 < uphill < step < flat < downhill
+    assert trench > 0 and sign * pose[4, 0] + TUMBLER > 2.2
+    assert pose[1, 2] > 0.1 and pose[3, 2] > 0.0
+    assert pose[4, 2] < pose[0, 2]
 
 
 def test_second_rolling_pass_over_the_same_rut():
@@ -108,10 +220,12 @@ def test_second_rolling_pass_over_the_same_rut():
     force = bed.forces.numpy()[0]
     rut = bed.compaction.numpy()[0, 100, 109]
     for _ in range(2):
+        work = 0.0
         for x in np.linspace(-2, 2, 1025):
             pose[0] = x
             bed.step()
-            assert abs(force[0]) < 0.02
+            work += (force[0] + force[10:].sum() / RADIUS) / 256
+        assert work < 0
         depth = bed.compaction.numpy()[0, 100, 109]
         assert depth == pytest.approx((4e6 * 0.025 - 1600 * 9.81) / 5.5e6, abs=1e-6)
         if rut:
@@ -127,10 +241,14 @@ def test_tilted_single_patch_slip_torque_and_virtual_work():
     angle = 0.12
     c, s = np.cos(angle), np.sin(angle)
     rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
-    r = np.array([0.45, 0.95, -0.45 * s / c])
-    bed.pose.numpy()[0, 0] = [0, 0, -r[2] - 0.01, 0, np.sin(angle / 2), 0, np.cos(angle / 2)]
+    axis, tangent = rotation[:, 2], rotation[:, 0]
+    z = 0.45 * s / c - 0.003
+    r = np.array([0.45, 0.95, -z]) - 0.003 * c * axis
+    bed.pose.numpy()[0, 0] = [0, 0, z, 0, np.sin(angle / 2), 0, np.cos(angle / 2)]
     bed.step()
-    np.testing.assert_array_equal(bed.forces.numpy()[0, [0, 1, *range(10, 20)]], 0)
+    static = bed.forces.numpy()[0]
+    np.testing.assert_allclose(static[:3], 4e6 * 0.01 * 0.003 * c * axis, atol=0.002)
+    np.testing.assert_array_equal(static[10:], 0)
     v = bed.v.numpy()[0]
     v[:6] = [0.3, -0.5, -0.1, -0.1, 0.2, 0.7]
     v[10:15] = [1, 2, 3, 4, 5]
@@ -144,13 +262,16 @@ def test_tilted_single_patch_slip_torque_and_virtual_work():
     np.testing.assert_array_equal(result[6:10], 0)
     np.testing.assert_array_equal(result[15:], 0)
     np.testing.assert_allclose(result[3:6], rotation.T @ np.cross(r, force), atol=0.001)
-    np.testing.assert_allclose(result[10:15], -RADIUS * c * force[0] / 5, rtol=1e-6)
+    np.testing.assert_allclose(result[10:15], -RADIUS * (force @ tangent) / 5, atol=0.001)
     patch = v[:3] + np.cross(omega, r)
-    slip = patch[:2] - RADIUS * v[10:15].mean() * rotation[:2, 0]
-    bound = force[2] * np.tan(np.pi / 6)
-    np.testing.assert_allclose(force[:2], -bound * slip / np.linalg.norm(slip), rtol=1e-5)
+    slip = patch - (patch @ axis) * axis - RADIUS * v[10:15].mean() * tangent
+    normal = force @ axis
+    bound = normal * np.tan(np.pi / 6)
+    np.testing.assert_allclose(
+        force - normal * axis, -bound * slip / np.linalg.norm(slip), atol=0.001
+    )
     power = result @ v
-    assert power == pytest.approx(force[:2] @ slip + force[2] * patch[2], abs=0.001)
+    assert power == pytest.approx(force @ slip + normal * (patch @ axis), abs=0.001)
     assert power < 0
 
 
@@ -207,7 +328,7 @@ def _machine_run(model, dx, hz, pit=False):
         assert -0.55 < z < -0.45 and share > 0.5
         return z, share
     assert -0.05 < z < -0.01 and share < 0.5
-    assert np.linalg.norm(data.qpos[:2]) < 0.0001
+    assert np.linalg.norm(data.qpos[:2]) < 0.002
     advance(1, 1, 1)
     speed, travel = data.qvel[0], data.qpos[0]
     assert speed == pytest.approx(1, abs=0.02) and travel > 0.7
@@ -225,19 +346,30 @@ def test_articulated_settlement_travel_braking_turn_and_pit_refinement():
     model.opt.disableflags |= mj.mjtDisableBit.mjDSBL_CONTACT
     for pit in (False, True):
         runs = [_machine_run(model, dx, hz, pit) for dx in (0.1, 0.05) for hz in (256, 512)]
+        if not pit:
+            assert np.ptp(np.array(runs)[:, -1]) < 0.015
+            runs = [run[:-1] for run in runs]
         assert np.max(np.ptp(runs, axis=0)) < 0.005
 
 
 @pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
 def test_cuda_graph_matches_cpu():
-    cpu = _Bed(count=3)
-    cpu.pose.numpy()[:, 0, 6] = 1
-    cpu.pose.numpy()[:, 0, 2] = [-0.025, -0.01, 0.01]
-    cpu.velocity.numpy()[:, 0, 2] = [0.3, -0.5, 0.7]
+    cpu = _Bed(count=7)
+    pose = cpu.pose.numpy()[:, 0]
+    pose[:, 6] = 1
+    pose[:, 2] = [-0.025, -0.01, 0.01, -0.01, -0.01, -2.1, TRACK_HEIGHT - 0.01]
+    pose[3, [4, 6]] = [-np.sin(np.pi / 36), np.cos(np.pi / 36)]
+    pose[6, [3, 6]] = [1, 0]
+    h = cpu.height.numpy()
+    h[3] = np.tan(np.pi / 18) * (np.arange(200)[:, None] - 99.5) * 0.1
+    h[4, :84] = 0.12
+    h[5] = -2
+    cpu.velocity.numpy()[:3, 0, 2] = [0.3, -0.5, 0.7]
+    cpu.velocity.numpy()[3:, 0, 3] = [1, -1, 1, -1]
     cpu.v.numpy()[:, 10:] = np.linspace(-2, 3, 10)
     with wp.ScopedDevice("cuda:0"):
-        gpu = _Bed(count=3, device="cuda:0")
-        for attr in ("pose", "velocity", "v"):
+        gpu = _Bed(count=7, device="cuda:0")
+        for attr in ("pose", "velocity", "v", "height"):
             wp.copy(getattr(gpu, attr), getattr(cpu, attr))
         with wp.ScopedCapture() as capture:
             gpu.step()

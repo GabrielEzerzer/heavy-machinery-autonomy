@@ -146,7 +146,7 @@ def _bounded_torques(q, demand):
     return np.r_[np.clip(demand[0], -SWING_TORQUE, SWING_TORQUE), force * lever]
 
 
-def joint_torques(model: mj.MjModel, data: mj.MjData, target) -> np.ndarray:
+def joint_torques(model: mj.MjModel, data: mj.MjData, target, *, compensation=0.0) -> np.ndarray:
     """Bound a critically damped tracking request at the current, forwarded snapshot."""
     target = np.asarray(target, float)
     if (
@@ -163,4 +163,4 @@ def joint_torques(model: mj.MjModel, data: mj.MjData, target) -> np.ndarray:
     acceleration[6:10] = np.clip(20 * (speed - data.qvel[6:10]), -_ACCELERATION, _ACCELERATION)
     effort = np.empty(model.nv)
     mj.mj_mulM(model, data, effort, acceleration)
-    return _bounded_torques(q, effort[6:10] + data.qfrc_bias[6:10] - data.qfrc_applied[6:10])
+    return _bounded_torques(q, effort[6:10] + data.qfrc_bias[6:10] + compensation)

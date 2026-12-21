@@ -235,8 +235,8 @@ class _Cycle(_Viewer):
 class _Dig(_Cycle):
     def __init__(self, world):
         super().__init__(world)
-        self.baseline = self.shown = None
-        self.clock = -1.0
+        self.shown = None
+        self.scale = None
 
     def home(self):
         camera = mj.MjvCamera()
@@ -245,21 +245,36 @@ class _Dig(_Cycle):
         return camera
 
     def decorate(self, scene, context):
-        from hma.world.surface import heights, paint
+        from hma.world.surface import paint
 
         model, data = self.world.model, self.world.data
-        if self.baseline is None or data.time < self.clock:
-            self.baseline, self.shown = heights(model), None
-        self.clock = data.time
         for geom in scene.geoms[: scene.ngeom]:
             if geom.objtype == mj.mjtObj.mjOBJ_GEOM and model.geom_bodyid[geom.objid] == 0:
                 geom.castshadow = 0
-        if self.shown is None or not np.array_equal(self.shown, model.hfield_data):
-            paint(model, self.baseline)
+        size_z = model.hfield_size[model.hfield("soil").id, 2]
+        if self.scale != size_z or not np.array_equal(self.shown, model.hfield_data):
+            paint(model, 0.0)
             mj.mjr_uploadHField(model, context, model.hfield("soil").id)
             texture = model.mat_texid[model.mat("soil").id, mj.mjtTextureRole.mjTEXROLE_RGB]
             mj.mjr_uploadTexture(model, context, texture)
             self.shown = model.hfield_data.copy()
+            self.scale = size_z
+        if self.world.particles.size:
+            identity = np.eye(3).ravel()
+            colour = np.array(_LOAD_RGBA, np.float32)
+            for packet in self.world.particles:
+                radius = np.cbrt(3 * packet[3] / (4 * np.pi * _LOOSE))
+                grain = scene.geoms[scene.ngeom]
+                mj.mjv_initGeom(
+                    grain,
+                    mj.mjtGeom.mjGEOM_SPHERE,
+                    np.full(3, radius),
+                    packet[:3],
+                    identity,
+                    colour,
+                )
+                grain.category, grain.castshadow = mj.mjtCatBit.mjCAT_DECOR, 0
+                scene.ngeom += 1
         carried = float(self.world.inventory[1])
         if carried <= 0 or scene.ngeom >= scene.maxgeom:
             return
@@ -289,8 +304,9 @@ class _Dig(_Cycle):
             mj.mjtFont.mjFONT_NORMAL,
             mj.mjtGridPos.mjGRID_TOPLEFT,
             viewport,
-            f"ZX120    {w.device}\nIn bucket\nDumped\nSpill\nExcavated",
-            f"{w.stage}\n{carried:,.0f} kg\n{dumped:,.0f} kg\n{spill:,.0f} kg\n{excavated:,.0f} kg",
+            f"ZX120    {w.device}\nIn bucket\nIn flight\nReleased\nSpill\nExcavated",
+            f"{w.stage}\n{carried:,.0f} kg\n{w.airborne:,.0f} kg\n{dumped:,.0f} kg"
+            f"\n{spill:,.0f} kg\n{excavated:,.0f} kg",
             context,
         )
         mj.mjr_overlay(
@@ -472,28 +488,35 @@ def _draw(viewer, window, scene, context, viewport):
     viewer.toolbar(window, viewport, context)
 
 
+def _scene(world):
+    packets = 15 * world.hz if getattr(world, "scene", None) == "dig" else 0
+    return mj.MjvScene(world.model, maxgeom=world.model.ngeom + 100 + packets)
+
+
 class Offscreen:
     """Render the interactive view and readouts of the current state from a hidden window."""
 
     def __init__(self, world, width=1280, height=800):
         if not glfw.init():
             raise RuntimeError("Could not initialise GLFW")
-        glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
-        self.window = glfw.create_window(width, height, "HMA World", None, None)
-        if not self.window:
-            glfw.terminate()
-            raise RuntimeError("Could not create a hidden OpenGL window")
-        self.context = None
+        self.window = self.context = None
         try:
+            glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
+            self.window = glfw.create_window(width, height, "HMA World", None, None)
+            if not self.window:
+                raise RuntimeError("Could not create a hidden OpenGL window")
             glfw.make_context_current(self.window)
             self.viewer = _viewer(world)
-            self.scene = mj.MjvScene(world.model, maxgeom=world.model.ngeom + 100)
+            self.scene = _scene(world)
             self.context = mj.MjrContext(world.model, mj.mjtFontScale.mjFONTSCALE_100)
             mj.mjr_resizeOffscreen(width, height, self.context)
             mj.mjr_setBuffer(mj.mjtFramebuffer.mjFB_OFFSCREEN, self.context)
             self.viewport = mj.MjrRect(0, 0, width, height)
         except Exception:
-            self.close()
+            if self.window:
+                self.close()
+            else:
+                glfw.terminate()
             raise
 
     def frame(self) -> np.ndarray:
@@ -535,7 +558,7 @@ def run(world) -> None:
         glfw.set_mouse_button_callback(window, viewer.mouse)
         glfw.set_cursor_pos_callback(window, viewer.move)
         glfw.set_scroll_callback(window, viewer.scroll)
-        scene = mj.MjvScene(world.model, maxgeom=world.model.ngeom + 100)
+        scene = _scene(world)
         context = mj.MjrContext(world.model, mj.mjtFontScale.mjFONTSCALE_100)
         try:
             while not glfw.window_should_close(window):

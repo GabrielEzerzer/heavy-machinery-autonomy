@@ -57,6 +57,14 @@ Use one assumed dry material. Start with a loaded plate, a track and a straight 
 
 Compare 256 and 512 Hz and 100 and 50 mm cells. Flag lost events, changes above 10% in total cut mass or positive work, and shifts above 20% in peak resistance. Report failures alongside results. Display the actual surface used for contact and verify it after a cut and reset. Measure throughput again with soil, including observation, reset and update costs. As a planning budget, allow one hour per million decisions at 32 decisions per simulated second on the local 8 GB GPU. Report shortfalls. This scripted test cannot establish skill acquisition, soil accuracy or a safe load.
 
+## Contact and observation checks before learning
+
+Start with the motion a viewer can see. Reconstruct the steel and ground independently from the recorded poses, mesh vertices and soil columns. For each pass, measure the tooth direction and velocity at entry, and the depth of the underside against the current surface. Repeat the old nearly vertical approach with the same power limits. A loaded underside must resist motion even when the cutting edge sweeps no cells. In the draw, aim the teeth into the cut and require forward motion along them. Flag entry misalignment above 35° or a centre wear strip more than 50 mm inside uncut ground. These are numerical screens for this model.
+
+Check contact from below, behind and both sides, a clear tool, and a track meeting a steep face in both directions. Compare the trench crossing with identical commands on restored ground. Check slope relaxation against a stable incline and a steep pile. Count mass on the ground, in the bucket and in flight once each. Require time between release and landing, and test the force from accelerating a retained load separately from its weight.
+
+Give the pressure controller identical measurement histories under different hidden forces. It must issue identical requests until an observable changes. Repeat the two-pass checks, timestep and grid comparisons, independent resets and throughput measurements above. Investigate discrepancies at individual events as well as over the whole run. Preserve failed controls. Physical calibration requires independent measurements.
+
 ## Evidence
 
 Set tolerances and intervention rules before evaluation. Score unseen sites for completion without assistance, false finishes, stops, collisions, time, energy and spillage. Measure untouched material and excess excavation separately so they cannot cancel. Preserve revisions, configurations, seeds, checkpoints, per-run measurements and replays.

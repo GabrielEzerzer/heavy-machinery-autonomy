@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from hma.world.surface import add_surface, heights, paint, update_surface
-from hma.world.viewer import _Dig, _viewer
+from hma.world.viewer import Offscreen, _Dig, _viewer
 
 _XML = """
 <mujoco>
@@ -34,6 +34,8 @@ class _World:
         self.device = "Replay"
         self.stage = "Dig"
         self.inventory = np.array([1234.0, 0, 35, 1199])
+        self.particles = np.empty((0, 4))
+        self.airborne = 0.0
         self.loads = np.array([61200.0, 58900])
         self.tool_force, self.shaft = 14300.0, 41250.0
         self.finished = False
@@ -100,7 +102,7 @@ def test_surface_rejects_bad_input_and_clips_range():
     height = np.zeros((200, 200))
     height[0, 0], height[-1, -1] = 5, -5
     update_surface(model, height)
-    assert heights(model)[0, 0] == pytest.approx(2)
+    assert heights(model)[0, 0] == pytest.approx(5)
     assert heights(model)[-1, -1] == pytest.approx(-2)
 
 
@@ -159,12 +161,31 @@ def test_dig_view_uploads_changed_soil_and_draws_measured_load_only(monkeypatch)
     load = scene.geoms[count]
     assert load.type == mj.mjtGeom.mjGEOM_ELLIPSOID
     assert np.linalg.norm(load.pos - world.data.body("bucket").xpos) < 0.8
-    assert view.baseline == pytest.approx(np.zeros((200, 200)))
-
-    world.data.time = 0
-    view.decorate(_scene(view), None)
-    assert view.baseline == pytest.approx(height, abs=1e-6)
+    texture = world.model.tex_data.copy()
+    world.model.tex_data[:] = 0
+    world.inventory[1] = 0
+    world.particles = np.array([[1.0, 2.0, 3.0, 1.0]])
+    scene = _scene(view)
+    _Dig(world).decorate(scene, None)
+    np.testing.assert_array_equal(world.model.tex_data, texture)
+    assert scene.ngeom == count + 1
+    assert scene.geoms[count].pos == pytest.approx([1.0, 2.0, 3.0])
     assert len(uploads) == 6
+
+
+def test_offscreen_failure_terminates_glfw(monkeypatch):
+    calls = []
+    monkeypatch.setattr(glfw, "init", lambda: True)
+    monkeypatch.setattr(glfw, "terminate", lambda: calls.append("closed"))
+    monkeypatch.setattr(glfw, "window_hint", lambda *_: None)
+
+    def fail(*args):
+        raise TypeError("Invalid width")
+
+    monkeypatch.setattr(glfw, "create_window", fail)
+    with pytest.raises(TypeError, match="Invalid width"):
+        Offscreen(None)
+    assert calls == ["closed"]
 
 
 def test_dig_readout_pauses_at_finish_and_resets_like_a_cycle(monkeypatch):
@@ -177,7 +198,7 @@ def test_dig_readout_pauses_at_finish_and_resets_like_a_cycle(monkeypatch):
     view.toolbar(None, None, None)
     labels, values = overlays[0]
     assert labels.splitlines()[0] == "ZX120    Replay"
-    assert values.splitlines() == ["Dig", "312 kg", "1,199 kg", "35 kg", "1,234 kg"]
+    assert values.splitlines() == ["Dig", "312 kg", "0 kg", "1,199 kg", "35 kg", "1,234 kg"]
     assert overlays[1][1].splitlines() == ["61.2 / 58.9 kN", "14.3 kN", "41.2 kW"]
     view.command(glfw.KEY_F1)
     view.toolbar(None, None, None)
