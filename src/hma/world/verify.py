@@ -50,10 +50,11 @@ def _pass(w, number, failures):
             failures.append(f"Backward draw at frame {w.index}")
         for name in ("bucket_runner_2", "bucket_shell", "bucket_cheek_1", "bucket_cheek_2"):
             nearest, depth, fraction = _overlap(w, name)
-            peak = steel.setdefault(name, {"nearest_m": 0.0, "depth_m": 0.0, "frame": None})
-            peak["nearest_m"] = max(peak["nearest_m"], nearest)
+            peak = steel.setdefault(name, {"nearest_m": 0.0, "depth_m": 0.0})
+            if nearest > peak["nearest_m"]:
+                peak.update(nearest_m=nearest, nearest_frame=w.index)
             if depth > peak["depth_m"]:
-                peak.update(depth_m=depth, frame=w.index, vertex_fraction_over_50mm=fraction)
+                peak.update(depth_m=depth, depth_frame=w.index, vertex_fraction_over_50mm=fraction)
     if entry is None or entry > 35:
         failures.append(f"Pass {number} missing or misaligned entry")
     if steel["bucket_runner_2"]["nearest_m"] > 0.05:
@@ -63,11 +64,23 @@ def _pass(w, number, failures):
     start_pile = w.earthwork()["delivered_kg"]
     peak_air = 0.0
     while w.index < w._stages.index(f"Retract {number}"):
+        previous_release = w.inventory[3]
         w.step()
         peak_air = max(peak_air, w.airborne)
+        new_mass = w.inventory[3] - previous_release
+        if new_mass > 0:
+            if tip[1] <= 2:
+                failures.append(f"Missing swing to receiving area at frame {w.index}")
+            close = np.linalg.norm(w.particles[:, :3] - tip, axis=1) < 0.6
+            if w.particles[close, 3].sum() + 1e-6 < new_mass:
+                failures.append(f"Release away from bucket at frame {w.index}")
         if w.stage.startswith("Swing") and abs(w.inventory[1] - held) > 0.1:
             failures.append(f"Load changed in swing at frame {w.index}")
         if w.airborne > 0:
+            x, y, z = w.particles[:, :3].T
+            i, j = np.floor((np.array([x, y]) + 10) / w._dx).astype(int).clip(0, len(w.height) - 1)
+            if np.any(z < w.height[i, j] - w._dx):
+                failures.append(f"Airborne material underground at frame {w.index}")
             pile = w.earthwork()["delivered_kg"] - start_pile
             emitted = w.inventory[3] - start_release
             if abs(pile + w.airborne - emitted) > max(0.1, 0.001 * emitted):
@@ -75,6 +88,8 @@ def _pass(w, number, failures):
     after = w.earthwork()
     landed = after["delivered_kg"] - before["delivered_kg"]
     released = after["released_kg"] - before["released_kg"]
+    if w.soil.adhesion == 0 and abs(landed - held) > max(0.1, 0.001 * held):
+        failures.append(f"Pass {number} did not empty into the receiving area")
     if min(held - before["carried_kg"], peak_air, landed) <= 0.1 or w.airborne > 0.1:
         failures.append(f"Pass {number} missing pickup, flight or landing")
     if abs(landed - released) > max(0.1, 0.001 * released):
@@ -99,13 +114,20 @@ def verify(path):
     support = w.loads.sum() / weight
     if abs(support - 1) > 0.01:
         failures.append("Settled loads differ from machine weight by more than 1%")
+    if np.any(w._frames[FPS:, -8:-6] <= 0):
+        failures.append("Missing track support after settling")
     passes = [_pass(w, i, failures) for i in (1, 2)]
     w.step(w._stages.index("Drive") - w.index)
     parked = w.data.qpos[:2].copy()
     before = w.earthwork()
     drive = w._frames[w.index :]
-    if np.any(drive[:, -8:-6] <= 0):
-        failures.append("Unloaded track during drive")
+    velocity = drive[:, w.model.nq : w.model.nq + 3]
+    distance = np.cumsum((velocity[1:] + velocity[:-1]) / (2 * FPS), axis=0)
+    if np.max(np.abs(drive[1:, :3] - drive[0, :3] - distance)) > 0.05:
+        failures.append("Drive displacement disagrees with recorded velocity")
+    brake = w._stages.index("Brake")
+    if w._frames[brake, 0] - parked[0] < 7:
+        failures.append("Insufficient progress before braking")
     w.step(len(w.commands) - w.index)
     final = w.earthwork()
     if w.data.qpos[0] - parked[0] <= 7.5 or np.linalg.norm(w.data.qvel[:3]) > 0.01:

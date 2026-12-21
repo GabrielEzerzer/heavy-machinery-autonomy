@@ -30,9 +30,11 @@ python -m hma.world.verify ../candidate.npz --reference ../fine.npz
 python -m hma.world.verify ../candidate.npz --reference ../accepted.npz
 ```
 
-The verifier reads every mass update, checks support and follows the teeth through both entries. It samples the runner, shell and cheeks against the recorded bed, checks both carries, looks for material in flight, measures both deposits and checks the drive and stop. A nonzero exit indicates a failed check or an invalid input. A change over 10% in either carry or the total cut requires investigation. Compare an intentional change against the finer run before accepting a new baseline. Never overwrite the failing evidence to obtain a pass.
+The verifier reads every mass update and checks both tracks remain loaded after settling. It follows the teeth through both entries and samples the runner, shell and cheeks against the recorded bed. For this script it checks that the bucket reaches the receiving side, each release has enough airborne mass within 600 mm of the lip and no airborne packet lies more than one cell width underground during the dump. A nonadhesive load must empty. Sticky material can leave residue. The machine must advance 7 m before braking, cover more than 7.5 m in total and stop. Displacement must agree with integrated replay velocity within 50 mm per axis throughout travel.
 
-When `inspect_wall` is true, inspect the reported frame and nearby frames at quarter speed. Compare nearest-column and interpolated depths. The fraction counts mesh vertices at the peak interpolated depth, without weighting by area. At a sharp edge, an isolated vertex can lie below a high neighbour. Check whether a steel face crosses intact material without moving it or meeting resistance. A warning needs a recorded explanation or a fix.
+A nonzero exit indicates a failed check or an invalid input. A change over 10% in either carry or the total cut requires investigation. Compare an intentional change against the finer run before accepting a new baseline. Never overwrite the failing evidence to obtain a pass.
+
+When `inspect_wall` is true, inspect the reported frames and nearby frames at quarter speed. Compare the nearest-column peak at `nearest_frame` with the interpolated peak at `depth_frame`. The fraction counts mesh vertices at the peak interpolated depth, without weighting by area. At a sharp edge, an isolated vertex can lie below a high neighbour. Check whether a steel face crosses intact material without moving it or meeting resistance. A warning needs a recorded explanation or a fix.
 
 ## Independent review
 
