@@ -65,6 +65,14 @@ Check contact from below, behind and both sides, a clear tool, and a track meeti
 
 Give the pressure controller identical measurement histories under different hidden forces. It must issue identical requests until an observable changes. Repeat the two-pass checks, timestep and grid comparisons, independent resets and throughput measurements above. Investigate discrepancies at individual events as well as over the whole run. Preserve failed controls. Physical calibration requires independent measurements.
 
+## Reliability on a uniform bed
+
+Keep the machine fixed. Compare parked, locked and coasting tracks under load and on a grade. Separate belt travel, rotation of the base and translation of the contact patch. A compliant track can deflect before sliding. Test release and reversal, check for persistent creep below the friction limit and require slip above it. Repeat the two passes with and without soil ahead.
+
+On the reference sand compare 100, 50 and 25 mm cells and 256, 512 and 1,024 Hz. Vary one at a time, then check the fine pair. Include translated and rotated cuts, retracing and a deeper second pass. Flag changes above 10% in either nonzero scoop against the finer result, in addition to the total mass, work and resistance checks above. Investigate individual events and publish failures. Choose a working resolution on evidence from the two finer settings.
+
+Test a submerged back and both cheeks pushing material, breakout, repeated loading and contact with a compacted patch. Account for the cost of raising a berm. Check mass, momentum and energy separately through pickup, carry, spill, flight and impact. Report missing terms. Compare uniform beds of loose and dense sand, gravel, cohesive soil and clay with the reference sand. Treat these as sensitivity tests until measured. Keep one material per run. Repeat CPU and CUDA comparisons, independent resets and the end-to-end simulation timing with the same sample network workload. No policy controls the machine in these checks.
+
 ## Evidence
 
 Set tolerances and intervention rules before evaluation. Score unseen sites for completion without assistance, false finishes, stops, collisions, time, energy and spillage. Measure untouched material and excess excavation separately so they cannot cancel. Preserve revisions, configurations, seeds, checkpoints, per-run measurements and replays.
