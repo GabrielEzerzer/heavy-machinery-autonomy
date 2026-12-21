@@ -202,6 +202,85 @@ def test_short_cut_ending_at_drop_pays_for_lift(device):
     assert work >= 20.185
 
 
+@pytest.mark.parametrize(
+    ("dx", "depth", "expected"),
+    [(0.025, 0.05, 1.625), (0.025, 0.1, 3.25), (0.05, 0.1, 3.0), (0.1, 0.1, 3.0)],
+)
+def test_offset_retrace_pays_for_new_edge(device, dx, depth, expected):
+    bed = Bed(device, dx=dx, dt=1 / 256)
+    for x in np.linspace(1.25, 0, 321):
+        bed.step(x, -depth, pitch=125, velocity=(-1, 0, 0))
+    before = bed.check_mass()[0, 1]
+    bed.step(0, 1, pitch=125)
+    bed.step(1.25, 1, pitch=125, side=0.02)
+    bed.step(1.25, -depth, pitch=125, side=0.02)
+    angle = np.radians(125)
+    rise = 0.68 * np.sin(angle) + 0.4 * np.cos(angle) - depth / 2
+    work = 0.0
+    for x in np.linspace(1.25, 0.25, 257)[1:]:
+        bed.step(x, -depth, pitch=125, side=0.02, velocity=(-1, 0, 0))
+        work += float(bed.f.numpy()[0, 1, 3]) / 256
+        captured = bed.tool.inventory.numpy()[0, 1] - before
+        assert work >= captured * 9.81 * rise - 1e-5
+    assert bed.check_mass()[0, 1] - before == pytest.approx(expected, abs=1e-4)
+
+
+def test_cut_work_includes_narrow_ridge(device):
+    bed = Bed(device, dx=0.025, dt=1 / 256)
+    ridge = -np.minimum(0.06, 0.014 * np.abs(np.arange(800) - 403))
+    bed.h.assign(np.broadcast_to(ridge, bed.h.shape).astype(np.float32))
+    bed.step(0.25, -0.006, pitch=121, side=0.0125)
+    work = 0.0
+    for x in np.linspace(0.25, 0, 129)[1:]:
+        bed.step(x, -0.006, pitch=121, side=0.0125, velocity=(-0.5, 0, 0))
+        work += float(bed.f.numpy()[0, 1, 3]) * 0.5 / 256
+    bed.tool.check()
+    captured = bed.tool.inventory.numpy()[0, 1]
+    assert captured == pytest.approx(0.06, abs=1e-5)
+    angle = np.radians(121)
+    rise = 0.68 * np.sin(angle) + 0.4 * np.cos(angle) - 0.003
+    assert work >= captured * 9.81 * rise - 1e-5
+
+
+def test_reverse_scrape_pays_for_spill_before_launch(device):
+    bed = Bed(device, dx=0.05, dt=1 / 512)
+    bed.step(0, -0.005, pitch=90)
+    work = 0.0
+    for step in range(1, 513):
+        bed.step(step * 0.0125 / 512, -0.005, pitch=90, velocity=(0.0125, 0, 0))
+        force = -float(bed.f.numpy()[0, 1, 3])
+        assert 0 < force < 12
+        work += force * 0.0125 / 512
+        spill = bed.tool.inventory.numpy()[0, 2]
+        assert work >= spill * 9.81 * (0.16 - 0.0025) - 1e-5
+    assert bed.check_mass()[0, 2] == pytest.approx(0.085, abs=1e-5)
+
+
+def test_compacted_cut_charges_retained_and_overflow_at_their_own_heights(device):
+    bed = Bed(device, count=3, dx=0.025)
+    bed.h.fill_(-0.05)
+    bed.c.fill_(0.05)
+    initial = np.array([0.0, 719.0, 720.0])
+    inventory = np.zeros((3, 4))
+    inventory[:, :2] = initial[:, None]
+    bed.tool.inventory.assign(inventory)
+    bed.step(0.025, -0.10, pitch=125)
+    bed.step(0, -0.10, pitch=125, velocity=(-1, 0, 0))
+    bed.tool.check()
+    cut = 0.025 * 0.85 * 0.05 * 1600 * 2 / 1.95
+    kept = np.minimum(cut, 720 - initial)
+    spill = cut - kept
+    np.testing.assert_allclose(bed.tool.inventory.numpy()[:, 1], initial + kept, atol=1e-5)
+    np.testing.assert_allclose(bed.tool.inventory.numpy()[:, 2], spill, atol=1e-5)
+    pressure = 0.025 * 3 * 1600 * 9.81 * 2 / 1.95 + (15696 + 0.025 * 1.5e6) * 0.05 / 1.95
+    passive = 0.025 * 0.85 * 0.05 * pressure
+    angle = np.radians(125)
+    load_z = 0.68 * np.sin(angle) + 0.4 * np.cos(angle) - 0.025
+    spill_z = 0.16 * np.sin(angle) + 0.05 * np.cos(angle) - 0.025
+    work = bed.f.numpy()[:, 1, 3] * 0.025
+    np.testing.assert_allclose(work - passive, 9.81 * (kept * load_z + spill * spill_z), rtol=2e-5)
+
+
 def test_inverted_bucket_empties_through_open_face(device):
     bed = Bed(device)
     bed.step(3, -0.3)

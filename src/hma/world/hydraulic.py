@@ -7,7 +7,7 @@ import numpy as np
 
 from hma.world import chambers, pumps, transmission
 from hma.world.articulation import _VISCOUS_DAMPING, joint_torques
-from hma.world.drive import RADIUS, ROLLERS, SPEED
+from hma.world.drive import RADIUS, ROLLERS, SPEED, TRACTION
 
 COMPLIANCE = np.array([4, 10, 7, 4, 2, 2], dtype=float)[:, None] * 1e-12
 RATED = 65_000.0
@@ -15,8 +15,9 @@ RESPONSE = 0.012
 LOAD_FILTER = 0.025
 TRAVEL_GAIN = 12_000.0
 BRAKE_GAIN = 24_000.0
-BRAKE_FILTER = 0.15
-BRAKE_FRACTION = 0.99
+BRAKE_TIME = 0.07
+BRAKE_LIMIT = TRACTION * RADIUS
+BRAKE_REVERSE = BRAKE_GAIN * 0.03 / RADIUS
 LOAD_LIMIT = np.array([20_000, 80_000, 40_000, 12_000], dtype=float)
 INLET = np.array([105, 210, 210, 105, 105, 105])[:, None] / 60_000
 PORTS = ("pressure", "command", "request", "flow", "bypass", "return_flow", "relief", "makeup")
@@ -116,7 +117,7 @@ class Circuit:
         self._previous = speed.copy(), torque
 
     def request(self, model, data, target, left, right, *, observe=True):
-        """Carry a filtered fraction of measured brake torque only while opposing belt motion."""
+        """Integrate belt speed within the remaining torque capacity. Allow small spring recoil."""
         if observe:
             self._observe(model, data)
         effort = demands(
@@ -127,13 +128,12 @@ class Circuit:
                 self.brake[i] = 0
                 continue
             j = i + 4
-            measured = transmission._PORT_SCALE[j] @ self.sample["pressure"][j]
-            if measured * effort[j] < 0:
-                measured = 0
-            gain = self.dt / (BRAKE_FILTER + self.dt)
-            self.brake[i] += gain * (BRAKE_FRACTION * measured - self.brake[i])
-            if self.brake[i] * effort[j] >= 0:
-                effort[j] += self.brake[i]
+            damping = effort[j]
+            limit = max(0, BRAKE_LIMIT - abs(damping))
+            if self.brake[i] * damping < 0 and abs(damping) > BRAKE_REVERSE:
+                self.brake[i] = 0
+            effort[j] += self.brake[i]
+            self.brake[i] = np.clip(self.brake[i] + self.dt / BRAKE_TIME * damping, -limit, limit)
         return effort
 
     def apply(self, data, effort=None, *, command=None):

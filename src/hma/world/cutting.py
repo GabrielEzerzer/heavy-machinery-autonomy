@@ -57,11 +57,38 @@ def _sample(point: wp.vec3, dx: float, k: int):
     return point + scale * wp.vec3(float(k) - mid, float(row) - mid, 0.0)
 
 
+@wp.struct
+class _Advance:
+    start: wp.transform
+    direction: wp.vec3
+    work: float
+    reserved: wp.float64
+
+
+@wp.struct
+class _Lip:
+    span: wp.vec3
+    mouth: wp.vec3
+    load_z: float
+    spill_z: float
+
+
+@wp.struct
+class _Sweep:
+    cut: wp.float64
+    scoop: wp.float64
+    spill: wp.vec2d
+    extra: wp.vec2d
+    samples: int
+    coverage: float
+
+
 @wp.func
-def _leading_sample(direction: wp.vec3):
-    u = _SIDE - 1 if float(_SIDE) * direction[0] > direction[1] else 0
-    v = _SIDE - 1 if float(_SIDE) * direction[1] > -direction[0] else 0
-    return u * _SIDE + v
+def _rise(sweep: _Sweep, room: wp.float64, scale: wp.float64):
+    share = scale
+    if sweep.scoop * scale > room:
+        share = room / sweep.scoop
+    return scale * sweep.spill + share * sweep.extra
 
 
 @wp.func
@@ -77,10 +104,6 @@ def _resistance(
     edge: wp.vec3,
     span: wp.vec3,
     twist: wp.spatial_vector,
-    previous: wp.transform,
-    mouth: wp.vec3,
-    load_z: float,
-    room_per_second: float,
 ):
     n = height.shape[1]
     samples = 17
@@ -88,10 +111,6 @@ def _resistance(
     horizontal = wp.vec3(span[1], -span[0], 0.0)
     normal = wp.normalize(horizontal)
     projected_width = width * wp.length(horizontal)
-    old_edge = wp.transform_point(previous, _TIP)
-    old_span = wp.transform_vector(previous, wp.vec3(0.0, 1.0, 0.0))
-    lifting = wp.spatial_vector()
-    flux = wp.float32(0.0)
     force = wp.vec3()
     torque = wp.vec3()
     for k in range(samples):
@@ -101,19 +120,9 @@ def _resistance(
         speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
         across = wp.dot(speed, normal)
         direction = normal * wp.sign(across)
-        sweep = edge - old_edge + offset * (span - old_span)
-        filling = (
-            room_per_second > 0.0
-            and across * wp.dot(normal, mouth) > 0.0
-            and _entering(sweep, span, mouth)
-        )
         drag_axis = -normal * wp.clamp(across / 0.01, -1.0, 1.0)
-        for sample in range(3):
-            if sample == 0 and not filling:
-                continue
+        for sample in range(1, 3):
             ahead = point + (_TOOTH * (float(sample) - 0.5) / 2.0) * direction
-            if sample == 0:
-                ahead = point - 0.5 * sweep
             x = int(wp.floor((ahead[0] / dx + 0.5 * float(n)) * float(_SIDE)))
             y = int(wp.floor((ahead[1] / dx + 0.5 * float(n)) * float(_SIDE)))
             if x < 0 or x >= n * _SIDE or y < 0 or y >= n * _SIDE:
@@ -127,39 +136,18 @@ def _resistance(
             if top <= -2.0:
                 continue
             index = (x % _SIDE) * _SIDE + y % _SIDE
-            if sample == 0:
-                index = _leading_sample(direction)
-                centre = dx * wp.vec3(
-                    float(i) + 0.5 - 0.5 * float(n), float(j) + 0.5 - 0.5 * float(n), 0.0
-                )
-                probe = _sample(centre, dx, index)
-                lateral = wp.cross(probe - edge, normal)[2]
-                if wp.abs(lateral) >= 0.5 * _WIDTH * wp.length(horizontal):
-                    continue
-                if wp.dot(probe - (point - sweep), direction) < _TIE:
-                    continue
             surface = _surface(subcells[w, i, j, index], subcells[w, i, j, _SAMPLES], top)
             floor = wp.max(-2.0, point[2])
             depth = wp.max(0.0, surface - floor)
             strain = shortening / (top + 2.0)
             area = depth * projected_width
-            if sample > 0:
-                pressure = 0.5 * soil.passive_weight * (1.0 + strain) * depth
-                pressure += soil.passive_cohesion
-                pressure += strain * (soil.yield_pressure + 0.5 * soil.hardening * shortening)
-                drag = 0.5 * area * pressure * drag_axis
-                force += drag
-                torque += wp.cross(r, drag)
-            if filling:
-                kg_per_m = soil.density * (1.0 + strain) * area
-                lift = wp.max(0.0, load_z - 0.5 * (surface + floor))
-                reaction = -kg_per_m * _G * lift * direction
-                lifting += wp.spatial_vector(wp.cross(r, reaction), reaction)
-                flux += kg_per_m * wp.abs(across)
-                filling = False
-    if flux > room_per_second:
-        lifting *= room_per_second / flux
-    return wp.spatial_vector(torque, force) + lifting
+            pressure = 0.5 * soil.passive_weight * (1.0 + strain) * depth
+            pressure += soil.passive_cohesion
+            pressure += strain * (soil.yield_pressure + 0.5 * soil.hardening * shortening)
+            drag = 0.5 * area * pressure * drag_axis
+            force += drag
+            torque += wp.cross(r, drag)
+    return wp.spatial_vector(torque, force)
 
 
 @wp.func
@@ -172,9 +160,10 @@ def _sweep(
     dx: float,
     previous: wp.transform,
     edge: wp.vec3,
-    span: wp.vec3,
-    mouth: wp.vec3,
+    lip: _Lip,
+    commit: bool,
 ):
+    span = lip.span
     old_edge = wp.transform_point(previous, _TIP)
     old_span = wp.transform_vector(previous, wp.vec3(0.0, 1.0, 0.0))
     n = height.shape[1]
@@ -184,8 +173,9 @@ def _sweep(
     hi = wp.max(old_edge + wp.abs(before), edge + wp.abs(after))
     first = wp.max(wp.vec3(), lo / dx + wp.vec3(0.5 * float(n)))
     last = wp.min(wp.vec3(float(n)), hi / dx + wp.vec3(0.5 * float(n) + 1.0))
-    removed = wp.float64(0.0)
-    captured = wp.float64(0.0)
+    result = _Sweep()
+    reach = wp.float32(0.0)
+    last_sample = wp.float32(0.0)
     for i in range(int(first[0]), int(last[0])):
         x = (float(i) + 0.5 - 0.5 * float(n)) * dx
         for j in range(int(first[1]), int(last[1])):
@@ -206,14 +196,15 @@ def _sweep(
             depth = wp.float64(0.0)
             scoop = wp.float64(0.0)
             total = wp.float64(0.0)
+            spill = wp.vec2d()
+            extra = wp.vec2d()
             for k in range(subcells.shape[3] - 1):
                 local = subcells[w, i, j, k]
                 if top != mean:
                     local = _surface(local, mean, top)
-                    subcells[w, i, j, k] = local
+                    if commit:
+                        subcells[w, i, j, k] = local
                 total += wp.float64(local)
-                if local <= lo[2]:
-                    continue
                 sample = _sample(point, dx, k)
                 start = wp.cross(sample - old_edge, old_span)[2]
                 end = wp.cross(sample - edge, span)[2]
@@ -227,28 +218,43 @@ def _sweep(
                 offset = wp.dot(sample - centre, horizontal) / norm
                 if offset < -0.5 * _WIDTH - _TIE or offset >= 0.5 * _WIDTH - _TIE:
                     continue
+                result.samples += 1
+                last_sample = wp.max(last_sample, t)
                 floor = wp.max(-2.0, centre[2] + offset * across[2])
+                if top - floor > _TIE:
+                    reach = wp.max(reach, t)
                 if local <= floor:
                     continue
-                subcells[w, i, j, k] = floor
+                if commit:
+                    subcells[w, i, j, k] = floor
                 delta = wp.float64(local) - wp.float64(floor)
                 depth += delta
+                source = 0.5 * (local + floor)
+                rise = wp.max(0.0, lip.spill_z - source)
+                moment = wp.vec2d(delta, delta * wp.float64(offset))
+                spill += moment * wp.float64(rise)
                 sweep = edge - old_edge + offset * (span - old_span)
-                if _entering(sweep, across, mouth):
+                if _entering(sweep, across, lip.mouth):
                     scoop += delta
-            subcells[w, i, j, _SAMPLES] = top
+                    extra += moment * wp.float64(wp.max(0.0, lip.load_z - source) - rise)
+            if commit:
+                subcells[w, i, j, _SAMPLES] = top
             if depth == wp.float64(0.0):
                 continue
             level = wp.clamp(float((total - depth) / wp.float64(_SAMPLES)), -2.0, top)
             left = shortening * ((level + 2.0) / (top + 2.0))
-            height[w, i, j] = level
-            subcells[w, i, j, _SAMPLES] = level
-            compaction[w, i, j] = left
+            if commit:
+                height[w, i, j] = level
+                subcells[w, i, j, _SAMPLES] = level
+                compaction[w, i, j] = left
             amount = wp.float64(top) - wp.float64(level)
             amount += wp.float64(shortening) - wp.float64(left)
-            removed += amount
-            captured += amount * (scoop / depth)
-    return removed, captured
+            result.cut += amount
+            result.scoop += amount * (scoop / depth)
+            result.spill += spill * (amount / depth)
+            result.extra += extra * (amount / depth)
+    result.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (last_sample - reach))
+    return result
 
 
 @wp.kernel
@@ -261,6 +267,7 @@ def _cut(
     wrench: wp.array2d(dtype=wp.spatial_vector),
     inventory: wp.array2d(dtype=wp.float64),
     previous: wp.array(dtype=wp.transform),
+    advance: wp.array(dtype=_Advance),
     dx: float,
     dt: float,
     kg_per_m: wp.float64,
@@ -297,30 +304,103 @@ def _cut(
         slide -= slope * soil.hold_force * area_fraction / mass
     room = wp.float64(soil.capacity) - carried
     has_previous = wp.length_sq(wp.transform_get_rotation(previous[w])) > 0.0
-    rate = float(room) / dt if has_previous and slide <= 0.0 else 0.0
+    cutter = wp.transform_point(bucket, wp.vec3(-0.05, 0.0, 1.07))
     contact = _resistance(
-        height,
-        compaction,
-        subcells,
-        soil,
-        state.error,
-        w,
-        dx,
-        origin,
-        edge,
-        span,
-        twist,
-        previous[w],
-        mouth,
-        origin[2] + centre[2],
-        rate,
+        height, compaction, subcells, soil, state.error, w, dx, origin, edge, span, twist
     )
     cut = wp.float64(0.0)
     scoop = wp.float64(0.0)
     if has_previous:
-        cut, scoop = _sweep(
-            height, compaction, subcells, state.error, w, dx, previous[w], edge, span, mouth
-        )
+        lip = _Lip()
+        lip.span = span
+        lip.mouth = mouth
+        lip.load_z = origin[2] + centre[2]
+        lip.spill_z = cutter[2]
+        available = room / kg_per_m if slide <= 0.0 else wp.float64(0.0)
+        old_edge = wp.transform_point(previous[w], _TIP)
+        travel = edge - old_edge
+        horizontal = wp.vec3(span[1], -span[0], 0.0)
+        normal = wp.normalize(horizontal)
+        direction = wp.sign(wp.dot(normal, travel)) * normal
+        speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), edge - origin)
+        step = wp.dot(speed, direction) * dt
+        moving = step > 0.0 and wp.dot(travel, direction) > 0.0
+        path = wp.normalize(travel)
+        prior = advance[w]
+        start = previous[w]
+        credit = wp.float32(0.0)
+        reserved = wp.float64(0.0)
+        if (
+            moving
+            and wp.dot(prior.direction, path) > 0.99
+            and wp.dot(prior.direction, direction) > 0.0
+            and wp.length(travel) < dx
+        ):
+            start = prior.start
+            credit = prior.work
+            reserved = wp.min(prior.reserved, available)
+        actual = _sweep(height, compaction, subcells, state.error, w, dx, start, edge, lip, False)
+        rise = _rise(actual, available, wp.float64(1.0))
+        cost = float(kg_per_m * rise[0]) * _G
+        forecast = wp.float32(0.0)
+        offset = wp.float32(0.0)
+        area = _WIDTH * wp.length(horizontal) * step
+        if moving and step <= dx + _TIE:
+            ahead = old_edge + dx * direction
+            strip = _sweep(
+                height, compaction, subcells, state.error, w, dx, previous[w], ahead, lip, False
+            )
+            if strip.samples > 0:
+                sampled = float(strip.samples) * dx * dx * strip.coverage / float(_SAMPLES)
+                scale = wp.float64(area / sampled)
+                space = available if _entering(travel, span, mouth) else wp.float64(0.0)
+                reserved = wp.min(space, reserved)
+                prediction = _rise(strip, space - reserved, scale)
+                reserved = wp.min(space, reserved + strip.scoop * scale)
+                if prediction[0] > wp.float64(0.0):
+                    forecast = float(kg_per_m * prediction[0]) * _G
+                    offset = float(prediction[1] / prediction[0])
+        passive = wp.max(0.0, -wp.dot(contact, twist) * dt)
+        due = wp.max(0.0, cost - credit - passive)
+        charge = wp.max(forecast, due)
+        if due > forecast:
+            offset = float(rise[1] / rise[0])
+            pending = wp.length(edge - wp.transform_point(start, _TIP))
+            if moving and pending < dx - _TIE:
+                uniform = cost * area * float(_SAMPLES) / (float(actual.samples) * dx * dx)
+                charge = wp.min(due, wp.max(forecast, uniform))
+                if due - charge < 1e-5 * due:
+                    charge = due
+        advance[w] = _Advance()
+        if charge < due:
+            advance[w].start = start
+        else:
+            if actual.cut > wp.float64(0.0):
+                _sweep(height, compaction, subcells, state.error, w, dx, start, edge, lip, True)
+                cut = actual.cut
+                scoop = actual.scoop
+            credit -= cost
+            advance[w].start = bucket
+        if moving and charge > 0.0:
+            advance[w].direction = path
+            advance[w].work = wp.clamp(credit + charge, 0.0, charge * dx / step)
+            advance[w].reserved = wp.max(wp.float64(0.0), reserved - scoop)
+        if charge > 0.0:
+            r = edge + offset * span - origin
+            axis = wp.cross(span, normal)
+            turn = wp.dot(wp.spatial_top(twist), axis) * dt
+            distance = wp.dot(speed, normal) * dt + offset * turn
+            if distance == 0.0 and turn == 0.0:
+                distance = wp.dot(travel, normal)
+                old_span = wp.transform_vector(previous[w], wp.vec3(0.0, 1.0, 0.0))
+                turn = wp.dot(span - old_span, normal)
+                distance += offset * turn
+            variance = wp.max(0.0, 0.25 * _WIDTH * _WIDTH - offset * offset) / 3.0
+            norm = distance * distance + variance * turn * turn
+            if norm > 0.0:
+                lift = (-charge / norm) * normal
+                moment = wp.cross(r, lift) * distance + wp.cross(span, lift) * (variance * turn)
+                contact += wp.spatial_vector(moment, lift * distance)
     previous[w] = bucket
     dumped = wp.float64(0.0)
     if slide > 0.0:
@@ -343,7 +423,6 @@ def _cut(
     spill = cut * kg_per_m - captured
     carried += captured - dumped
     if spill > wp.float64(0.0):
-        cutter = wp.transform_point(bucket, wp.vec3(-0.05, 0.0, 1.07))
         for lane in range(2):
             outward = (float(lane) * 2.0 - 1.0) * span
             point = cutter + 0.485 * outward
@@ -402,12 +481,14 @@ def _reset(
     mask: wp.array(dtype=wp.bool),
     inventory: wp.array2d(dtype=wp.float64),
     previous: wp.array(dtype=wp.transform),
+    advance: wp.array(dtype=_Advance),
 ):
     w = wp.tid()
     if mask[w]:
         for i in range(4):
             inventory[w, i] = wp.float64(0.0)
         previous[w] = wp.transform(wp.vec3(), wp.quat(0.0, 0.0, 0.0, 0.0))
+        advance[w] = _Advance()
 
 
 class Cutting:
@@ -435,6 +516,7 @@ class Cutting:
         self.device = wp.get_device(device)
         self.inventory = wp.zeros((count, 4), dtype=wp.float64, device=self.device)
         self._previous = wp.zeros(count, dtype=wp.transform, device=self.device)
+        self._advance = wp.zeros(count, dtype=_Advance, device=self.device)
         n = round(20 / dx)
         self._subcells = wp.zeros((count, n, n, _SAMPLES + 1), dtype=float, device=self.device)
 
@@ -460,6 +542,7 @@ class Cutting:
                 wrench,
                 self.inventory,
                 self._previous,
+                self._advance,
                 self.dx,
                 self.dt,
                 self._kg_per_m,
@@ -500,7 +583,10 @@ class Cutting:
             _clear_subcells, self._subcells.shape, [selected, self._subcells], device=self.device
         )
         wp.launch(
-            _reset, self.count, [selected, self.inventory, self._previous], device=self.device
+            _reset,
+            self.count,
+            [selected, self.inventory, self._previous, self._advance],
+            device=self.device,
         )
         packets = self.particles.shape[:2]
         wp.launch(flight.clear, packets, [selected, self._flight], device=self.device)
