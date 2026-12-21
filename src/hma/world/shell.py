@@ -8,7 +8,7 @@ import warp as wp
 
 from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world.cutting import _TOOTH
-from hma.world.footprint import _DAMPING, _DEPTH, _STIFFNESS
+from hma.world.footprint import _DAMPING, _DEPTH, _FRICTION, _STIFFNESS
 
 
 def _triangles(model):
@@ -111,12 +111,13 @@ def _contact(
         work = wp.min(load, down * _STIFFNESS * remaining) * dz
         stored[w, k] = wp.clamp(energy - work, 0.0, capacity)
         horizontal = wp.vec3(speed[0], speed[1], 0.0)
+        shear = (0.5 * _FRICTION * load / wp.max(0.05, wp.length(horizontal))) * horizontal
         if tooth:
             horizontal -= wp.max(0.0, wp.dot(horizontal, forward)) * forward
         direction = horizontal / wp.max(0.01, wp.length(horizontal))
         leading = wp.max(0.0, wp.dot(area, direction))
         drag = wp.min(pressure, _DAMPING * wp.length(horizontal)) * leading
-        force = wp.vec3(0.0, 0.0, load) - drag * direction
+        force = wp.vec3(0.0, 0.0, load) - drag * direction - shear
         total += wp.spatial_vector(wp.cross(r, force), force)
     partial[w, lane] = total
 

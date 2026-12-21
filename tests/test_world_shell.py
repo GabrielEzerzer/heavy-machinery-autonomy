@@ -69,6 +69,11 @@ def test_resting_runner_props_machine_with_lip_clear(grid):
     assert 2 * TUMBLER * s > 0.05
     assert data.site("bucket_tip").xpos[2] > 0.5
     assert not bed.shell.stored.numpy().any()
+    for speed in (-0.05, 0.05):
+        bed.v.numpy()[0, 1, 4] = speed
+        bed.apply()
+        lateral = bed.f.numpy()[0, 1, 4]
+        assert 0.28 < -np.sign(speed) * lateral / load < 0.4
 
 
 def test_leading_steel_resists_sideways_backwards_down_and_rotation(grid):

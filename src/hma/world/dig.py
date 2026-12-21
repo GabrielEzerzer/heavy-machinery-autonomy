@@ -66,9 +66,9 @@ def schedule(*, legacy=False):
     move("Stow", 4, _target(65 if legacy else 85, 2.4, 2.4, 167))
     travel = start[:4]
     move("Drive", 1, travel, 0.75)
-    move("Cross cut" if legacy else "Along cut", 9.5 if legacy else 10, travel, 0.75)
+    move("Cross cut" if legacy else "Along cut", 9.5, travel, 0.75)
     move("Brake", 1, travel)
-    move("Hold", 1.5, travel)
+    move("Hold", 1.5 if legacy else 2, travel)
     return np.vstack(rows), stages
 
 
