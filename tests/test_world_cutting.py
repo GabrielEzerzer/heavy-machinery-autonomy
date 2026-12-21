@@ -270,7 +270,9 @@ def test_fill_overflow_curl_weight_and_dump(device):
         bed.step(x, -0.25, velocity=(-1, 0, 0))
     np.testing.assert_allclose(bed.check_mass()[0], [1020, 720, 300, 0], atol=0.001)
     passive = 0.5 * 0.85 * 3 * 1600 * 9.81 * 0.25**2
-    assert bed.f.numpy()[0, 1, 3] == pytest.approx(passive, rel=5e-6)
+    extra = bed.tool._flight.launch.numpy()["spill_work"][0]
+    assert extra > 0
+    assert bed.f.numpy()[0, 1, 3] == pytest.approx(passive + extra / bed.tool.dt, rel=5e-6)
     grid = bed.h.numpy()[0]
     assert np.max(grid[:, :190]) > 0.01 and np.max(grid[:, 210:]) > 0.01
     assert np.max(grid[:, 192:208]) == 0

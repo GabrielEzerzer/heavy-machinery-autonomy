@@ -1,5 +1,5 @@
-"""Ballistic soil packets. Each release reserves two side streams and three lip streams.
-All trajectories see the same post-cut columns before impacts are committed in slot order.
+"""Ballistic soil packets land in slot order on the shared post-cut bed.
+Required work accumulates the extra joules needed when even a level fill exceeds impact energy.
 """
 
 import math
@@ -10,6 +10,7 @@ wp.set_module_options({"enable_backward": False})
 
 F = wp.float64
 _G = wp.constant(F(9.81))
+_TIE = 2e-6
 STREAMS = 5
 
 
@@ -18,6 +19,8 @@ class Launch:
     dumped: F
     momentum: wp.vec3d
     angular: wp.vec3d
+    spill_end: int
+    spill_work: F
 
 
 @wp.struct
@@ -27,6 +30,7 @@ class Flight:
     velocity: wp.array2d(dtype=wp.vec3d)
     outward: wp.array2d(dtype=wp.vec2)
     airborne: wp.array(dtype=F)
+    required_work: wp.array(dtype=F)
     cursor: wp.array(dtype=int)
     live: wp.array(dtype=int)
     hits: wp.array2d(dtype=int)
@@ -42,6 +46,7 @@ def allocate(count, dt, device):
     state.velocity = wp.zeros((count, slots), dtype=wp.vec3d, device=device)
     state.outward = wp.zeros((count, slots), dtype=wp.vec2, device=device)
     state.airborne = wp.zeros(count, dtype=F, device=device)
+    state.required_work = wp.zeros_like(state.airborne)
     state.cursor = wp.zeros(count, dtype=int, device=device)
     state.live = wp.zeros_like(state.cursor)
     state.hits = wp.empty((count, slots), dtype=int, device=device)
@@ -74,6 +79,8 @@ def emit(
     launch = state.launch[w]
     if lane >= 2:
         launch.dumped += mass
+    else:
+        launch.spill_end = state.cursor[w] + 2
     momentum = mass * wp.vec3d(speed)
     launch.momentum += momentum
     launch.angular += wp.cross(wp.vec3d(point), momentum)
@@ -145,9 +152,10 @@ def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
 
 
 @wp.func
-def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float):
+def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie: float):
     taper = wp.max(0.0, radius - wp.length(offset))
-    return F(taper * wp.max(0.0, margin + wp.dot(offset, outward)))
+    side = wp.max(0.0, margin + wp.dot(offset, outward))
+    return F(taper * side), wp.min(taper, side) > tie
 
 
 @wp.func
@@ -156,21 +164,79 @@ def _deposit(state: Flight, w: int, k: int, height: wp.array3d(dtype=float), dx:
     x = float(state.particles[w, k, 0] / dx) + 0.5 * float(n - 1)
     y = float(state.particles[w, k, 1] / dx) + 0.5 * float(n - 1)
     outward = state.outward[w, k]
+    tie = _TIE / float(dx)
     margin = wp.max(0.75, 0.06 / float(dx))
     r = wp.max(1.0, 0.30 / float(dx))
     i0, i1 = wp.max(0, int(x - r)), wp.min(n, int(x + r) + 1)
     j0, j1 = wp.max(0, int(y - r)), wp.min(n, int(y + r) + 1)
     weight = F(0.0)
+    moment = F(0.0)
+    squared = F(0.0)
+    bottom = F(wp.inf)
     for i in range(i0, i1):
         for j in range(j0, j1):
-            weight += _weight(wp.vec2(float(i) - x, float(j) - y), outward, r, margin)
+            offset = wp.vec2(float(i) - x, float(j) - y)
+            local, interior = _weight(offset, outward, r, margin, tie)
+            if local > F(0.0):
+                h = F(height[w, i, j])
+                if not wp.isfinite(h):
+                    state.error[w] = 1
+                    return
+                weight += local
+                moment += local * h
+                squared += local * local
+                if interior:
+                    bottom = wp.min(bottom, h)
+    if not wp.isfinite(bottom):
+        state.error[w] = 1
+        return
     mass = state.particles[w, k, 3]
     scale = mass / (kg_per_m * weight)
+    head = state.particles[w, k, 2] + wp.length_sq(state.velocity[w, k]) / (F(2.0) * _G)
+    excess = (moment + F(0.5) * scale * squared) / weight - head
+    spread = F(1.0)
+    level = F(0.0)
+    if excess > F(0.0):
+        total_depth = mass / kg_per_m
+        level = total_depth
+        while True:
+            total = total_depth
+            squares = F(0.0)
+            cells = F(0.0)
+            highest = F(0.0)
+            for i in range(i0, i1):
+                for j in range(j0, j1):
+                    h = F(height[w, i, j]) - bottom
+                    offset = wp.vec2(float(i) - x, float(j) - y)
+                    _, interior = _weight(offset, outward, r, margin, tie)
+                    if h < level and interior:
+                        total += h
+                        squares += h * h
+                        cells += F(1.0)
+                        highest = wp.max(highest, h)
+            level = total / cells
+            if highest <= level:
+                minimum = bottom + F(0.5) * (cells * level * level - squares) / total_depth
+                shortfall = minimum - head
+                cost = mass * _G * wp.max(F(0.0), shortfall)
+                state.required_work[w] += cost
+                end = state.launch[w].spill_end
+                if k >= end - 2 and k < end:
+                    state.launch[w].spill_work += cost
+                spread = F(0.0)
+                if shortfall < F(0.0):
+                    spread = -shortfall / (excess - shortfall)
+                break
     for i in range(i0, i1):
         for j in range(j0, j1):
-            local = _weight(wp.vec2(float(i) - x, float(j) - y), outward, r, margin)
+            offset = wp.vec2(float(i) - x, float(j) - y)
+            local, interior = _weight(offset, outward, r, margin, tie)
             if local > F(0.0):
-                height[w, i, j] += float(scale * local)
+                depth = spread * scale * local
+                if spread < F(1.0) and interior:
+                    h = F(height[w, i, j]) - bottom
+                    depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
+                height[w, i, j] += float(depth)
     state.airborne[w] -= mass
     state.live[w] -= 1
     for axis in range(4):
@@ -211,6 +277,7 @@ def clear(mask: wp.array(dtype=wp.bool), state: Flight):
         if k == 0:
             state.launch[w] = Launch()
             state.airborne[w] = F(0.0)
+            state.required_work[w] = F(0.0)
             state.cursor[w] = 0
             state.live[w] = 0
             state.count[w] = 0

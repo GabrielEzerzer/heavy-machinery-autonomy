@@ -378,6 +378,26 @@ def _clear_subcells(mask: wp.array(dtype=wp.bool), subcells: wp.array4d(dtype=fl
 
 
 @wp.kernel
+def _spill_work(
+    state: flight.Flight,
+    pose: wp.array2d(dtype=wp.transform),
+    velocity: wp.array2d(dtype=wp.spatial_vector),
+    wrench: wp.array2d(dtype=wp.spatial_vector),
+    dt: float,
+):
+    w = wp.tid()
+    cost = state.launch[w].spill_work
+    if cost > wp.float64(0.0):
+        arm = wp.transform_vector(pose[w, 1], _TIP)
+        twist = velocity[w, 1]
+        speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), arm)
+        if wp.length_sq(speed) > 0.0:
+            force = (-float(cost) / (dt * wp.length_sq(speed))) * speed
+            wrench[w, 1] += wp.spatial_vector(wp.cross(arm, force), force)
+            state.required_work[w] -= cost
+
+
+@wp.kernel
 def _reset(
     mask: wp.array(dtype=wp.bool),
     inventory: wp.array2d(dtype=wp.float64),
@@ -453,6 +473,12 @@ class Cutting:
         packets = self.particles.shape[:2]
         wp.launch(flight.advance, packets, [*args, wp.float64(self.dt)], device=self.device)
         wp.launch(flight.land, self.count, [*args, self._kg_per_m], device=self.device)
+        wp.launch(
+            _spill_work,
+            self.count,
+            [self._flight, pose, velocity, wrench, self.dt],
+            device=self.device,
+        )
         if self.device.is_cpu:
             self.check()
 
