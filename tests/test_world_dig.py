@@ -153,9 +153,11 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
 
     path = tmp_path / "dig.npz"
     live = Dig()
-    assert live._dx == 0.05
     live.record(path)
     w = Dig(replay=path)
+    assert w._dx == 0.025 and w.hz == 256
+    mass_per_metre = w.soil.density * w._dx**2
+    pile_start = round(12 / w._dx)
     view = _Dig(w)
     view.playing = True
     view.advance(0)
@@ -185,7 +187,8 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
         cut, load, spill, dumped = w.inventory
         assert load == 0
         assert dumped == pytest.approx(previous + held)
-        assert dumped == pytest.approx(w.height[:, 240:].sum(dtype=float) * 4, abs=0.1)
+        pile = w.height[:, pile_start:].sum(dtype=float) * mass_per_metre
+        assert dumped == pytest.approx(pile, abs=0.1)
         assert cut == pytest.approx(dumped + spill)
         np.testing.assert_allclose(heights(w.model), w.height, atol=3e-7)
         previous = dumped
@@ -194,7 +197,7 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
     np.testing.assert_array_equal(w.data.qpos, live.data.qpos)
     np.testing.assert_array_equal(w.height, live.height)
     np.testing.assert_array_equal(w.compaction, live.compaction)
-    assert abs((w.height.astype(float) + w.compaction).sum() * 4) < 0.1
+    assert abs((w.height.astype(float) + w.compaction).sum() * mass_per_metre) < 0.1
     for sim in (w, live):
         sim.reset()
         assert not sim.inventory.any() and not sim.compaction.any()
