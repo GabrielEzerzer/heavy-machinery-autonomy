@@ -73,6 +73,14 @@ On the reference sand compare 100, 50 and 25 mm cells and 256, 512 and 1,024 Hz.
 
 Test a submerged back and both cheeks pushing material, breakout, repeated loading and contact with a compacted patch. Account for the cost of raising a berm. Check mass, momentum and energy separately through pickup, carry, spill, flight and impact. Report missing terms. Compare uniform beds of loose and dense sand, gravel, cohesive soil and clay with the reference sand. Treat these as sensitivity tests until measured. Keep one material per run. Repeat CPU and CUDA comparisons, independent resets and the end-to-end simulation timing with the same sample network workload. No policy controls the machine in these checks.
 
+## Physical limits of the two-pass task
+
+Reconstruct the steel against the changing surface through entry, draw, curl and withdrawal. Keep the 50 mm underside screen. Report the nearest column and the interpolated wall depth separately on both cheeks, including the worst frame. Investigate any interpolated overlap beyond 50 mm. At a steep wall distinguish a corner touching a high neighbour from a buried face by measuring how much steel is below the surface. Check sustained pressure under a known soil cover at rest, work on withdrawal, and resistance during repeated and sideways pushes. Compare force, support and hydraulic work with independent limiting cases and published experiments under comparable conditions. Report missing inputs and discrepancies. Do not fit the assumed materials to the script.
+
+Separate the mass crossing the cutting edge from the net loss in excavated cells. Count retained material and falling packets once. Measure successful delivery by net mass added to the receiving area beyond y = 2 m. Report other ground gains separately. Compaction changes height without removing material. A return pass can handle the same soil twice.
+
+Try short interrupted pulls, repeated reversals, overloaded buckets, grazing impacts, bed edges and rapid valve changes. Reject creation of mass or useful work, including during a short event hidden by later losses. Where the model cannot represent a physical outcome, stop the run and state why. Publish the tested range of loads, movements, slopes, depths, cell widths and step rates separately from the simulator's rejection limits. Keep the uniform-bed comparisons above.
+
 ## Evidence
 
 Set tolerances and intervention rules before evaluation. Score unseen sites for completion without assistance, false finishes, stops, collisions, time, energy and spillage. Measure untouched material and excess excavation separately so they cannot cancel. Preserve revisions, configurations, seeds, checkpoints, per-run measurements and replays.
