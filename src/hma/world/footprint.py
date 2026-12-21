@@ -12,10 +12,8 @@ from hma.world.drive import RADIUS, ROLLERS
 from hma.world.material import SAND
 
 _DEPTH = 2.0
-_STIFFNESS = SAND.stiffness
 _DAMPING = 1.8e5
 _SHEAR_DAMPING = 7.0e4
-_FRICTION = SAND.friction
 
 
 @wp.func

@@ -5,6 +5,8 @@ import os
 import numpy as np
 import pytest
 
+from hma.world.material import SAND, SOILS
+
 wp = pytest.importorskip("warp")
 
 
@@ -14,11 +16,12 @@ def device(request):
 
 
 class Bed:
-    def __init__(self, device, h, c=None, dx=0.1, hz=256):
+    def __init__(self, device, h, c=None, dx=0.1, hz=256, soil=SAND):
         from hma.world.avalanche import Avalanche
 
         self.dx = dx
-        self.flow = Avalanche(len(h), dx, 1 / hz, device)
+        self.density = soil.density
+        self.flow = Avalanche(len(h), dx, 1 / hz, device, soil)
         self.h = wp.array(h, dtype=float, device=device)
         self.c = wp.zeros_like(self.h)
         if c is not None:
@@ -32,7 +35,7 @@ class Bed:
 
     def mass(self):
         ground = 2 + self.h.numpy().astype(float) + self.c.numpy()
-        return ground.sum(axis=(1, 2)) * (1600 * self.dx**2)
+        return ground.sum(axis=(1, 2)) * (self.density * self.dx**2)
 
     def advance(self, steps):
         for _ in range(steps):
@@ -60,6 +63,16 @@ def test_slope_stays_behind_blade_until_withdrawal(device):
         assert surface[0, 100, 110] > 0
         assert (surface[0, 100, 100] > 0) == (z > 0)
         np.testing.assert_allclose(bed.mass(), bed.initial, atol=0.001, rtol=0)
+
+
+def test_cohesion_supports_a_steeper_slope(device):
+    x = np.indices((8, 8))[0]
+    h = np.array([0.07 * x, 0.12 * x], dtype=np.float32)
+    sand = Bed(device, h).advance(64)
+    clay = Bed(device, h, soil=SOILS["clay"]).advance(64)
+    assert sand[0, 0, 0] > 0
+    np.testing.assert_array_equal(clay[0], h[0])
+    assert clay[1, 0, 0] > 0
 
 
 def test_only_oversteep_diagonal_flows(device):

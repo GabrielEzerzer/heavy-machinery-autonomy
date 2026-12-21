@@ -258,6 +258,7 @@ def test_port_response_and_soil_isolation():
             terrain.compaction,
             terrain.tool.inventory,
             terrain.tool.airborne,
+            terrain.tool._flight.required_work,
             terrain.tool.particles,
             terrain.shell.stored,
             terrain.tracks.history,
