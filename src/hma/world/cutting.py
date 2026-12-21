@@ -313,7 +313,12 @@ def _cut(
     old_edge = wp.transform_point(previous[w], _TIP)
     old_span = wp.transform_vector(previous[w], wp.vec3(0.0, 1.0, 0.0))
     travel = edge - old_edge
-    swept = wp.length(travel) + 0.5 * _WIDTH * wp.length(span - old_span) > _TIE
+    rotation = 0.5 * _WIDTH * wp.length(span - old_span)
+    motion = wp.length(travel) + rotation
+    prior = advance[w]
+    local = prior.work > 0.0 and motion < dx / float(_SAMPLES)
+    held = wp.length_sq(twist) == 0.0 or wp.abs(wp.cross(travel, span)[2]) + rotation <= _TIE
+    swept = motion > _TIE and not (local and held)
     if has_previous and swept:
         lip = _Lip()
         lip.span = span
@@ -328,16 +333,13 @@ def _cut(
         step = wp.dot(speed, direction) * dt
         moving = step > 0.0 and wp.dot(travel, direction) > 0.0
         path = wp.normalize(travel)
-        prior = advance[w]
         start = previous[w]
         credit = wp.float32(0.0)
         reserved = wp.float64(0.0)
-        if (
-            moving
-            and wp.dot(prior.direction, path) > 0.99
-            and wp.dot(prior.direction, direction) > 0.0
-            and wp.length(travel) < dx
-        ):
+        aligned = wp.dot(prior.direction, path) > 0.99 and wp.dot(prior.direction, direction) > 0.0
+        pending_travel = old_edge - wp.transform_point(prior.start, _TIP)
+        resuming = prior.work > 0.0 and wp.dot(pending_travel, direction) > 0.0
+        if moving and (local or ((aligned or resuming) and wp.length(travel) < dx)):
             start = prior.start
             credit = prior.work
             reserved = wp.min(prior.reserved, available)
@@ -383,9 +385,12 @@ def _cut(
                 scoop = actual.scoop
             credit -= cost
             advance[w].start = bucket
-        if moving and charge > 0.0:
+        if moving and (charge > 0.0 or (local and not aligned)):
             advance[w].direction = path
-            advance[w].work = wp.clamp(credit + charge, 0.0, charge * dx / step)
+            limit = charge * dx / step
+            if local and not aligned:
+                limit = wp.max(credit, limit)
+            advance[w].work = wp.clamp(credit + charge, 0.0, limit)
             advance[w].reserved = wp.max(wp.float64(0.0), reserved - scoop)
         if charge > 0.0:
             r = edge + offset * span - origin
@@ -476,6 +481,8 @@ def _spill_work(
             force = (-float(cost) / (dt * wp.length_sq(speed))) * speed
             wrench[w, 1] += wp.spatial_vector(wp.cross(arm, force), force)
             state.required_work[w] -= cost
+        else:
+            state.error[w] = 4
 
 
 @wp.kernel
@@ -557,7 +564,7 @@ class Cutting:
         args = [self._flight, height, wp.float64(self.dx)]
         packets = self.particles.shape[:2]
         wp.launch(flight.advance, packets, [*args, wp.float64(self.dt)], device=self.device)
-        wp.launch(flight.land, self.count, [*args, self._kg_per_m], device=self.device)
+        wp.launch(flight.land, self.count, [*args, self._kg_per_m, compaction], device=self.device)
         wp.launch(
             _spill_work,
             self.count,
@@ -571,7 +578,13 @@ class Cutting:
         """Check sticky packet faults at the host synchronization after CUDA graph replay."""
         errors = self._flight.error.numpy()
         if errors.any():
-            reasons = ("", "invalid soil state", "soil packet overflow", "soil outside bed")
+            reasons = (
+                "",
+                "invalid soil state",
+                "soil packet overflow",
+                "soil outside bed",
+                "insufficient soil impact energy",
+            )
             w = int(np.argmax(errors))
             raise RuntimeError(f"World {w}: {reasons[errors[w]]}. Discard this run.")
 

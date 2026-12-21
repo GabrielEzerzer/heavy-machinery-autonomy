@@ -10,6 +10,7 @@ import pytest
 from hma.machine.kinematics import BOOM_PIVOT, inverse_kinematics
 from hma.machine.mass import TUMBLER
 from hma.world.articulation import articulated_model
+from hma.world.balance import _triangles
 from hma.world.drive import RADIUS
 from hma.world.material import SAND, SOILS
 
@@ -130,6 +131,38 @@ def test_draw_leaves_forward_sweep_to_lip_but_back_pushes_soil(grid):
     assert bed.h.numpy()[1].min() < 0 < bed.h.numpy()[1].max()
 
 
+def test_back_and_cheeks_clear_intact_wall_during_sweep(grid):
+    model, dx = grid
+    bed = Bed(grid, 3)
+    h = bed.h.numpy()
+    x = dx * (np.arange(h.shape[1]) - (h.shape[1] - 1) / 2)
+    h[0, x < 0, :] = h[1, :, x < 0.5] = h[2, :, x > -0.5] = -0.18
+    initial = h.astype(float)
+    pose = bed.pose.numpy()[:, 1]
+    pose[:, 2] = 0.65
+    velocity = bed.v.numpy()[:, 1, 3:5]
+    velocity[:] = [[1, 0], [0, 1], [0, -1]]
+    names = ("bucket_shell", "bucket_cheek_1", "bucket_cheek_2")
+    vertices = np.vstack([_triangles(model, model.geom(name)) for name in names])
+    steel = np.unique(vertices.reshape(-1, 3), axis=0)[:, [2, 1, 0]] * [-1, 1, 1]
+    work = np.zeros(len(h))
+    for _ in range(round(0.5 / bed.shell.dt)):
+        bed.apply()
+        work -= bed.shell.dt * (bed.f.numpy()[:, 1, 3:5] * velocity).sum(axis=1)
+        pose[:, :2] += velocity * bed.shell.dt
+        p = pose[:, None, :3] + steel
+        index = p[:, :, :2] / dx + 0.5 * (h.shape[1] - 1)
+        i, j = index.astype(int).transpose(2, 0, 1)
+        a, b = (index % 1).transpose(2, 0, 1)
+        w = np.arange(len(h))[:, None]
+        left = (1 - b) * h[w, i, j] + b * h[w, i, j + 1]
+        right = (1 - b) * h[w, i + 1, j] + b * h[w, i + 1, j + 1]
+        assert np.max((1 - a) * left + a * right - p[:, :, 2]) < 0.05
+    delta = (h - initial) * SAND.density * dx**2
+    np.testing.assert_allclose(delta.sum(axis=(1, 2)), 0, atol=1e-4)
+    assert np.all(work > (delta * (h + initial) * 4.905).sum(axis=(1, 2)))
+
+
 def test_lifting_compacted_soil_costs_work_and_downhill_flow_cannot_drive_tool(grid):
     _, dx = grid
     costs = []
@@ -168,6 +201,38 @@ def test_breakout_increases_with_burial_and_adhesion_and_ceases_in_air(grid):
         pull.append(-force[1])
         np.testing.assert_array_equal(bed.h.numpy(), 0)
     assert pull[1] > pull[0]
+
+
+def test_static_cover_weighs_on_buried_steel_and_resists_slow_lift(grid):
+    loads = []
+    for density in (SAND.density, 2 * SAND.density):
+        bed = Bed(grid, 2, soil=replace(SAND, density=density))
+        bed.pose.numpy()[:, 1, 2] = [0.75, 0.7]
+        bed.apply()
+        loads.append(bed.f.numpy()[:, 1, 5].copy())
+        bed.v.numpy()[:, 1, 5] = 0.001
+        bed.apply()
+        assert np.all(bed.f.numpy()[:, 1, 5] < 0)
+    cover = loads[0] - loads[1]
+    assert 0 < cover[0] < cover[1]
+    np.testing.assert_allclose(cover, -bed.f.numpy()[:, 1, 5] / 2, atol=0.1)
+
+
+def test_rebound_gives_way_to_sustained_withdrawal_resistance(grid):
+    bed = Bed(grid)
+    z = bed.pose.numpy()[0, 1]
+    vz = bed.v.numpy()[0, 1]
+    z[2] = 0.8
+    vz[5] = -0.2
+    for _ in range(64):
+        bed.apply()
+        z[2] += vz[5] * bed.shell.dt
+    vz[5] = 0.2
+    for step in range(40):
+        bed.apply()
+        if step >= 8:
+            assert bed.f.numpy()[0, 1, 5] < 0
+        z[2] += vz[5] * bed.shell.dt
 
 
 def test_empty_columns_free_tool_and_isolated_support(grid):

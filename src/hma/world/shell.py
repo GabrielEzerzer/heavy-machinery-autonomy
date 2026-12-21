@@ -1,4 +1,4 @@
-"""Integrate bearing and drag on bucket steel and push loose soil ahead of leading faces.
+"""Integrate bearing and drag on bucket steel and move yielding soil ahead or sideways.
 The tool pays for any increase in gravitational energy in addition to dissipative drag.
 """
 
@@ -8,7 +8,7 @@ import warp as wp
 
 from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world.balance import PAYLOAD_CENTRE
-from hma.world.cutting import _TOOTH
+from hma.world.cutting import _TOOTH, _WIDTH
 from hma.world.footprint import _DAMPING, _DEPTH
 from hma.world.material import SAND
 
@@ -16,6 +16,7 @@ wp.set_module_options({"enable_backward": False})
 
 _RUNOUT = 0.3
 _MOBILIZED = 0.5
+_YIELD_DEPTH = 0.025
 _UNITS = 2.0**23
 _FLUX = 2.0**36
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
@@ -28,8 +29,10 @@ class _Bed:
     friction: float
     adhesion: float
     cohesion: float
+    elastic: float
     flow: wp.array3d(dtype=wp.vec2l)
     depth: wp.array3d(dtype=float)
+    relief: wp.array3d(dtype=float)
     out: wp.array3d(dtype=int)
     gain: wp.array3d(dtype=int)
     resistance: wp.array2d(dtype=wp.spatial_vector)
@@ -129,8 +132,8 @@ def _contact(
         column = height[w, ix, iy]
         if column <= -_DEPTH:
             continue
-        surface = wp.min(wp.min(h00, h10), wp.min(h01, h11))
-        if surface <= -_DEPTH:
+        low = wp.min(wp.min(h00, h10), wp.min(h01, h11))
+        if low <= -_DEPTH:
             surface = column
         else:
             a = wp.lerp(h00, h10, x - float(i))
@@ -147,14 +150,17 @@ def _contact(
         dz = dt * speed[2]
         remaining = wp.max(0.0, depth - dz)
         load = down * wp.max(0.0, bed.stiffness * remaining - _DAMPING * speed[2])
+        rebound = wp.min(remaining, bed.elastic)
         if dz > 0.0:
-            load = wp.min(load, energy / dz)
-        capacity = 0.5 * bed.stiffness * down * remaining * remaining
+            load = wp.min(load, wp.min(energy / dz, down * bed.stiffness * rebound))
+        capacity = 0.5 * bed.stiffness * down * rebound * rebound
         work = wp.min(load, down * bed.stiffness * remaining) * dz
         stored[w, k] = wp.clamp(energy - work, 0.0, capacity)
-        breakout = wp.max(0.0, area[2]) * (bed.weight * depth + bed.cohesion)
+        breakout = wp.max(0.0, area[2]) * bed.cohesion
         breakout += down * bed.adhesion
         load_up = load - breakout * wp.clamp(speed[2] / 0.05, 0.0, 1.0)
+        if dz >= 0.0:
+            load_up -= wp.max(0.0, area[2]) * bed.weight * depth
         horizontal = wp.vec3(speed[0], speed[1], 0.0)
         shear = (bed.friction * load / wp.max(0.05, wp.length(horizontal))) * horizontal
         tooth = points[k][2] >= BUCKET_LENGTH - _TOOTH
@@ -163,7 +169,20 @@ def _contact(
         if tooth or (drawing and p[2] >= lip[2] + points[k][1] * span[2]):
             push = wp.dot(horizontal, across) * across
         sweep = wp.dot(area, push)
-        if sweep > 0.0 and column > floor and wp.dot(areas[k], points[k] - _CENTRE) > 0.0:
+        outer = wp.dot(areas[k], points[k] - _CENTRE) > 0.0
+        behind = wp.dot(lip - p, forward) * wp.sign(wp.dot(mouth, forward))
+        wall = behind > _TOOTH and low <= floor + _YIELD_DEPTH
+        scrape = horizontal if wall else push
+        if not tooth and outer and depth > _YIELD_DEPTH and wp.length(scrape) > 0.0:
+            rate = wp.min(1.0, 4.0 * dt * wp.length(scrape) / dx)
+            for corner in range(4):
+                row = i if corner % 2 == 0 else ii
+                col = j if corner < 2 else jj
+                excess = height[w, row, col] - floor - _YIELD_DEPTH
+                wp.atomic_max(bed.relief, w, row - start[0], col - start[1], rate * excess)
+            face = (wp.length(area) / wp.max(0.01, wp.length(scrape))) * scrape
+            resistance += wp.spatial_vector(wp.cross(r, face), face)
+        if sweep > 0.0 and column > floor and outer:
             travel = wp.normalize(push)
             flux = travel * (sweep * dt / (dx * dx) * _FLUX)
             cell = wp.vec2l(wp.int64(wp.round(flux[0])), wp.int64(wp.round(flux[1])))
@@ -195,15 +214,27 @@ def _push(
     flow = bed.flow[w, u, v]
     move = wp.vec2(float(flow[0]), float(flow[1])) / _FLUX
     bed.out[w, u, v] = 0
-    if wp.length_sq(move) == 0.0:
+    relief = bed.relief[w, u, v]
+    if wp.length_sq(move) == 0.0 and relief == 0.0:
         return
     n = height.shape[1]
     start = _start(pose[w, 1], dx, n, bed.flow.shape[1])
     i, j = start[0] + u, start[1] + v
     h, c = height[w, i, j], compaction[w, i, j]
     depth = wp.min(_MOBILIZED * wp.length(move), bed.depth[w, u, v])
-    units = int(wp.floor(depth * (1.0 + c / (_DEPTH + h)) * _UNITS))
     offset = wp.normalize(move) * (_RUNOUT / dx)
+    if relief > depth:
+        depth = relief
+        bucket = pose[w, 1]
+        centre = wp.transform_get_translation(bucket)
+        span = wp.transform_vector(bucket, wp.vec3(0.0, 1.0, 0.0))
+        side = wp.normalize(wp.vec2(span[0], span[1]))
+        mid = 0.5 * float(n - 1)
+        r = wp.vec2((float(i) - mid) * dx - centre[0], (float(j) - mid) * dx - centre[1])
+        lateral = wp.dot(side, r)
+        runout = _RUNOUT + 0.5 * wp.max(0.0, 0.5 * _WIDTH - wp.abs(lateral))
+        offset = side * (runout / dx if lateral >= 0.0 else -runout / dx)
+    units = int(wp.floor(depth * (1.0 + c / (_DEPTH + h)) * _UNITS))
     a, b = int(wp.floor(offset[0])), int(wp.floor(offset[1]))
     x, y = offset[0] - float(a), offset[1] - float(b)
     sent = wp.int32(0)
@@ -286,7 +317,8 @@ class Shell:
         self.partial = wp.empty((count, 256), dtype=wp.spatial_vector, device=device)
         self.stored = wp.zeros((count, len(points)), dtype=float, device=device)
         self.dx, self.dt = dx, dt
-        side = 2 * int(np.ceil((np.linalg.norm(points, axis=1).max() + _RUNOUT) / dx)) + 5
+        reach = np.linalg.norm(points, axis=1).max() + _RUNOUT + 0.25 * _WIDTH
+        side = 2 * int(np.ceil(reach / dx)) + 5
         shape = count, side, side
         self.bed = bed = _Bed()
         bed.stiffness = soil.stiffness
@@ -294,8 +326,10 @@ class Shell:
         bed.friction = soil.steel_friction
         bed.adhesion = soil.adhesion
         bed.cohesion = soil.cohesion
+        bed.elastic = soil.yield_pressure / soil.stiffness
         bed.flow = wp.empty(shape, dtype=wp.vec2l, device=device)
         bed.depth = wp.empty(shape, dtype=float, device=device)
+        bed.relief = wp.empty(shape, dtype=float, device=device)
         bed.out = wp.empty(shape, dtype=int, device=device)
         bed.gain = wp.empty(shape, dtype=int, device=device)
         bed.resistance = wp.empty_like(self.partial)
@@ -306,6 +340,7 @@ class Shell:
         bed = self.bed
         bed.flow.zero_()
         bed.depth.zero_()
+        bed.relief.zero_()
         bed.gain.zero_()
         args = [height, bed, pose, velocity, self.points, self.areas, self.dx, self.dt]
         wp.launch(_contact, self.partial.shape, [*args, self.stored, self.partial], device=device)

@@ -75,7 +75,8 @@ class Bed:
 
 
 @pytest.mark.parametrize(
-    "dx,speed,jitter", [(0.05, 0.05, 0.0), (0.05, 0.05, 1e-6), (0.025, 0.01, 1e-6)]
+    "dx,speed,jitter",
+    [(0.05, 0.05, 0.0), (0.05, 0.05, 1e-6), (0.025, 0.01, 1e-6), (0.05, 0.0512, 5e-6)],
 )
 def test_short_pulls_separated_by_holds(device, dx, speed, jitter):
     bed = Bed(device, dx=dx, dt=1 / 256)
@@ -88,6 +89,58 @@ def test_short_pulls_separated_by_holds(device, dx, speed, jitter):
                 bed.step(x + (-1) ** j * jitter, -0.1, pitch=125)
     assert bed.tool.inventory.numpy()[0, 1] == pytest.approx(0.85 * 0.05 * 0.1 * 1600, abs=0.001)
     bed.check_mass()
+
+
+@pytest.mark.parametrize("retrace,side", [(1e-5, 0), (0, 5e-6)])
+def test_short_pulls_with_reversals_pay_for_the_whole_cut(device, retrace, side):
+    bed = Bed(device, dt=1 / 256)
+    bed.step(0, -0.1, pitch=125)
+    x = work = 0.0
+    angle = np.radians(125)
+    rise = 0.68 * np.sin(angle) + 0.4 * np.cos(angle) - 0.05
+    for _ in range(250):
+        for step, offset, dy in ((0.0002 + retrace, side, side), (-retrace, 0, -side)):
+            x -= step
+            bed.step(x, -0.1, pitch=125, side=offset, velocity=(-step * 256, dy * 256, 0))
+            paid = -float(bed.f.numpy()[0, 1] @ bed.v.numpy()[0, 1]) / 256
+            assert paid >= 0
+            work += paid
+            assert work >= bed.tool.inventory.numpy()[0, 1] * 9.81 * rise - 1e-5
+    np.testing.assert_allclose(bed.check_mass()[0], [6.8, 6.8, 0, 0], atol=0.001)
+
+
+def test_short_reversal_before_a_longer_draw_preserves_pending_soil(device):
+    bed = Bed(device, count=2, dx=0.025, dt=1 / 256)
+    bed.step(0, -0.1, pitch=125)
+    x = np.zeros(2)
+    for _ in range(40):
+        for distance in (0.0005, -0.0001, 0.002):
+            step = np.array([0.0008, distance])
+            x -= step
+            velocity = np.zeros((2, 3))
+            velocity[:, 0] = -step * 256
+            bed.step(x, -0.1, pitch=125, velocity=velocity)
+    steady, reversing = bed.check_mass()
+    assert steady[0] > 12
+    np.testing.assert_allclose(reversing, steady, atol=0.001)
+
+
+def test_reversing_curl_sweeps_the_same_soil_as_a_continuous_curl(device):
+    bed = Bed(device, count=2, dt=1 / 256)
+    bed.step(0, -0.1, pitch=125)
+    initial = np.radians(215)
+    angle = np.zeros(2)
+    for _ in range(250):
+        for step in (np.array([0.0002, 0.0003]), np.array([0.0, -0.0001])):
+            angle += step
+            x = 1.23 * (np.sin(initial + angle) - np.sin(initial))
+            z = -0.1 + 1.23 * (np.cos(initial + angle) - np.cos(initial))
+            omega = np.zeros((2, 3))
+            omega[:, 1] = step * 256
+            bed.step(x, z, pitch=125 + np.degrees(angle), omega=omega)
+    steady, reversing = bed.check_mass()
+    assert steady[1] > 5
+    np.testing.assert_allclose(reversing, steady, atol=0.001)
 
 
 @pytest.mark.parametrize("depth", [0.0, 0.1, 0.4])
@@ -150,7 +203,8 @@ def test_adhesion_delays_flow_without_trapping_inverted_load(device):
     for soil in (clay, replace(clay, adhesion=0), replace(clay, cohesion=0, adhesion=0)):
         bed = Bed(device, soil=soil)
         bed.step(2, -0.3)
-        bed.step(0, -0.3)
+        for x in np.linspace(2, 0, 81)[1:]:
+            bed.step(x, -0.3, velocity=(-1, 0, 0))
         bed.step(0, 2)
         assert bed.check_mass()[0, 1] == pytest.approx(soil.capacity)
         bed.step(0, 2, pitch=115)
@@ -300,7 +354,8 @@ def test_compacted_cut_charges_retained_and_overflow_at_their_own_heights(device
 def test_inverted_bucket_empties_through_open_face(device):
     bed = Bed(device)
     bed.step(3, -0.3)
-    bed.step(1, -0.3)
+    for x in np.linspace(3, 1, 81)[1:]:
+        bed.step(x, -0.3, velocity=(-1, 0, 0))
     bed.step(1, 2)
     assert bed.check_mass()[0, 1] == pytest.approx(720)
     for _ in range(24):
@@ -312,13 +367,14 @@ def test_side_offset_and_diagonal_retrace(device):
     bed = Bed(device, count=3, dx=0.1)
     side = np.array([0.0249, 0.0251, 0.0])
     yaw = np.array([0, 0, 45])
+    direction = np.column_stack((np.cos(np.radians(yaw)), np.sin(np.radians(yaw)), np.zeros(3)))
     for x in np.linspace(1.5, 0, 61):
-        bed.step(x, -0.2, yaw=yaw, side=side)
+        bed.step(x, -0.2, yaw=yaw, side=side, velocity=-direction)
     first = bed.check_mass()
     np.testing.assert_allclose(first[:, 1], 408, rtol=0.01)
     np.testing.assert_allclose(first[:2, 1], 408, atol=0.001)
     for x in np.linspace(0, 1.5, 61):
-        bed.step(x, -0.2, yaw=yaw, side=side)
+        bed.step(x, -0.2, yaw=yaw, side=side, velocity=direction)
     np.testing.assert_allclose(bed.check_mass(), first, atol=0.001)
 
 

@@ -63,7 +63,7 @@ def _relax(
     clock: wp.array(dtype=int),
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
-    surface: wp.array3d(dtype=float),
+    surface: wp.array3d(dtype=wp.vec2),
     ceiling: wp.array3d(dtype=float),
     rise: float,
     rate: float,
@@ -75,6 +75,7 @@ def _relax(
     n = height.shape[1]
     for i in range(start, n, stride):
         h = height[w, i, j]
+        c = compaction[w, i, j]
         incoming = wp.int32(0)
         outgoing = wp.int32(0)
         for x in range(wp.max(0, i - 1), wp.min(i + 2, n)):
@@ -85,31 +86,35 @@ def _relax(
                 if excess > 0.0:
                     if wp.min(ceiling[w, i, j], ceiling[w, x, y]) <= wp.max(h, height[w, x, y]):
                         continue
+                    receiver = c if delta > 0.0 else compaction[w, x, y]
+                    excess = wp.min(excess, wp.max(0.0, wp.abs(delta) - 0.5 * receiver))
                     amount = int(wp.round(excess * rate * (0.5 if diagonal else 1.0)))
                     if delta > 0.0:
                         incoming += amount
                     else:
                         outgoing += amount
         if outgoing > 0:
-            c = compaction[w, i, j]
             released = wp.min(c, wp.round(float(outgoing) * c / (2.0 + h + c)) / _UNITS)
-            compaction[w, i, j] = c - released
+            c -= released
             h += released
-        surface[w, i, j] = h + float(incoming - outgoing) / _UNITS
+        surface[w, i, j] = wp.vec2(h + float(incoming - outgoing) / _UNITS, c)
 
 
 @wp.kernel
 def _commit(
     clock: wp.array(dtype=int),
     height: wp.array3d(dtype=float),
-    surface: wp.array3d(dtype=float),
+    compaction: wp.array3d(dtype=float),
+    surface: wp.array3d(dtype=wp.vec2),
     ceiling: wp.array3d(dtype=float),
     stride: int,
 ):
     w, start, j = wp.tid()
     if clock[w] == 0:
         for i in range(start, height.shape[1], stride):
-            height[w, i, j] = surface[w, i, j]
+            updated = surface[w, i, j]
+            height[w, i, j] = updated[0]
+            compaction[w, i, j] = updated[1]
             ceiling[w, i, j] = wp.inf
 
 
@@ -118,8 +123,8 @@ class Avalanche:
         self.device = wp.get_device(device)
         self.clock = wp.zeros(count, dtype=int, device=self.device)
         n = round(20 / dx)
-        self.surface = wp.empty((count, n, n), dtype=float, device=self.device)
-        self.ceiling = wp.full_like(self.surface, value=wp.inf)
+        self.surface = wp.empty((count, n, n), dtype=wp.vec2, device=self.device)
+        self.ceiling = wp.full((count, n, n), value=wp.inf, dtype=float, device=self.device)
         self.dx = dx
         hz = 32 if dx >= 0.1 else 64 if dx >= 0.05 else 256
         self.period = max(1, round(1 / (dt * hz)))
@@ -155,7 +160,7 @@ class Avalanche:
         wp.launch(
             _commit,
             dim,
-            [self.clock, height, self.surface, self.ceiling, self.stride],
+            [self.clock, height, compaction, self.surface, self.ceiling, self.stride],
             device=self.device,
         )
 

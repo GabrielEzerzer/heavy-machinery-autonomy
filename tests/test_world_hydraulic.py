@@ -341,6 +341,26 @@ def test_travel_alone_paired_and_simultaneous(turn):
         assert combined[0] < run(False, True)[0] < travel[0]
 
 
+@pytest.mark.parametrize("hz", [256, 512])
+def test_rapid_valve_reversals_balance_work_and_chamber_volume(hz):
+    w = Cycle(device="cpu", hydraulic=True, hz=hz)
+    for interval in (1, 2, hz // 32):
+        w.reset()
+        frames = [np.r_[w.data.qpos, w.data.qvel, w.data.ctrl]]
+        samples = [w.reading.copy()]
+        for i in range(hz // 2):
+            valves = np.zeros((6, 2))
+            valves[:, i // interval % 2] = LIMIT[:, 0]
+            w.drive(None, None, None, valves=valves)
+            samples.append(w.reading.copy())
+            frames.append(np.r_[w.data.qpos, w.data.qvel, w.data.ctrl])
+        w.trace = np.asarray(frames)
+        w.oil_trace = np.asarray(samples)
+        assert _balance(w) > 0
+        assert w.oil_trace["limited"].any()
+        w.trace = w.oil_trace = None
+
+
 def test_track_coast_brake_and_reverse():
     w = Cycle(hydraulic=True, device="cpu")
     target = command(0)[1]
