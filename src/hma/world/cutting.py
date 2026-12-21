@@ -313,7 +313,8 @@ def _cut(
     old_edge = wp.transform_point(previous[w], _TIP)
     old_span = wp.transform_vector(previous[w], wp.vec3(0.0, 1.0, 0.0))
     travel = edge - old_edge
-    if has_previous and (wp.length_sq(travel) > 0.0 or wp.length_sq(span - old_span) > 0.0):
+    swept = wp.length(travel) + 0.5 * _WIDTH * wp.length(span - old_span) > _TIE
+    if has_previous and swept:
         lip = _Lip()
         lip.span = span
         lip.mouth = mouth
@@ -401,7 +402,8 @@ def _cut(
                 lift = (-charge / norm) * normal
                 moment = wp.cross(r, lift) * distance + wp.cross(span, lift) * (variance * turn)
                 contact += wp.spatial_vector(moment, lift * distance)
-    previous[w] = bucket
+    if not has_previous or swept:
+        previous[w] = bucket
     dumped = wp.float64(0.0)
     if slide > 0.0:
         scoop = wp.float64(0.0)
