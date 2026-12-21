@@ -30,6 +30,7 @@ train = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.8",
+    "warp-lang==1.20.1",
 ]
 
 [tool.hatch.build.targets.wheel]
