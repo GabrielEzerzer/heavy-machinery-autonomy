@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+from zipfile import BadZipFile
 
 import mujoco as mj
 import numpy as np
@@ -22,6 +23,8 @@ from hma.world.surface import CELL_SIZES, update_surface
 _LO, _HI = np.array(list(JOINT_LIMITS.values())).T
 _MIN = np.r_[-np.pi, _LO, -SPEED, -SPEED]
 _MAX = np.r_[np.pi, _HI, SPEED, SPEED]
+_LOWER = np.minimum(_MIN - LIMIT_TOLERANCE, _MIN.astype(np.float32))
+_UPPER = np.maximum(_MAX + LIMIT_TOLERANCE, _MAX.astype(np.float32))
 
 
 def _identity(jobs, dx):
@@ -36,25 +39,37 @@ def _identity(jobs, dx):
 
 def read_inputs(path):
     """Load model inputs only. Recompute the score by running the actions again."""
-    with np.load(path, allow_pickle=False) as data:
-        config = json.loads(data["config"].item())
-        if config.pop("schema") != 1:
-            raise ValueError("Unknown input format")
-        jobs = [Scenario(**params) for params in config.pop("jobs")]
-        actions, claims = data["actions"], data["claims"]
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            config = json.loads(data["config"].item())
+            if config.pop("schema") != 1:
+                raise ValueError("Unknown input format")
+            jobs = [Scenario(**params) for params in config.pop("jobs")]
+            digest = config.pop("site_sha256")
+            actions, claims = data["actions"], data["claims"]
+    except (AttributeError, BadZipFile, EOFError, KeyError, TypeError) as error:
+        raise ValueError("Invalid trial input archive") from error
     if (
         not jobs
-        or config.pop("site_sha256") != _identity(jobs, config["dx"])
+        or any(j.material != jobs[0].material for j in jobs)
+        or config.keys() != {"dx", "hz", "horizon", "camera", "ideal", "expected_model"}
+        or type(config["horizon"]) is not int
+        or type(config["camera"]) is not bool
+        or type(config["ideal"]) is not bool
+        or not isinstance(config["expected_model"], str)
+        or digest != _identity(jobs, config["dx"])
         or actions.ndim != 3
         or actions.shape[1:] != (len(jobs), 6)
         or len(actions) > config["horizon"]
         or actions.dtype != np.float64
         or not np.isfinite(actions).all()
+        or (actions < _MIN).any()
+        or (actions > _MAX).any()
         or claims.shape != (len(jobs),)
         or claims.dtype != bool
     ):
         raise ValueError("Invalid trial inputs or changed site")
-    return config, jobs, actions, claims
+    return dict(config, count=len(jobs), material=jobs[0].material), jobs, actions, claims
 
 
 def _check(reading):
@@ -164,13 +179,14 @@ class Trials:
             sensor.observe(self.tick, q[i], v[i], pressure[i])
             for i, sensor in enumerate(self._sensors)
         ]
-        if self._camera is not None:
+        if self._camera is not None and self._camera.exposing:
             self.data.qpos[:], self.data.qvel[:] = q[0], v[0]
             sync(self.model, self.data)
             update_surface(self.model, self._terrain.height.numpy()[0])
             self.inventory = self._terrain.tool.inventory.numpy()[0]
             particles = self._terrain.tool.particles.numpy()[0]
             self.particles = particles[particles[:, 3] > 0]
+        if self._camera is not None:
             packets[0].update(self._camera.observe(self.tick))
         return packets
 
@@ -180,16 +196,12 @@ class Trials:
         a = np.ma.asarray(actions)
         if a.dtype.kind not in "iuf" or np.ma.is_masked(a):
             raise ValueError("Expected unmasked real targets")
-        lo, hi = _MIN - LIMIT_TOLERANCE, _MAX + LIMIT_TOLERANCE
-        if a.dtype == np.float32:
-            lo = np.minimum(lo, _MIN.astype(np.float32))
-            hi = np.maximum(hi, _MAX.astype(np.float32))
         a = np.asarray(a, dtype=float)
         if (
             a.shape != (self.count, 6)
             or not np.isfinite(a).all()
-            or (a < lo).any()
-            or (a > hi).any()
+            or (a < _LOWER).any()
+            or (a > _UPPER).any()
         ):
             raise ValueError("Expected reachable swing, boom, arm, bucket and belt targets")
         self._active = False

@@ -136,7 +136,7 @@ class Scenario:
             for start in range(FPS, len(rows) - FPS, FPS):
                 block = rows[start : start + FPS]
                 amount = rng.uniform(-1, 1, 6) * [0.012, 0.005, 0.006, 0.02, 0.06, 0.06]
-                if not block[:, 4:].any():
-                    amount[4:] = 0
-                block += np.sin(np.pi * np.arange(FPS)[:, None] / FPS) ** 2 * amount
+                pulse = np.sin(np.pi * np.arange(FPS)[:, None] / FPS) ** 2 * amount
+                pulse[:, 4:] *= block[:, 4:] / p["travel_mps"]
+                block += pulse
         return rows

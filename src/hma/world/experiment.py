@@ -119,7 +119,7 @@ def main():
             Scenario(i, args.split or "train", args.material or "sand")
             for i in range(start, start + count)
         ]
-        config = dict(camera=args.camera)
+        config = dict(count=count, material=jobs[0].material, camera=args.camera)
         if args.dx is not None:
             config["dx"] = args.dx
         if args.hz is not None:
@@ -129,7 +129,7 @@ def main():
     if args.learn and any(j.split != "train" for j in jobs):
         parser.error("Learning requires training sites")
     with redirect_stdout(sys.stderr):
-        env = Trials(len(jobs), material=jobs[0].material, device=args.device, **config)
+        env = Trials(device=args.device, **config)
         try:
             report = run(env, jobs, actions, claimed=claimed, learn=args.learn)
         finally:

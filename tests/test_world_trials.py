@@ -45,6 +45,28 @@ def test_actual_command_archive_and_learning_use_only_train_sites(tmp_path, monk
         read_inputs(path)
 
 
+def test_clay_archive_reconstructs_driver_and_rejects_bad_commands(tmp_path):
+    job = Scenario(5, material="clay")
+    env = Trials(material="clay", dx=0.1)
+    env.reset([job])
+    env.step(job.commands()[:1])
+    env.close()
+    path = tmp_path / "clay.npz"
+    env.save_inputs(path)
+    config, jobs, actions, claims = read_inputs(path)
+    assert config["count"] == 1 and config["material"] == "clay"
+    assert run(Trials(**config), jobs, actions, claimed=claims)["decisions"] == 1
+    with np.load(path) as a:
+        params = a["config"]
+    actions[0, 0, 4] = 999.0
+    np.savez(path, config=params, actions=actions, claims=claims)
+    with pytest.raises(ValueError):
+        read_inputs(path)
+    np.savez(path, config="{}", actions=actions, claims=claims)
+    with pytest.raises(ValueError):
+        read_inputs(path)
+
+
 def test_requested_slopes_survive_the_soil_solver():
     import warp as wp
 
@@ -182,6 +204,7 @@ def test_masked_input_and_rounded_limits():
     with pytest.raises(ValueError):
         env.step([np.nextafter(rounded, np.float32(np.inf))])
     env.step([rounded])
+    env.step([rounded.tolist()])
     assert (env._actions[-1] <= high).all()
 
 

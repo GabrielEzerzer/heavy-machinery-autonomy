@@ -71,6 +71,15 @@ def test_paired_conditions_keep_site_fixed():
     assert base.rng(10).random() == moved.rng(10).random() != noisy.rng(10).random()
 
 
+def test_challenges_preserve_stopped_belts_and_forward_travel():
+    for seed in range(6):
+        job = Scenario(seed)
+        speed = job.commands()[:, 4:]
+        varied = job.commands(challenge=True)[:, 4:]
+        np.testing.assert_array_equal(varied == 0, speed == 0)
+        assert varied.min() == 0 and np.abs(varied - speed).max() <= 0.06
+
+
 @pytest.mark.parametrize("dx", CELL_SIZES)
 def test_absolute_grade_and_work_areas(dx):
     job = Scenario(19)

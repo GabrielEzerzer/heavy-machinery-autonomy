@@ -87,13 +87,17 @@ class Camera:
         self._frames = deque(maxlen=1 if ideal else 2)
         self._tick = 0
 
+    @property
+    def exposing(self):
+        return self._ideal or self._tick % 2 == 0
+
     def observe(self, tick):
         """Return the last delivered exposure, holding the reset image during startup."""
         if self._view is None:
             raise RuntimeError("Camera is closed")
         if type(tick) is not int or tick != self._tick:
             raise ValueError(f"Expected camera tick {self._tick}")
-        if self._ideal or tick % 2 == 0:
+        if self.exposing:
             rgb = self._view.frame()
             if not self._ideal:
                 noise = self._rng.normal(0, 2, rgb.shape)

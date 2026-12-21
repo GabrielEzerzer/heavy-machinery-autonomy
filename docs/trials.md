@@ -53,7 +53,7 @@ same_geometry_on_clay = replace(base, material="clay")
 
 Each split uses its own random streams. Keep test cases for final evaluation. The site seed selects the rotated trench, its dimensions, the starting relief and the default motion and noise streams. The relief is smooth within ±35 mm and fades to a level starting pad. The trench floor is 210 to 260 mm below the datum. Banks rise 0.4 m per horizontal metre to meet the bed. The receiving zone starts beyond y = 2 m. All geometry uses metres in the same 20 m square. Changing the grid resamples the same job.
 
-`commands()` retargets the two draws, their approaches, curls and travel. `challenge=True` adds 70 independently sampled, one-second variations over the 72 s script. A squared sine returns each offset to zero at the next boundary. Peak deviations in swing, boom, arm and bucket are bounded by 0.012, 0.005, 0.006 and 0.020 radians. Each moving belt can vary by 0.06 m/s. These disturbances probe a neighbourhood of the script. Consecutive movements share the evolving machine and bed.
+`commands()` retargets the two draws, their approaches, curls and travel. `challenge=True` adds 70 independently sampled, one-second variations over the 72 s script. A squared sine returns each offset to zero at the next boundary. Peak deviations in swing, boom, arm and bucket are bounded by 0.012, 0.005, 0.006 and 0.020 radians. Each belt can vary by 0.06 m/s at cruise. The variation scales with the scheduled speed and vanishes at rest. These disturbances probe a neighbourhood of the script. Consecutive movements share the evolving machine and bed.
 
 ## Connect a controller
 
@@ -78,7 +78,7 @@ def evaluate(driver, job, archive):
 
 Give the driver only the assignment and sensor packet. The assignment describes the floor, bank slope, receiving zone and tolerances. The initial bed, target raster outside the floor, seed, soil, true pose, forced stops and scoring data belong to the evaluator. For paired tests, reset the driver history too.
 
-A step takes one row per machine. Supply absolute targets in radians for swing within ±π, boom, arm and bucket within [joint travel](world.md#inspect-the-excavator), then left and right belt speeds up to ±5.5 km/h expressed in m/s. The hydraulic circuit follows the targets. Invalid commands raise before advancing. Each step lasts 1/32 s. The default horizon is 2,304 decisions. Batches reset and finish together. A dynamics exception invalidates the block. Discard its samples, retain the inputs and reset before continuing. Replay a suspect lane separately to isolate it.
+A step takes one row per machine. Supply absolute targets in radians for swing within ±π, boom, arm and bucket within [joint travel](world.md#inspect-the-excavator), then left and right belt speeds up to ±5.5 km/h expressed in m/s. The hydraulic circuit follows the targets. Invalid commands raise before advancing. Each step lasts 1/32 s. The default horizon is 2,304 decisions. Batches reset and finish together. A dynamics exception invalidates the block. Discard its samples, retain the inputs and reset before continuing. For a suspect lane, use `read_inputs(path)` to recover the constructor settings, jobs, actions and claims. Set `count=1` and replay that lane separately to isolate it.
 
 ## What the controller sees
 
