@@ -143,3 +143,51 @@ class Monitor:
             "longest_unsupported_s": t["longest"] * self.dt,
             "peak_tilt_rad": 2 * np.arcsin(np.sqrt(np.minimum(t["sin_half_tilt_sq"], 1.0))),
         }
+
+
+@wp.kernel
+def _overlap(
+    dx: float,
+    h: wp.array3d[float],
+    pose: wp.array2d[wp.transform],
+    points: wp.array[wp.vec3],
+    runners: int,
+    peak: wp.array2d[float],
+):
+    w, k = wp.tid()
+    p = wp.transform_point(pose[w, 1], points[k])
+    n = h.shape[1]
+    x = wp.clamp((p[0] + 10.0) / dx - 0.5, 0.0, float(n - 1))
+    y = wp.clamp((p[1] + 10.0) / dx - 0.5, 0.0, float(n - 1))
+    if k < runners:
+        nearest = h[w, int(x + 0.5), int(y + 0.5)]
+        wp.atomic_max(peak, w, 0, nearest - p[2])
+    i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
+    a = wp.lerp(h[w, i, j], h[w, i + 1, j], x - float(i))
+    b = wp.lerp(h[w, i, j + 1], h[w, i + 1, j + 1], x - float(i))
+    wp.atomic_max(peak, w, 1, wp.lerp(a, b, y - float(j)) - p[2])
+
+
+class ContactScreen:
+    """Compare actual runner, cheek and shell vertices with the bed at decision boundaries."""
+
+    def __init__(self, terrain):
+        from hma.world.shell import _triangles
+
+        self.terrain = terrain
+        runners, walls = (
+            np.unique(np.vstack(list(_triangles(terrain.model, parts))).reshape(-1, 3), axis=0)
+            for parts in (("runner",), ("shell", "cheek"))
+        )
+        self.count = len(runners)
+        self.points = wp.array(np.vstack((runners, walls)), dtype=wp.vec3, device=terrain.device)
+        self.peak = wp.zeros((terrain.count, 2), dtype=float, device=terrain.device)
+
+    def observe(self):
+        t = self.terrain
+        wp.launch(
+            _overlap,
+            (t.count, len(self.points)),
+            [t.dx, t.height, t.pose, self.points, self.count, self.peak],
+            device=t.device,
+        )
