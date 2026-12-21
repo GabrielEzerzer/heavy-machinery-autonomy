@@ -2,6 +2,10 @@
 
 Watch the ZX120 [dig twice and drive along the cut](#dig-twice-and-drive-along-the-cut), inspect the machine or run the rigid ground checks. The [V1 demo](../README.md) runs separately.
 
+Use [repeatable excavation trials](trials.md) to vary the site or commands, supply delayed observations to a controller, or score a trench against the requested surface.
+
+**Reading a pour.** The three curves under the lip show mass released at different times from three points 283 mm apart. A point follows a ballistic path after release. The sphere drawn around it represents its mass at bed density. Successive spheres overlap and their sizes change with the physics rate. The shape cannot establish grain size, the width of the falling stream or the fraction that would miss a narrow container. See [the discharge limit](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/172).
+
 ## Inspect the excavator
 
 Use Python 3.12 or newer in a virtual environment with desktop OpenGL.

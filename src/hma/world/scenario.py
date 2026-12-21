@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from hma.machine.kinematics import BOOM_PIVOT
+from hma.world import scoring
 from hma.world.dig import FPS, _target, schedule
 from hma.world.material import SOILS
 from hma.world.surface import CELL_SIZES, EXTENT
@@ -25,10 +26,15 @@ class Scenario:
     seed: int
     split: str = "train"
     material: str = "sand"
+    motion_seed: int | None = None
+    sensor_seed: int | None = None
 
     def __post_init__(self):
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
             raise ValueError("Expected a nonnegative 32-bit integer seed")
+        for seed in (self.motion_seed, self.sensor_seed):
+            if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
+                raise ValueError("Expected a nonnegative 32-bit integer seed")
         if type(self.split) is not str or self.split not in _SPLITS:
             raise ValueError("Expected a train, validation or test split")
         if type(self.material) is not str or self.material not in SOILS:
@@ -37,14 +43,17 @@ class Scenario:
     def rng(self, stream: int) -> np.random.Generator:
         if type(stream) is not int or stream < 0:
             raise ValueError("Expected a nonnegative integer stream")
-        return np.random.default_rng([self.seed, _SPLITS.index(self.split), stream])
+        seed = self.seed
+        if stream in (2, 3) and self.motion_seed is not None:
+            seed = self.motion_seed
+        if stream in (10, 11) and self.sensor_seed is not None:
+            seed = self.sensor_seed
+        return np.random.default_rng([seed, _SPLITS.index(self.split), stream])
 
     def parameters(self):
         site, relief, motion = self.rng(0), self.rng(1), self.rng(2)
         return {
-            "seed": self.seed,
-            "split": self.split,
-            "material": self.material,
+            **{name: value for name, value in vars(self).items() if value is not None},
             "swing_deg": site.uniform(-14, -6),
             "near_m": site.uniform(3.65, 3.95),
             "far_m": site.uniform(5.6, 5.9),
@@ -71,6 +80,12 @@ class Scenario:
             "side_offset_m": float(BOOM_PIVOT[1]),
             "bank_slope": 0.4,
             "receive_above_y_m": 2.0,
+            "volume_tolerance": scoring.VOLUME_TOLERANCE,
+            "max_off_target": scoring.MAX_OFF_TARGET,
+            "min_delivery": scoring.MIN_DELIVERY,
+            "grade_tolerance_m": scoring.GRADE_TOLERANCE,
+            "min_cut_fraction": scoring.MIN_CUT_FRACTION,
+            "edge_tolerance_m": scoring.EDGE_TOLERANCE,
         }
 
     def _grade(self, dx):

@@ -12,7 +12,11 @@ from hma.world.experiment import run
 from hma.world.trials import Trials, _check, read_inputs
 
 
-def test_actual_command_archive_and_learning_use_only_train_sites(tmp_path):
+def test_actual_command_archive_and_learning_use_only_train_sites(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from hma.world.material import SOILS
+
     env = Trials(dx=0.1, horizon=32)
     job = Scenario(71)
     actions = job.commands()[:32, None]
@@ -30,6 +34,10 @@ def test_actual_command_archive_and_learning_use_only_train_sites(tmp_path):
     assert jobs == [job] and claims.tolist() == [True]
     other = run(Trials(**config), jobs, replay, claimed=claims)
     assert other["results"] == result["results"]
+    with monkeypatch.context() as m:
+        m.setitem(SOILS, "sand", replace(SOILS["sand"], stiffness=6e6))
+        with pytest.raises(ValueError, match="changed site"):
+            read_inputs(path)
     with np.load(path) as a:
         config = a["config"].item().replace('"seed": 71', '"seed": 70')
     np.savez(path, config=config, actions=actions, claims=claims)
@@ -66,6 +74,12 @@ def test_repeated_observations_and_unfinished_claim():
         "side_offset_m",
         "bank_slope",
         "receive_above_y_m",
+        "volume_tolerance",
+        "max_off_target",
+        "min_delivery",
+        "grade_tolerance_m",
+        "min_cut_fraction",
+        "edge_tolerance_m",
     }
 
     def run(claim):
@@ -126,6 +140,51 @@ def test_stop_blocks_future_observations_and_score(monkeypatch):
     assert w.finish()[0]["steps"] == 8
 
 
+@pytest.mark.parametrize("channel", ["work", "ground"])
+def test_transient_fault_is_sticky_within_a_decision(monkeypatch, channel):
+    env = Trials(dx=0.1)
+    job = Scenario(83)
+    env.reset([job])
+    circuit = env._cpu.circuit
+    settle = circuit.settle
+
+    def damage(data):
+        settle(data)
+        if data.time <= 2 / env.hz:
+            sign = 1 if data.time == 1 / env.hz else -1
+            if channel == "ground":
+                env._terrain.height.numpy()[0, 10:20, 10:20] += 0.0625 * sign
+            else:
+                circuit.sample["work"] += 1000 * sign
+                circuit.sample["residual"] -= 1000 * sign
+
+    monkeypatch.setattr(circuit, "settle", damage)
+    with pytest.raises(RuntimeError, match="substep"):
+        env.step(job.commands()[:1])
+    with pytest.raises(RuntimeError):
+        env.finish()
+
+
+def test_masked_input_and_rounded_limits():
+    from hma.machine.kinematics import JOINT_LIMITS
+    from hma.world.drive import SPEED
+
+    env = Trials(dx=0.1)
+    job = Scenario(83)
+    env.reset([job])
+    hidden = np.ma.array(job.commands()[0], mask=[0, 0, 0, 0, 1, 1])
+    with pytest.raises(ValueError):
+        env.step([hidden])
+    with pytest.raises(ValueError):
+        env.finish(claimed=np.ma.array([True], mask=True))
+    high = np.array([np.pi, *(b for _, b in JOINT_LIMITS.values()), SPEED, SPEED])
+    rounded = high.astype(np.float32)
+    with pytest.raises(ValueError):
+        env.step([np.nextafter(rounded, np.float32(np.inf))])
+    env.step([rounded])
+    assert (env._actions[-1] <= high).all()
+
+
 def test_contact_screen_matches_independent_mesh_interpolation():
     from hma.world.verify import _RUNNERS, _overlap
 
@@ -165,3 +224,12 @@ def test_seeded_batch_isolation_and_cpu_parity():
         flipped = gpu.step(row[::-1])
     np.testing.assert_allclose(vector(flipped[1]), vector(a), atol=1e-5)
     assert gpu.finish()[1]["shaft_j"] == pytest.approx(left["shaft_j"])
+    gpu.reset(jobs)
+    ground = gpu._terrain.height
+    damaged = ground.numpy()
+    damaged[1, 10:20, 10:20] += 0.0625
+    ground.assign(damaged)
+    with pytest.raises(RuntimeError, match=r"soil mass balance in worlds \[1\]"):
+        gpu.step(cmds[0])
+    gpu.reset(jobs)
+    gpu.step(cmds[0])

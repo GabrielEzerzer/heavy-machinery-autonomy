@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 from time import perf_counter
 
@@ -124,15 +126,16 @@ def main():
             config["hz"] = args.hz
         actions = np.stack([j.commands(challenge=args.challenge) for j in jobs], axis=1)
         claimed = None
-    env = Trials(len(jobs), material=jobs[0].material, device=args.device, **config)
     if args.learn and any(j.split != "train" for j in jobs):
         parser.error("Learning requires training sites")
-    try:
-        report = run(env, jobs, actions, claimed=claimed, learn=args.learn)
-    finally:
-        env.close()
-        if not args.replay:
-            env.save_inputs(args.inputs)
+    with redirect_stdout(sys.stderr):
+        env = Trials(len(jobs), material=jobs[0].material, device=args.device, **config)
+        try:
+            report = run(env, jobs, actions, claimed=claimed, learn=args.learn)
+        finally:
+            env.close()
+            if not args.replay:
+                env.save_inputs(args.inputs)
     report.update(
         jobs=[j.parameters() for j in jobs],
         dx=env.dx,

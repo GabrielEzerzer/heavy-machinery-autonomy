@@ -8,6 +8,7 @@ import pytest
 
 from hma.world import camera
 from hma.world.articulation import articulated_model, sync
+from hma.world.material import SAND
 from hma.world.surface import paint, update_surface
 from hma.world.viewer import _scene
 
@@ -61,7 +62,28 @@ def world():
     mj.mj_resetDataKeyframe(model, data, 0)
     sync(model, data)
     update_surface(model, np.zeros((200, 200)))
-    return SimpleNamespace(model=model, data=data, scene="dig", hz=256)
+    return SimpleNamespace(
+        model=model,
+        data=data,
+        scene="dig",
+        hz=256,
+        soil=SAND,
+        particles=np.empty((0, 4)),
+        inventory=np.zeros(4),
+    )
+
+
+def test_rgb_scene_shows_carried_and_airborne_soil(world):
+    scene = _scene(world)
+    camera._update_scene(world, scene)
+    before = scene.ngeom
+    world.inventory[1] = 100
+    world.particles = np.array([[4.0, 0.1, 0.5, 0.5], [4.1, 0.1, 0.6, 0.4]])
+    camera._update_scene(world, scene)
+    assert scene.ngeom == before + 3
+    for i, particle in enumerate(world.particles):
+        np.testing.assert_allclose(scene.geoms[before + i].pos, particle[:3])
+    assert scene.geoms[before + 2].type == mj.mjtGeom.mjGEOM_ELLIPSOID
 
 
 def test_view_follows_house_and_excludes_viewer_annotations(world):

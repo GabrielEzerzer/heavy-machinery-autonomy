@@ -58,6 +58,19 @@ def test_repeatable_streams_and_independent_cases():
         assert not np.array_equal(other.commands()[:, 4:], rows[:, 4:])
 
 
+def test_paired_conditions_keep_site_fixed():
+    base = Scenario(51, "test")
+    moved = replace(base, motion_seed=0)
+    noisy = replace(base, sensor_seed=0)
+    for job in (moved, noisy):
+        np.testing.assert_array_equal(job.bed(0.1), base.bed(0.1))
+        np.testing.assert_array_equal(job.target(0.1), base.target(0.1))
+        assert job.specification() == base.specification()
+    assert not np.array_equal(moved.commands(challenge=True), base.commands(challenge=True))
+    np.testing.assert_array_equal(noisy.commands(challenge=True), base.commands(challenge=True))
+    assert base.rng(10).random() == moved.rng(10).random() != noisy.rng(10).random()
+
+
 @pytest.mark.parametrize("dx", CELL_SIZES)
 def test_absolute_grade_and_work_areas(dx):
     job = Scenario(19)

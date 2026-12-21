@@ -7,7 +7,7 @@ import numpy as np
 
 from hma.world.dig import FPS
 from hma.world.surface import _GROUND
-from hma.world.viewer import _scene
+from hma.world.viewer import _material, _scene
 
 WIDTH, HEIGHT = 320, 180
 FOV_Y_DEG = 60.0
@@ -41,6 +41,7 @@ def _update_scene(world, scene):
         if geom.type == mj.mjtGeom.mjGEOM_HFIELD:
             geom.matid = geom.texid = -1
             geom.rgba[:3] = _GROUND
+    _material(world, scene)
 
 
 class _CabView:

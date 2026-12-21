@@ -8,7 +8,7 @@ from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
 from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
 from hma.world.clearance import CLEARANCE_BIT, Clearance
-from hma.world.monitor import Monitor
+from hma.world.monitor import Monitor, check_balance
 from hma.world.terrain import Terrain
 
 
@@ -187,6 +187,7 @@ class Batch:
             if isinstance(self.terrain, Terrain):
                 self.terrain.check_end(self.d)
             if flags.any():
+                check_balance(flags)
                 raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
 
     def snapshot(self):

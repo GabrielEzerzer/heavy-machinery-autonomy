@@ -2,6 +2,13 @@
 
 import numpy as np
 
+VOLUME_TOLERANCE = 0.05
+MAX_OFF_TARGET = 0.01
+MIN_DELIVERY = 0.95
+GRADE_TOLERANCE = 0.05
+MIN_CUT_FRACTION = 0.75
+EDGE_TOLERANCE = 0.002
+
 
 def _finite(value, shape):
     a = np.asarray(value)
@@ -20,7 +27,8 @@ def score(
 
     Illustrative limits relative to requested volume: 5% each missing and excess,
     1% unintended cuts plus misplaced fill, 95% net delivery. Require 75% of each
-    requested depth, 50 mm local errors at most and an empty bucket and air.
+    requested depth within a 2 mm allowance at the bank edge, 50 mm local
+    errors at most and an empty bucket and air.
     """
     shape = np.shape(initial)
     masks = (excavation, receiving)
@@ -64,7 +72,11 @@ def score(
         raise ValueError("Ground, bucket, flight and cumulative soil inventory disagree")
 
     grade = height - target
-    grade_error = max(-grade.min(), grade[~receiving].max())
+    grade_error = max(
+        abs(grade[trench]).max(),
+        -change[~trench].min(),
+        change[~receiving].max(),
+    )
     remaining = grade[trench] + compaction[trench]
     missing = np.maximum(remaining, 0).sum() * area
     overdig = -np.minimum(remaining, 0).sum() * area
@@ -74,11 +86,11 @@ def score(
     excess = max(0, remaining.max(), other_fill.max())
     min_fraction = 1 - (remaining / depth).max()
     complete = (
-        max(missing, overdig) <= 0.05 * requested
-        and off_target <= 0.01 * requested
-        and delivered >= 0.95 * requested * density
-        and max(grade_error, excess) <= 0.05
-        and min_fraction >= 0.75
+        max(missing, overdig) <= VOLUME_TOLERANCE * requested
+        and off_target <= MAX_OFF_TARGET * requested
+        and delivered >= MIN_DELIVERY * requested * density
+        and max(grade_error, excess) <= GRADE_TOLERANCE
+        and np.all(remaining <= np.maximum(EDGE_TOLERANCE, (1 - MIN_CUT_FRACTION) * depth))
         and held == airborne == 0
     )
     metrics = dict(

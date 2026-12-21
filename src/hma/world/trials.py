@@ -9,22 +9,26 @@ import numpy as np
 
 from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
 from hma.world.articulation import articulated_model, sync
+from hma.world.cycle import _signature
 from hma.world.dig import FPS, Dig
 from hma.world.drive import SPEED
 from hma.world.material import SOILS
-from hma.world.monitor import ContactScreen
+from hma.world.monitor import Audit, ContactScreen
 from hma.world.scenario import Scenario
 from hma.world.scoring import score
 from hma.world.sensors import Sensors
 from hma.world.surface import CELL_SIZES, update_surface
 
 _LO, _HI = np.array(list(JOINT_LIMITS.values())).T
+_MIN = np.r_[-np.pi, _LO, -SPEED, -SPEED]
+_MAX = np.r_[np.pi, _HI, SPEED, SPEED]
 
 
 def _identity(jobs, dx):
     digest = hashlib.sha256()
     for job in jobs:
         digest.update(json.dumps(job.parameters(), sort_keys=True).encode())
+        digest.update(json.dumps(vars(SOILS[job.material]), sort_keys=True).encode())
         for array in (job.bed(dx), job.target(dx), *job.masks(dx)):
             digest.update(array.tobytes())
     return digest.hexdigest()
@@ -78,6 +82,7 @@ class Trials:
         ideal=False,
         camera=False,
         horizon=72 * FPS,
+        expected_model=None,
     ):
         if type(count) is not int or count < 1 or type(horizon) is not int or horizon < 1:
             raise ValueError("Expected positive world and decision counts")
@@ -88,12 +93,14 @@ class Trials:
         self.count, self.device, self.material = count, device, material
         self.dx, self.hz, self.horizon = dx, hz, horizon
         self.ideal, self.camera = ideal, camera
+        self.scene, self.soil = "dig", SOILS[material]
         self._camera = None
         self._active = False
         self._jobs = ()
         if device == "cpu":
             self._cpu = Dig(device=device, dx=dx, hz=hz, material=material)
             self.model, self.data = self._cpu.model, self._cpu.data
+            self._signature = self._cpu._signature
             self._engine = self._cpu
         else:
             from hma.world.batch import Batch
@@ -101,10 +108,14 @@ class Trials:
 
             self.model = articulated_model(tracks=True, soil_dx=dx)
             self.model.opt.timestep = 1 / hz
+            self._signature = _signature(self.model)
             self.data = mj.MjData(self.model)
             terrain = Terrain(self.model, count, dx, device, SOILS[material])
             self._engine = Batch(self.model, count, device=device, terrain=terrain)
+        if expected_model is not None and self._signature != expected_model:
+            raise ValueError("Machine model differs from saved inputs")
         self._terrain = self._engine.terrain
+        self._engine.monitor.audit = Audit(self._terrain)
         self._screen = ContactScreen(self._terrain)
 
     def close(self):
@@ -128,7 +139,10 @@ class Trials:
         self._screen.peak.zero_()
         self._peaks = np.zeros((self.count, 2))
         self._peak_ticks = np.zeros((self.count, 2), dtype=int)
-        self._terrain.height.assign(np.stack([j.bed(self.dx) for j in jobs]))
+        initial = np.stack([j.bed(self.dx) for j in jobs])
+        self._terrain.height.assign(initial)
+        oil = self._cpu.circuit.sample if self.device == "cpu" else self._engine.snapshot()[3]
+        self._engine.monitor.audit.reset(initial, oil["stored"])
         self._sensors = [Sensors(j.rng(10), ideal=self.ideal) for j in jobs]
         if self.camera:
             from hma.world.camera import Camera
@@ -154,26 +168,32 @@ class Trials:
             self.data.qpos[:], self.data.qvel[:] = q[0], v[0]
             sync(self.model, self.data)
             update_surface(self.model, self._terrain.height.numpy()[0])
+            self.inventory = self._terrain.tool.inventory.numpy()[0]
+            particles = self._terrain.tool.particles.numpy()[0]
+            self.particles = particles[particles[:, 3] > 0]
             packets[0].update(self._camera.observe(self.tick))
         return packets
 
     def step(self, actions):
         if not self._active or self.tick >= self.horizon:
             raise RuntimeError("Reset before stepping")
-        a = np.asarray(actions)
+        a = np.ma.asarray(actions)
+        if a.dtype.kind not in "iuf" or np.ma.is_masked(a):
+            raise ValueError("Expected unmasked real targets")
+        lo, hi = _MIN - LIMIT_TOLERANCE, _MAX + LIMIT_TOLERANCE
+        if a.dtype == np.float32:
+            lo = np.minimum(lo, _MIN.astype(np.float32))
+            hi = np.maximum(hi, _MAX.astype(np.float32))
+        a = np.asarray(a, dtype=float)
         if (
             a.shape != (self.count, 6)
-            or a.dtype.kind not in "iuf"
-            or np.ma.is_masked(actions)
             or not np.isfinite(a).all()
-            or (a[:, 1:4] < _LO - LIMIT_TOLERANCE).any()
-            or (a[:, 1:4] > _HI + LIMIT_TOLERANCE).any()
-            or (abs(a[:, 0].astype(float)) > np.pi).any()
-            or (abs(a[:, 4:].astype(float)) > SPEED).any()
+            or (a < lo).any()
+            or (a > hi).any()
         ):
             raise ValueError("Expected reachable swing, boom, arm, bucket and belt targets")
         self._active = False
-        self._actions.append(a.astype(float))
+        self._actions.append(np.clip(a, _MIN, _MAX))
         commands = np.repeat(self._actions[-1][None], self.hz // FPS, axis=0)
         if self.device == "cpu":
             self._cpu._cpu(commands[:, 0])
@@ -198,10 +218,10 @@ class Trials:
             raise RuntimeError("No valid rollout to score")
         if claimed is None:
             claimed = np.zeros(self.count, bool)
-        claims = np.asarray(claimed)
-        if claims.shape != (self.count,) or claims.dtype != bool:
+        claims = np.ma.asarray(claimed)
+        if claims.shape != (self.count,) or claims.dtype != bool or np.ma.is_masked(claims):
             raise ValueError("Expected one boolean finish claim per world")
-        self._claims = claims.copy()
+        self._claims = np.array(claims)
         self.close()
         summary = self._engine.monitor.read()
         if (abs(summary["residual_j"]) > 0.02 * summary["shaft_j"] + 1e-6).any():
@@ -244,6 +264,7 @@ class Trials:
             raise RuntimeError("Reset before saving inputs")
         config = dict(
             schema=1,
+            expected_model=self._signature,
             jobs=[vars(j) for j in self._jobs],
             dx=self.dx,
             hz=self.hz,
@@ -255,5 +276,10 @@ class Trials:
         actions = np.asarray(self._actions, dtype=float).reshape(-1, self.count, 6)
         with Path(path).open("xb") as stream:
             np.savez_compressed(
-                stream, config=json.dumps(config), actions=actions, claims=self._claims
+                stream,
+                config=json.dumps(config),
+                actions=actions,
+                claims=self._claims,
+                device=str(self.device),
+                soil=json.dumps(vars(self.soil)),
             )

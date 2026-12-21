@@ -9,11 +9,22 @@ from hma.world.gpu_hydraulic import AUXILIARY, EFFICIENCY, INLET, LIMIT, MAX_FLO
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 
+_MASS = 1 << 28
+_ENERGY = 1 << 27
+
+
+def check_balance(flags):
+    for bit, name in ((_MASS, "soil mass"), (_ENERGY, "hydraulic energy")):
+        worlds = np.flatnonzero(flags & bit)
+        if worlds.size:
+            raise RuntimeError(f"Invalid substep {name} balance in worlds {worlds}. Discard run.")
+
 
 @wp.struct
 class _Totals:
     shaft_j: F
     residual_j: F
+    max_step_residual_fraction: F
     max_power_w: F
     max_pressure_pa: F
     volume_error: F
@@ -45,6 +56,9 @@ def _observe(
     t = totals[w]
     t.shaft_j += s.shaft * dt
     t.residual_j += s.residual
+    if s.shaft > F(0.0):
+        error = wp.abs(s.residual) / (s.shaft * dt)
+        t.max_step_residual_fraction = wp.max(t.max_step_residual_fraction, error)
     t.max_power_w = wp.max(t.max_power_w, s.shaft)
     t.volume_error += s.volume_error
     x, y = F(q[w, 4]), F(q[w, 5])
@@ -115,6 +129,7 @@ class Monitor:
         self.dt = terrain.dt
         self.loads = terrain.tracks.loads
         self.totals = wp.zeros(terrain.count, dtype=_Totals, device=terrain.device)
+        self.audit = None
 
     def reset(self, data, oil, power, key=None):
         if self.totals.device.is_cpu:
@@ -127,22 +142,110 @@ class Monitor:
         else:
             wp.launch(_reset, len(self.totals), [key, self.totals], device=self.totals.device)
             q, flags = data.qpos, data.overflow
+        self._oil, self._flags = oil, flags
         self._inputs = [F(self.dt), F(power), q, self.loads, oil, self.totals, flags]
 
     def observe(self):
         wp.launch(_observe, len(self.totals), self._inputs, device=self.totals.device)
+        if self.audit is not None:
+            self.audit.observe(self._oil, self._flags)
         if self.totals.device.is_cpu and self.flags[0]:
+            check_balance(self.flags)
             raise RuntimeError("Invalid excavation substep. Discard run.")
 
     def read(self):
         """Return cumulative per-world snapshots. Pressure is the highest settled port pressure."""
         t = self.totals.numpy()
-        fields = ("shaft_j", "residual_j", "max_power_w", "max_pressure_pa", "steps")
+        fields = (
+            "shaft_j",
+            "residual_j",
+            "max_step_residual_fraction",
+            "max_power_w",
+            "max_pressure_pa",
+            "steps",
+        )
         return {
             **{name: t[name].copy() for name in fields},
             "longest_unsupported_s": t["longest"] * self.dt,
             "peak_tilt_rad": 2 * np.arcsin(np.sqrt(np.minimum(t["sin_half_tilt_sq"], 1.0))),
         }
+
+
+@wp.kernel
+def _mass(h: wp.array3d[float], c: wp.array3d[float], total: wp.array[F]):
+    w, lane = wp.tid()
+    n = h.shape[1]
+    value = F(0.0)
+    for k in range(lane, n * n, 2048):
+        i, j = k // n, k % n
+        value += F(h[w, i, j]) + F(c[w, i, j])
+    wp.atomic_add(total, w, value)
+
+
+@wp.kernel
+def _audit(
+    kg_per_m: F,
+    dt: F,
+    oil: wp.array[Sample],
+    inv: wp.array2d[F],
+    air: wp.array[F],
+    ground: wp.array[F],
+    initial: wp.array[F],
+    stored: wp.array[F],
+    flags: wp.array[int],
+):
+    w = wp.tid()
+    s = oil[w]
+    residual = (s.shaft - s.loss) * dt - s.work - (s.stored - stored[w])
+    stored[w] = s.stored
+    mass = (ground[w] - initial[w]) * kg_per_m + inv[w, 1] + air[w]
+    ledger = inv[w, 0] - inv[w, 1] - inv[w, 2] - inv[w, 3]
+    limit = wp.max(F(0.1), F(0.001) * inv[w, 0])
+    if (
+        not wp.isfinite(mass)
+        or not wp.isfinite(ledger)
+        or wp.abs(mass) > limit
+        or wp.abs(ledger) > limit
+    ):
+        flags[w] = flags[w] | _MASS
+    tolerance = F(0.02) * s.shaft * dt + F(1e-6)
+    if wp.abs(residual) > tolerance or wp.abs(residual - s.residual) > F(1e-6):
+        flags[w] = flags[w] | _ENERGY
+
+
+class Audit:
+    """Reconstruct the balance at every physics step, including steps hidden by a graph."""
+
+    def __init__(self, terrain):
+        self.terrain = terrain
+        self.ground = wp.empty(terrain.count, dtype=F, device=terrain.device)
+        self.initial = wp.empty_like(self.ground)
+        self.stored = wp.empty_like(self.ground)
+
+    def reset(self, height, stored):
+        self.initial.assign(height.sum(axis=(1, 2), dtype=float))
+        self.stored.assign(np.asarray(stored, dtype=float).reshape(-1).copy())
+
+    def observe(self, oil, flags):
+        t = self.terrain
+        self.ground.zero_()
+        wp.launch(_mass, (t.count, 2048), [t.height, t.compaction, self.ground], device=t.device)
+        wp.launch(
+            _audit,
+            t.count,
+            [
+                t.tool._kg_per_m,
+                F(t.dt),
+                oil,
+                t.tool.inventory,
+                t.tool.airborne,
+                self.ground,
+                self.initial,
+                self.stored,
+                flags,
+            ],
+            device=t.device,
+        )
 
 
 @wp.kernel

@@ -80,13 +80,33 @@ def test_one_shallow_untouched_cell_fails_even_within_volume_and_grade_limits():
 
 
 @pytest.mark.parametrize("column", [0, 1, 2])
-def test_deep_local_settlement_fails_even_with_all_material_delivered(column):
+def test_settlement_only_affects_grade_in_requested_trench(column):
     job = _job()
     job["height"][1, column] -= 0.0625
     job["compaction"][1, column] = 0.0625
     result = score(**job)
-    assert result["max_grade_error_m"] == 0.0625
-    assert not result["complete"]
+    assert result["max_grade_error_m"] == (0.0625 if column == 0 else 0)
+    assert result["complete"] == (column != 0)
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+def test_millimetre_residue_at_tapered_bank_and_rut_outside_trench(dx):
+    from hma.world.scenario import Scenario
+
+    job = Scenario(0)
+    initial, target = job.bed(dx), job.target(dx)
+    trench, receiving = job.masks(dx)
+    height = np.minimum(initial.astype(float), target.astype(float) + 0.001)
+    cut = (initial - height).sum()
+    height[receiving] += cut / receiving.sum()
+    kg = cut * 1600 * dx**2
+    c = np.zeros_like(height)
+    c[0, 0] = 0.09
+    result = score(
+        initial, target, trench, receiving, height - c, c, [kg, 0, 0, kg], 0, dx=dx, density=1600
+    )
+    assert result["complete"] and result["min_cut_fraction"] == 0
+    assert result["max_grade_error_m"] == pytest.approx(0.001)
 
 
 def test_net_receiving_gain_and_off_target_cuts_include_every_cell():

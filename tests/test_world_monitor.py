@@ -29,6 +29,7 @@ def test_native_substeps_and_reset():
         - oil["loss"].sum() / w.hz
         - oil["work"].sum()
         - (oil["stored"][-1] - initial),
+        "max_step_residual_fraction": np.max(abs(oil["residual"]) * w.hz / oil["shaft"]),
         "max_power_w": oil["shaft"].max(),
         "max_pressure_pa": oil["pressure"].max(),
         "longest_unsupported_s": 0.0,
