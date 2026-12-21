@@ -35,9 +35,10 @@ def test_two_pass_recording_and_missing_support(tmp_path):
     frames[FPS:swing, 8] -= 0.14 * np.sin(np.linspace(0, np.pi, swing - FPS))
     frames[drive:, 11:nq] = frames[drive, 11:nq]
     frames[drive:, nq + 10 : nq + live.model.nv] = 0
+    frames[live._stages.index("Return 1") + 1 :, -12:-10] += 0.01
     np.savez(path, **data)
     errors = verify(path)["failures"]
-    for reason in ("Cut above soil", "Pose disagrees", "Belt travel"):
+    for reason in ("Cut above soil", "Pose disagrees", "Belt travel", "Unexpected cutting"):
         assert any(reason in error for error in errors), reason
     frames[:] = valid
     frames[FPS, -8:-6] = 0
@@ -65,6 +66,7 @@ def test_two_pass_recording_and_missing_support(tmp_path):
         "Release away",
         "underground",
         "empty",
-        "velocity",
+        "Drive displacement disagrees with recorded velocity",
+        "Insufficient progress before braking",
     ):
         assert any(reason in error for error in errors), reason

@@ -162,6 +162,9 @@ def verify(path):
         failures.append("Settled loads differ from machine weight by more than 1%")
     if np.any(w._frames[FPS:, -8:-6] <= 0):
         failures.append("Missing track support after settling")
+    for frame in np.flatnonzero(np.diff(w._frames[:, -12]) > 1e-8):
+        if not w._stages[frame].startswith(("Enter ", "Cut ", "Curl ", "Lift ")):
+            failures.append(f"Unexpected cutting during {w._stages[frame]} at frame {frame + 1}")
     passes = [_pass(w, i, failures) for i in (1, 2)]
     w.step(w._stages.index("Drive") - w.index)
     parked = w.data.qpos[:2].copy()
@@ -183,8 +186,6 @@ def verify(path):
     final = w.earthwork()
     if w.data.qpos[0] - parked[0] <= 7.5 or np.linalg.norm(w.data.qvel[:3]) > 0.01:
         failures.append("Incomplete drive or failure to stop")
-    if abs(final["cut_kg"] - before["cut_kg"]) > 0.1:
-        failures.append("Cutting continued during travel")
     with Path(path).open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     with np.load(path, allow_pickle=False) as archive:
