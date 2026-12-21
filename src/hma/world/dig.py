@@ -100,6 +100,7 @@ class Dig:
         self._signature = _signature(model)
         if replay is None:
             try:
+                from hma.world.monitor import Monitor
                 from hma.world.terrain import Terrain
 
                 self.terrain = Terrain(model, 1, dx, device, self.soil)
@@ -108,6 +109,9 @@ class Dig:
                     from hma.world.batch import Batch
 
                     self.batch = Batch(model, 1, device=device, terrain=self.terrain)
+                    self.monitor = self.batch.monitor
+                else:
+                    self.monitor = Monitor(self.terrain)
             except ModuleNotFoundError as e:
                 if e.name not in ("warp", "mujoco_warp"):
                     raise
@@ -152,6 +156,7 @@ class Dig:
             else:
                 self.terrain.reset()
                 self.circuit = hydraulic.Circuit(self.model, self.data)
+                self.monitor.reset(self.data, self.circuit.sample, self.circuit.power)
             self._sample()
         update_surface(self.model, self.height)
 
@@ -224,6 +229,13 @@ class Dig:
             self.circuit.apply(d, self.circuit.request(m, d, row[:4], *row[4:]))
             mj.mj_step2(m, d)
             self.circuit.settle(d)
+            if not (
+                np.isfinite(d.qpos).all()
+                and np.isfinite(d.qvel).all()
+                and np.isfinite(d.ctrl).all()
+            ):
+                raise RuntimeError("Invalid excavation dynamics")
+            self.monitor.observe()
 
     def step(self, count=1):
         if type(count) is not int or count < 1:

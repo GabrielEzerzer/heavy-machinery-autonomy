@@ -1,0 +1,117 @@
+"""Check per-substep accounting independently of the 32 Hz excavation recording."""
+
+import os
+
+import numpy as np
+import pytest
+
+from hma.world import hydraulic, pumps, transmission
+from hma.world.dig import Dig
+
+pytest.importorskip("warp")
+
+
+def test_native_substeps_and_reset():
+    w = Dig(device="cpu", dx=0.1)
+    monitor = w.monitor
+    before = monitor.read()
+    initial = float(w.circuit.sample["stored"])
+    samples, tilts = [], []
+    for row in w.commands[:8]:
+        w._cpu(row[None])
+        samples.append(w.circuit.sample.copy())
+        tilts.append(2 * np.arcsin(np.linalg.norm(w.data.qpos[4:6])))
+    oil = np.array(samples)
+    shaft = oil["shaft"].sum() / w.hz
+    expected = {
+        "shaft_j": shaft,
+        "residual_j": shaft
+        - oil["loss"].sum() / w.hz
+        - oil["work"].sum()
+        - (oil["stored"][-1] - initial),
+        "max_power_w": oil["shaft"].max(),
+        "max_pressure_pa": oil["pressure"].max(),
+        "longest_unsupported_s": 0.0,
+        "peak_tilt_rad": max(tilts),
+        "steps": len(samples),
+    }
+    summary = monitor.read()
+    for key, value in expected.items():
+        assert before[key].shape == (1,) and before[key][0] == 0
+        assert summary[key][0] == pytest.approx(value, abs=1e-10)
+    w.reset()
+    assert all(not values.any() for values in monitor.read().values())
+    w.step()
+    assert monitor.read()["steps"][0] == len(samples)
+    assert monitor.read()["shaft_j"][0] == shaft
+
+
+def test_unloaded_streak_ignores_settling_and_resets_on_either_track(monkeypatch):
+    w = Dig(device="cpu", dx=0.1)
+    loads = w.terrain.tracks.loads.numpy()[0]
+    sequence = iter([(0, 0)] * (w.hz + 2) + [(1, 0), (0, 0), (0, 1)] + [(0, 0)] * 3)
+    settle = w.circuit.settle
+
+    def override(data):
+        settle(data)
+        loads[:] = next(sequence)
+
+    monkeypatch.setattr(w.circuit, "settle", override)
+    w._cpu(w.commands[: w.hz + 3])
+    assert w.monitor.read()["longest_unsupported_s"][0] == 2 / w.hz
+    w._cpu(w.commands[:5])
+    assert w.monitor.read()["longest_unsupported_s"][0] == 3 / w.hz
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("loss", -1.0),
+        ("shaft", hydraulic.RATED + 1),
+        ("pressure", transmission.LIMIT[0, 0] + 1),
+        ("rail", pumps.RELIEF + 1),
+        ("work", np.nan),
+        ("makeup", np.inf),
+    ],
+)
+def test_invalid_intermediate_sample_is_rejected(monkeypatch, name, value):
+    w = Dig(device="cpu", dx=0.1)
+    settle = w.circuit.settle
+
+    def damage(data):
+        settle(data)
+        if data.time == 1 / w.hz:
+            w.circuit.sample[name].flat[0] = value
+
+    monkeypatch.setattr(w.circuit, "settle", damage)
+    with pytest.raises(RuntimeError, match="Invalid"):
+        w._cpu(w.commands[:3])
+
+
+@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+def test_cuda_graph_and_masked_reset():
+    from hma.world.articulation import articulated_model
+    from hma.world.batch import Batch
+    from hma.world.dig import schedule
+    from hma.world.terrain import Terrain
+
+    model = articulated_model(tracks=True, soil_dx=0.1)
+    batch = Batch(model, 2, terrain=Terrain(model, 2, 0.1, "cuda:0"))
+    block = np.repeat(schedule()[0][:8, None], 2, axis=1)
+    block[:, 1, 0] += 0.1
+    batch.run(block)
+    before = batch.monitor.read()
+    assert before["shaft_j"][0] != before["shaft_j"][1]
+    batch.reset(np.array([True, False]))
+    for name, value in batch.monitor.read().items():
+        np.testing.assert_array_equal(value, [0, before[name][1]])
+    batch.run(block[:1])
+    after = batch.monitor.read()
+    _, _, _, oil = batch.snapshot()
+    np.testing.assert_array_equal(after["steps"], [1, 9])
+    for name, delta in (("shaft_j", oil["shaft"] * batch.dt), ("residual_j", oil["residual"])):
+        np.testing.assert_allclose(after[name], delta + [0, before[name][1]], atol=1e-10)
+    assert after["max_pressure_pa"][0] == oil["pressure"][0].max()
+    assert after["max_power_w"][0] == oil["shaft"][0]
+    batch.reset()
+    assert all(not values.any() for values in batch.monitor.read().values())
