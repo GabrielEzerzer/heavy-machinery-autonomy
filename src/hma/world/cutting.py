@@ -310,15 +310,16 @@ def _cut(
     )
     cut = wp.float64(0.0)
     scoop = wp.float64(0.0)
-    if has_previous:
+    old_edge = wp.transform_point(previous[w], _TIP)
+    old_span = wp.transform_vector(previous[w], wp.vec3(0.0, 1.0, 0.0))
+    travel = edge - old_edge
+    if has_previous and (wp.length_sq(travel) > 0.0 or wp.length_sq(span - old_span) > 0.0):
         lip = _Lip()
         lip.span = span
         lip.mouth = mouth
         lip.load_z = origin[2] + centre[2]
         lip.spill_z = cutter[2]
         available = room / kg_per_m if slide <= 0.0 else wp.float64(0.0)
-        old_edge = wp.transform_point(previous[w], _TIP)
-        travel = edge - old_edge
         horizontal = wp.vec3(span[1], -span[0], 0.0)
         normal = wp.normalize(horizontal)
         direction = wp.sign(wp.dot(normal, travel)) * normal
@@ -392,7 +393,6 @@ def _cut(
             distance = wp.dot(speed, normal) * dt + offset * turn
             if distance == 0.0 and turn == 0.0:
                 distance = wp.dot(travel, normal)
-                old_span = wp.transform_vector(previous[w], wp.vec3(0.0, 1.0, 0.0))
                 turn = wp.dot(span - old_span, normal)
                 distance += offset * turn
             variance = wp.max(0.0, 0.25 * _WIDTH * _WIDTH - offset * offset) / 3.0

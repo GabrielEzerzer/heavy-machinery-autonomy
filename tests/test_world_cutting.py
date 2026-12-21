@@ -74,6 +74,19 @@ class Bed:
         return inventory
 
 
+def test_short_pulls_separated_by_holds(device):
+    bed = Bed(device, dt=1 / 256)
+    bed.step(0, -0.1, pitch=125)
+    for i in range(1, 257):
+        x = -0.05 * i / 256
+        bed.step(x, -0.1, pitch=125, velocity=(-0.05, 0, 0))
+        if i % 8 == 0:
+            for _ in range(8):
+                bed.step(x, -0.1, pitch=125)
+    assert bed.tool.inventory.numpy()[0, 1] == pytest.approx(0.85 * 0.05 * 0.1 * 1600, abs=0.001)
+    bed.check_mass()
+
+
 @pytest.mark.parametrize("depth", [0.0, 0.1, 0.4])
 def test_passive_pressure_and_wrist_work(device, depth):
     bed = Bed(device)
