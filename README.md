@@ -2,7 +2,7 @@
 
 Can one controller run an excavator it has never seen? I built a simulated 12-tonne hydraulic excavator where every run draws a different machine: slower or faster valves, worn pumps, slack in the joints, different weights, late and noisy sensors. It has to prop itself up on its bucket, and turn its tracks to a new heading while it's up there, on all of them without retuning.
 
-The best propping controller combined calibration with a learned correction. The best turning controller used calibration alone. The [V1 study](docs/results.md) is complete. In the [V2 simulator](docs/world.md), a scripted hydraulic excavator digs twice and drives across the trench.
+The best propping controller combined calibration with a learned correction. The best turning controller used calibration alone. The [V1 study](docs/results.md) is complete. In the [V2 simulator](docs/world.md), a scripted hydraulic excavator digs twice and drives with one track along the cut.
 
 <img src="docs/demo.gif" width="800" alt="Four copies of the same drawn excavator propping on its bucket, each run by a different controller, with a plot of commanded and measured tilt beside each: the baseline and the controller after 0.4M steps of training lift late and fail, the controller after 6.7M steps overshoots and fails, and the controller after calibration follows the command and passes">
 
