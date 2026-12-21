@@ -1,5 +1,5 @@
-"""Integrate bed pressure on downward projections and drag on leading bucket faces.
-Each patch can return at most the elastic work it absorbed during this contact.
+"""Integrate bearing and drag on bucket steel and push loose soil ahead of leading faces.
+The tool pays for any increase in gravitational energy in addition to dissipative drag.
 """
 
 import mujoco as mj
@@ -7,8 +7,42 @@ import numpy as np
 import warp as wp
 
 from hma.machine.kinematics import BUCKET_LENGTH
+from hma.world.balance import PAYLOAD_CENTRE
 from hma.world.cutting import _TOOTH
-from hma.world.footprint import _DAMPING, _DEPTH, _FRICTION, _STIFFNESS
+from hma.world.footprint import _DAMPING, _DEPTH
+from hma.world.material import SAND
+
+wp.set_module_options({"enable_backward": False})
+
+_RUNOUT = 0.3
+_MOBILIZED = 0.5
+_UNITS = 2.0**23
+_FLUX = 2.0**36
+_CENTRE = wp.vec3(*PAYLOAD_CENTRE)
+
+
+@wp.struct
+class _Bed:
+    stiffness: float
+    weight: float
+    friction: float
+    adhesion: float
+    cohesion: float
+    flow: wp.array3d(dtype=wp.vec2l)
+    depth: wp.array3d(dtype=float)
+    out: wp.array3d(dtype=int)
+    gain: wp.array3d(dtype=int)
+    resistance: wp.array2d(dtype=wp.spatial_vector)
+    rise: wp.array2d(dtype=float)
+
+
+@wp.func
+def _start(bucket: wp.transform, dx: float, n: int, side: int):
+    p = wp.transform_get_translation(bucket)
+    return wp.vec2i(
+        int(wp.floor(p[0] / dx + 0.5 * float(n))) - side // 2,
+        int(wp.floor(p[1] / dx + 0.5 * float(n))) - side // 2,
+    )
 
 
 def _triangles(model):
@@ -53,6 +87,7 @@ def _samples(model, spacing):
 @wp.kernel
 def _contact(
     height: wp.array3d(dtype=float),
+    bed: _Bed,
     pose: wp.array2d(dtype=wp.transform),
     velocity: wp.array2d(dtype=wp.spatial_vector),
     points: wp.array(dtype=wp.vec3),
@@ -66,10 +101,15 @@ def _contact(
     bucket = pose[w, 1]
     origin = wp.transform_get_translation(bucket)
     mouth = wp.transform_vector(bucket, wp.vec3(1.0, 0.0, 0.0))
-    forward = wp.normalize(wp.vec3(mouth[0], mouth[1], 0.0))
+    span = wp.transform_vector(bucket, wp.vec3(0.0, 1.0, 0.0))
+    forward = wp.normalize(wp.vec3(span[1], -span[0], 0.0))
+    across = wp.vec3(-forward[1], forward[0], 0.0)
+    lip = wp.transform_point(bucket, wp.vec3(0.0, 0.0, BUCKET_LENGTH))
     twist = velocity[w, 1]
     n = height.shape[1]
+    start = _start(bucket, dx, n, bed.flow.shape[1])
     total = wp.spatial_vector()
+    resistance = wp.spatial_vector()
     for k in range(lane, points.shape[0], partial.shape[1]):
         energy = stored[w, k]
         stored[w, k] = 0.0
@@ -85,52 +125,149 @@ def _contact(
         ii, jj = wp.min(i + 1, n - 1), wp.min(j + 1, n - 1)
         h00, h10 = height[w, i, j], height[w, ii, j]
         h01, h11 = height[w, i, jj], height[w, ii, jj]
-        tooth = points[k][2] >= BUCKET_LENGTH - _TOOTH
+        ix, iy = int(x + 0.5), int(y + 0.5)
+        column = height[w, ix, iy]
+        if column <= -_DEPTH:
+            continue
         surface = wp.min(wp.min(h00, h10), wp.min(h01, h11))
         if surface <= -_DEPTH:
-            surface = height[w, int(x + 0.5), int(y + 0.5)]
-            if surface <= -_DEPTH:
-                continue
+            surface = column
         else:
             a = wp.lerp(h00, h10, x - float(i))
             b = wp.lerp(h01, h11, x - float(i))
             surface = wp.lerp(a, b, y - float(j))
-        depth = surface - p[2]
+        floor = wp.max(-_DEPTH, p[2])
+        depth = surface - floor
         if depth <= 0.0:
             continue
         speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
         area = wp.transform_vector(bucket, areas[k])
         down = wp.max(0.0, -area[2])
-        pressure = _STIFFNESS * depth
+        pressure = bed.stiffness * depth
         dz = dt * speed[2]
         remaining = wp.max(0.0, depth - dz)
-        load = down * wp.max(0.0, _STIFFNESS * remaining - _DAMPING * speed[2])
+        load = down * wp.max(0.0, bed.stiffness * remaining - _DAMPING * speed[2])
         if dz > 0.0:
             load = wp.min(load, energy / dz)
-        capacity = 0.5 * _STIFFNESS * down * remaining * remaining
-        work = wp.min(load, down * _STIFFNESS * remaining) * dz
+        capacity = 0.5 * bed.stiffness * down * remaining * remaining
+        work = wp.min(load, down * bed.stiffness * remaining) * dz
         stored[w, k] = wp.clamp(energy - work, 0.0, capacity)
+        breakout = wp.max(0.0, area[2]) * (bed.weight * depth + bed.cohesion)
+        breakout += down * bed.adhesion
+        load_up = load - breakout * wp.clamp(speed[2] / 0.05, 0.0, 1.0)
         horizontal = wp.vec3(speed[0], speed[1], 0.0)
-        shear = (0.5 * _FRICTION * load / wp.max(0.05, wp.length(horizontal))) * horizontal
-        if tooth:
-            horizontal -= wp.max(0.0, wp.dot(horizontal, forward)) * forward
+        shear = (bed.friction * load / wp.max(0.05, wp.length(horizontal))) * horizontal
+        tooth = points[k][2] >= BUCKET_LENGTH - _TOOTH
+        drawing = wp.dot(horizontal, forward) * wp.dot(mouth, forward) > 0.0
+        push = horizontal
+        if tooth or (drawing and p[2] >= lip[2] + points[k][1] * span[2]):
+            push = wp.dot(horizontal, across) * across
+        sweep = wp.dot(area, push)
+        if sweep > 0.0 and column > floor and wp.dot(areas[k], points[k] - _CENTRE) > 0.0:
+            travel = wp.normalize(push)
+            flux = travel * (sweep * dt / (dx * dx) * _FLUX)
+            cell = wp.vec2l(wp.int64(wp.round(flux[0])), wp.int64(wp.round(flux[1])))
+            u, v = ix - start[0], iy - start[1]
+            wp.atomic_add(bed.flow, w, u, v, cell)
+            wp.atomic_max(bed.depth, w, u, v, column - floor)
+            face = (sweep / wp.max(0.01, wp.length(push))) * travel
+            resistance += wp.spatial_vector(wp.cross(r, face), face)
+        if tooth and drawing:
+            horizontal = push
         direction = horizontal / wp.max(0.01, wp.length(horizontal))
         leading = wp.max(0.0, wp.dot(area, direction))
         drag = wp.min(pressure, _DAMPING * wp.length(horizontal)) * leading
-        force = wp.vec3(0.0, 0.0, load) - drag * direction - shear
+        force = wp.vec3(0.0, 0.0, load_up) - drag * direction - shear
         total += wp.spatial_vector(wp.cross(r, force), force)
     partial[w, lane] = total
+    bed.resistance[w, lane] = resistance
+
+
+@wp.kernel
+def _push(
+    height: wp.array3d(dtype=float),
+    compaction: wp.array3d(dtype=float),
+    pose: wp.array2d(dtype=wp.transform),
+    dx: float,
+    bed: _Bed,
+):
+    w, u, v = wp.tid()
+    flow = bed.flow[w, u, v]
+    move = wp.vec2(float(flow[0]), float(flow[1])) / _FLUX
+    bed.out[w, u, v] = 0
+    if wp.length_sq(move) == 0.0:
+        return
+    n = height.shape[1]
+    start = _start(pose[w, 1], dx, n, bed.flow.shape[1])
+    i, j = start[0] + u, start[1] + v
+    h, c = height[w, i, j], compaction[w, i, j]
+    depth = wp.min(_MOBILIZED * wp.length(move), bed.depth[w, u, v])
+    units = int(wp.floor(depth * (1.0 + c / (_DEPTH + h)) * _UNITS))
+    offset = wp.normalize(move) * (_RUNOUT / dx)
+    a, b = int(wp.floor(offset[0])), int(wp.floor(offset[1]))
+    x, y = offset[0] - float(a), offset[1] - float(b)
+    sent = wp.int32(0)
+    for k in range(4):
+        di, dj = a + k % 2, b + k // 2
+        if i + di < 0 or i + di >= n or j + dj < 0 or j + dj >= n:
+            continue
+        weight = (x if k % 2 == 1 else 1.0 - x) * (y if k >= 2 else 1.0 - y)
+        amount = wp.min(units - sent, int(wp.round(weight * float(units))))
+        if amount > 0:
+            wp.atomic_add(bed.gain, w, u + di, v + dj, amount)
+            sent += amount
+    bed.out[w, u, v] = sent
+
+
+@wp.kernel
+def _commit(
+    height: wp.array3d(dtype=float),
+    compaction: wp.array3d(dtype=float),
+    pose: wp.array2d(dtype=wp.transform),
+    dx: float,
+    bed: _Bed,
+):
+    w, lane = wp.tid()
+    side = bed.flow.shape[1]
+    start = _start(pose[w, 1], dx, height.shape[1], side)
+    rise = wp.float32(0.0)
+    for k in range(lane, side * side, bed.rise.shape[1]):
+        u, v = k // side, k % side
+        gain, loss = bed.gain[w, u, v], bed.out[w, u, v]
+        if gain == 0 and loss == 0:
+            continue
+        i, j = start[0] + u, start[1] + v
+        h, c = height[w, i, j], compaction[w, i, j]
+        released = 0.0
+        if loss > 0:
+            released = wp.min(c, wp.round(float(loss) * c / (_DEPTH + h + c)) / _UNITS)
+        dm = float(gain - loss) / _UNITS
+        dh = dm + released
+        rise += 0.5 * (dm * (2.0 * h + dm) + released * (_DEPTH + h + dm) + dh * c)
+        height[w, i, j] = wp.max(-_DEPTH, h + dh)
+        compaction[w, i, j] = c - released
+    bed.rise[w, lane] = bed.weight * dx * dx * rise
 
 
 @wp.kernel
 def _sum(
     partial: wp.array2d(dtype=wp.spatial_vector),
     wrench: wp.array2d(dtype=wp.spatial_vector),
+    velocity: wp.array2d(dtype=wp.spatial_vector),
+    dt: float,
+    bed: _Bed,
 ):
     w = wp.tid()
     total = wp.spatial_vector()
+    resistance = wp.spatial_vector()
+    rise = wp.float32(0.0)
     for lane in range(partial.shape[1]):
         total += partial[w, lane]
+        resistance += bed.resistance[w, lane]
+        rise += bed.rise[w, lane]
+    volume = dt * wp.dot(resistance, velocity[w, 1])
+    if rise > 0.0 and volume > 0.0:
+        total -= (rise / volume) * resistance
     wrench[w, 1] += total
 
 
@@ -142,18 +279,41 @@ def _reset(mask: wp.array(dtype=wp.bool), stored: wp.array2d(dtype=float)):
 
 
 class Shell:
-    def __init__(self, model, count, dx, dt, device):
+    def __init__(self, model, count, dx, dt, device, soil=SAND):
         points, areas = _samples(model, dx * 0.5)
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
         self.partial = wp.empty((count, 256), dtype=wp.spatial_vector, device=device)
         self.stored = wp.zeros((count, len(points)), dtype=float, device=device)
         self.dx, self.dt = dx, dt
+        side = 2 * int(np.ceil((np.linalg.norm(points, axis=1).max() + _RUNOUT) / dx)) + 5
+        shape = count, side, side
+        self.bed = bed = _Bed()
+        bed.stiffness = soil.stiffness
+        bed.weight = soil.density * 9.81
+        bed.friction = soil.steel_friction
+        bed.adhesion = soil.adhesion
+        bed.cohesion = soil.cohesion
+        bed.flow = wp.empty(shape, dtype=wp.vec2l, device=device)
+        bed.depth = wp.empty(shape, dtype=float, device=device)
+        bed.out = wp.empty(shape, dtype=int, device=device)
+        bed.gain = wp.empty(shape, dtype=int, device=device)
+        bed.resistance = wp.empty_like(self.partial)
+        bed.rise = wp.empty(self.partial.shape, dtype=float, device=device)
 
     def apply(self, height, compaction, pose, velocity, wrench):
-        args = [height, pose, velocity, self.points, self.areas, self.dx, self.dt, self.stored]
-        wp.launch(_contact, self.partial.shape, [*args, self.partial], device=self.partial.device)
-        wp.launch(_sum, self.partial.shape[0], [self.partial, wrench], device=self.partial.device)
+        device = self.partial.device
+        bed = self.bed
+        bed.flow.zero_()
+        bed.depth.zero_()
+        bed.gain.zero_()
+        args = [height, bed, pose, velocity, self.points, self.areas, self.dx, self.dt]
+        wp.launch(_contact, self.partial.shape, [*args, self.stored, self.partial], device=device)
+        transfer = [height, compaction, pose, self.dx, bed]
+        wp.launch(_push, bed.flow.shape, transfer, device=device)
+        wp.launch(_commit, self.partial.shape, transfer, device=device)
+        args = [self.partial, wrench, velocity, self.dt, bed]
+        wp.launch(_sum, self.partial.shape[0], args, device=device)
 
     def reset(self, mask=None):
         if mask is None:

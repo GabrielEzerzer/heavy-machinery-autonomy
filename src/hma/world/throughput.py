@@ -1,4 +1,4 @@
-"""CUDA timing proxy for a 32 Hz controller. The supplied 256 Hz commands drive every step."""
+"""CUDA timing proxy for a 32 Hz controller. The supplied commands drive every step."""
 
 from time import perf_counter
 
@@ -79,12 +79,14 @@ class _Proxy:
 def measure(batch, commands, *, repeats=1):
     """Warm up once, then time complete schedules including resets of all participating worlds."""
     count, device = batch.count, batch.device
-    if not device.is_cuda or batch.dt != 1 / 256:
-        raise ValueError("Expected a 256 Hz CUDA batch")
+    if not device.is_cuda or batch.dt not in (1 / 256, 1 / 512, 1 / 1024):
+        raise ValueError("Expected a 256, 512 or 1024 Hz CUDA batch")
+    hz = round(1 / batch.dt)
+    stride = hz // 32
     commands = np.ascontiguousarray(commands)
     steps = len(commands)
-    if not steps or steps % 8 or commands.shape != (steps, count, 6):
-        raise ValueError("Expected [steps, worlds, 6] commands in complete groups of eight")
+    if not steps or steps % stride or commands.shape != (steps, count, 6):
+        raise ValueError("Expected [steps, worlds, 6] commands in complete 32 Hz intervals")
     if not np.isfinite(commands).all():
         raise ValueError("Expected finite commands")
     if type(repeats) is not int or repeats < 1:
@@ -92,7 +94,7 @@ def measure(batch, commands, *, repeats=1):
     for array, width in ((batch.d.qpos, 11), (batch.d.qvel, 10 + 2 * ROLLERS), (batch.oil, 12)):
         if array.shape[0] != count or array.shape[1] < width:
             raise ValueError("Expected one tracked machine and twelve pressures per world")
-    rows = steps // 8 * count
+    rows = steps // stride * count
     masks = [np.arange(count) % 2 == i for i in range(min(count, 2))]
     free = [device.free_memory]
     runs = []
@@ -105,7 +107,7 @@ def measure(batch, commands, *, repeats=1):
                 batch.reset(mask)
             wp.synchronize_device(device)
             reset = perf_counter()
-            for i in range(steps // 8):
+            for i in range(steps // stride):
                 group = slice(i * count, (i + 1) * count)
                 wp.launch(
                     _observe,
@@ -114,7 +116,7 @@ def measure(batch, commands, *, repeats=1):
                     outputs=[proxy.obs[group]],
                 )
                 proxy.forward(group)
-                batch.run(commands[8 * i : 8 * (i + 1)])
+                batch.run(commands[stride * i : stride * (i + 1)])
             wp.synchronize_device(device)
             collected = perf_counter()
             proxy.update()
@@ -136,13 +138,13 @@ def measure(batch, commands, *, repeats=1):
         "warp": wp.__version__,
         "worlds": count,
         "steps_per_world_per_schedule": steps,
-        "physics_hz": 256,
+        "physics_hz": hz,
         "decision_hz": 32,
         "warmup_schedules": 1,
         "runs": runs,
         "seconds": seconds,
         "decisions": decisions,
-        "env_steps_per_s": decisions * 8 / seconds,
+        "env_steps_per_s": decisions * stride / seconds,
         "decisions_per_s": decisions / seconds,
         "hours_per_million_decisions": seconds * 1e6 / (decisions * 3600),
         "rollout_bytes": rows * (_WIDTHS[0] + _WIDTHS[-1]) * 4,
@@ -154,7 +156,7 @@ def measure(batch, commands, *, repeats=1):
         "2 mean roller rates, base gyro and up direction from simulator state",
         "proxy": f"FP32 tanh {_WIDTHS}, one forward per decision, one full rollout forward, "
         "backward on half squared output norm and Adam step per schedule",
-        "sync": "Host commands and overflow check every 8 steps, device sync after resets, "
+        "sync": f"Host commands and overflow check every {stride} steps, device sync after resets, "
         "collection and update. Device-wide memory samples outside timing include warmup.",
         "excluded": "Setup, camera, sensor noise, energy accounting, reward, RL and policy control",
     }

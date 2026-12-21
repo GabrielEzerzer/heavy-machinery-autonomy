@@ -1,6 +1,7 @@
 """Bucket steel on a dry bed, independent of lip removal and payload forces."""
 
 import os
+from dataclasses import replace
 
 import mujoco as mj
 import numpy as np
@@ -10,6 +11,7 @@ from hma.machine.kinematics import BOOM_PIVOT, inverse_kinematics
 from hma.machine.mass import TUMBLER
 from hma.world.articulation import articulated_model
 from hma.world.drive import RADIUS
+from hma.world.material import SAND, SOILS
 
 wp = pytest.importorskip("warp")
 
@@ -20,11 +22,11 @@ def grid(request):
 
 
 class Bed:
-    def __init__(self, grid, count=1, device="cpu"):
+    def __init__(self, grid, count=1, device="cpu", soil=SAND):
         from hma.world.shell import Shell
 
         model, dx = grid
-        self.shell = Shell(model, count, dx, model.opt.timestep, device)
+        self.shell = Shell(model, count, dx, model.opt.timestep, device, soil)
         n = round(20 / dx)
         self.h = wp.zeros((count, n, n), dtype=float, device=device)
         self.c = wp.zeros_like(self.h)
@@ -86,8 +88,86 @@ def test_leading_steel_resists_sideways_backwards_down_and_rotation(grid):
     wrench = bed.f.numpy()
     assert np.all((wrench[:, 1] * twist).sum(axis=1) < -100)
     np.testing.assert_array_equal(wrench[:, 0], 0)
-    np.testing.assert_array_equal(bed.h.numpy(), 0)
+    h = bed.h.numpy()
+    np.testing.assert_array_equal(h[3:], 0)
+    assert np.all(h[:3].min(axis=(1, 2)) < 0)
+    np.testing.assert_allclose(h.sum(axis=(1, 2), dtype=float), 0, atol=1e-6)
     np.testing.assert_array_equal(bed.c.numpy(), 0)
+
+
+def test_heel_and_cheeks_grade_ahead_and_leave_less_for_a_second_pass(grid):
+    _, dx = grid
+    bed = Bed(grid, 5)
+    h = bed.h.numpy()
+    velocity = np.array([[1, 0], [-1, 0], [0, 1], [0, -1], [0.6, 0.8]])
+    bed.v.numpy()[:, 1, 3:5] = velocity
+    x = dx * (np.arange(h.shape[1]) - (h.shape[1] - 1) / 2)
+    dt = bed.shell.dt
+    moved = []
+    for _ in range(2):
+        before = h.copy()
+        work = np.zeros(len(h))
+        for step in range(round(0.125 / dt)):
+            bed.pose.numpy()[:, 1, :2] = step * dt * velocity
+            bed.apply()
+            work -= dt * (bed.f.numpy()[:, 1, 3:5] * velocity).sum(axis=1)
+        delta = (h.astype(float) - before) * SAND.density * dx**2
+        moment = np.column_stack((delta.sum(axis=2) @ x, delta.sum(axis=1) @ x))
+        assert np.all((moment * velocity).sum(axis=1) > 0.1)
+        np.testing.assert_allclose(delta.sum(axis=(1, 2)), 0, atol=1e-4)
+        assert np.all(work > (delta * (h + before) * 4.905).sum(axis=(1, 2)))
+        moved.append(delta.clip(min=0).sum(axis=(1, 2)))
+    assert np.all(moved[1] < moved[0])
+
+
+def test_draw_leaves_forward_sweep_to_lip_but_back_pushes_soil(grid):
+    bed = Bed(grid, 3)
+    bed.pose.numpy()[:, 1] = [0, 0, 0.96, 0, 1, 0, 0]
+    bed.pose.numpy()[2, 1, 2] = 1.15
+    bed.v.numpy()[:, 1, 3] = [-1, 1, 1]
+    bed.apply()
+    np.testing.assert_array_equal(bed.h.numpy()[[0, 2]], 0)
+    assert bed.h.numpy()[1].min() < 0 < bed.h.numpy()[1].max()
+
+
+def test_lifting_compacted_soil_costs_work_and_downhill_flow_cannot_drive_tool(grid):
+    _, dx = grid
+    costs = []
+    for soil in (SAND, replace(SAND, density=2 * SAND.density)):
+        bed = Bed(grid, 2, soil=soil)
+        h, c = bed.h.numpy(), bed.c.numpy()
+        edge = h.shape[2] // 2 + round(0.6 / dx)
+        h[0, :, edge:] = 0.5
+        h[1, :, edge:] = -0.5
+        c.fill(0.125)
+        initial = h.astype(float)
+        mass = initial + 2 + c
+        bed.v.numpy()[:, 1, 4] = 0.5
+        bed.apply()
+        after = h.astype(float) + 2 + c
+        kg = SAND.density * dx**2
+        np.testing.assert_allclose((after - mass).sum(axis=(1, 2)) * kg, 0, atol=1e-4)
+        assert 0 < c.min() < 0.125
+        energy = after * (h.astype(float) - 2.0) - mass * (initial - 2.0)
+        rise = energy.sum(axis=(1, 2)) * kg * 9.81 / 2
+        assert rise[0] > 0 > rise[1]
+        costs.append(-bed.f.numpy()[:, 1, 4] * bed.shell.dt * 0.5)
+        assert (costs[-1] > 0).all()
+    np.testing.assert_allclose(costs[1] - costs[0], rise.clip(min=0), atol=1e-4)
+
+
+def test_breakout_increases_with_burial_and_adhesion_and_ceases_in_air(grid):
+    pull = []
+    for soil in (SAND, SOILS["clay"]):
+        bed = Bed(grid, 3, soil=soil)
+        bed.pose.numpy()[:, 1, 2] = [0.9, 0.75, 0.7]
+        bed.v.numpy()[:, 1, 5] = 0.2
+        bed.apply()
+        force = bed.f.numpy()[:, 1, 5]
+        assert force[2] < force[1] < force[0] == 0
+        pull.append(-force[1])
+        np.testing.assert_array_equal(bed.h.numpy(), 0)
+    assert pull[1] > pull[0]
 
 
 def test_empty_columns_free_tool_and_isolated_support(grid):
@@ -134,8 +214,8 @@ def test_withdrawal_spends_only_compression_work_and_reset_is_local(grid):
     for _ in range(8):
         bed.apply()
         load = bed.f.numpy()[:, 1, 5]
-        assert load[0] == 0
-        recovered += load[1] * vz[1] * bed.shell.dt
+        assert load[0] < 0
+        recovered += (load[1] - load[0]) * vz[1] * bed.shell.dt
         bed.pose.numpy()[:, 1, 2] += vz * bed.shell.dt
     assert 0 < recovered <= energy[1].sum() + 1e-4
     bed.shell.reset()
@@ -152,10 +232,12 @@ def test_cuda_graph_matches_cpu(grid):
     cpu.pose.numpy()[1, 1] = [0, 0, 1.05, 0, 1, 0, 0]
     cpu.pose.numpy()[2, 1, 2] = -1.3
     cpu.h.numpy()[2] = -2
+    cpu.c.numpy()[:2] = 0.0625
     cpu.v.numpy()[:, 1] = [0.2, -0.1, 0.3, 0.1, 0.5, -0.4]
     with wp.ScopedDevice("cuda:0"):
         gpu = Bed(grid, 3, "cuda:0")
         wp.copy(gpu.h, cpu.h)
+        wp.copy(gpu.c, cpu.c)
         wp.copy(gpu.pose, cpu.pose)
         with wp.ScopedCapture() as capture:
             gpu.apply()
@@ -163,6 +245,8 @@ def test_cuda_graph_matches_cpu(grid):
             wp.copy(gpu.v, cpu.v)
             cpu.apply()
             wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(cpu.h.numpy(), gpu.h.numpy(), atol=1e-6)
+            np.testing.assert_allclose(cpu.c.numpy(), gpu.c.numpy(), atol=1e-6)
             np.testing.assert_allclose(cpu.f.numpy(), gpu.f.numpy(), rtol=2e-5, atol=0.02)
             np.testing.assert_allclose(
                 cpu.shell.stored.numpy(), gpu.shell.stored.numpy(), rtol=2e-5, atol=1e-6

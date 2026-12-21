@@ -15,7 +15,8 @@ from hma.world.articulation import articulated_model, sync
 from hma.world.clearance import Clearance
 from hma.world.cycle import _signature
 from hma.world.excavator import POSES
-from hma.world.surface import update_surface
+from hma.world.material import SOILS
+from hma.world.surface import CELL_SIZES, update_surface
 
 FPS = 32
 
@@ -76,16 +77,22 @@ class Dig:
     scene = "dig"
     frame_dt = 1 / FPS
 
-    def __init__(self, *, device="cuda:0", dx=0.1, hz=256, replay=None):
+    def __init__(self, *, device="cuda:0", dx=0.025, hz=256, material=None, replay=None):
         self.commands, self._stages = schedule()
         self.device = device if replay is None else "Replay"
         self._frames = None
         self.batch = None
+        self.material = "sand" if material is None else material
         if replay is not None:
+            if material is not None:
+                raise ValueError("Replay takes the soil material from the recording")
             self._read(replay)
             dx, hz = self._dx, self.hz
-        if dx not in (0.1, 0.05) or type(hz) is not int or hz not in (256, 512):
-            raise ValueError("Expected 100 or 50 mm cells and a rate of 256 or 512 Hz")
+        if not isinstance(self.material, str) or self.material not in SOILS:
+            raise ValueError("Unknown soil material")
+        self.soil = SOILS[self.material]
+        if dx not in CELL_SIZES or type(hz) is not int or hz not in (256, 512, 1024):
+            raise ValueError("Expected 100, 50 or 25 mm cells and a rate of 256, 512 or 1024 Hz")
         self._dx, self.hz = dx, hz
         self.model = model = articulated_model(tracks=True, soil_dx=dx)
         model.opt.timestep = 1 / hz
@@ -95,7 +102,7 @@ class Dig:
             try:
                 from hma.world.terrain import Terrain
 
-                self.terrain = Terrain(model, 1, dx, device)
+                self.terrain = Terrain(model, 1, dx, device, self.soil)
                 self._clearance = Clearance(model)
                 if device != "cpu":
                     from hma.world.batch import Batch
@@ -259,6 +266,7 @@ class Dig:
             np.savez_compressed(
                 f,
                 device=self.device,
+                material=self.material,
                 versions=versions,
                 dx=self._dx,
                 hz=self.hz,
@@ -280,6 +288,7 @@ class Dig:
                 raise ValueError("Expected an NPZ excavation recording")
             with archive as a:
                 self._dx, self.hz = a["dx"].item(), a["hz"].item()
+                self.material = a["material"].item() if "material" in a else "sand"
                 self._identity = a["model_sha256"].item()
                 if "particles" not in a:
                     self.commands, self._stages = schedule(legacy=True)
@@ -320,7 +329,7 @@ class Dig:
             or not np.allclose(np.linalg.norm(f[:, 3:7], axis=1), 1, atol=1e-5)
             or (f[:, -12:-8] < -1e-6).any()
             or (f[:, -8:-6] < 0).any()
-            or (f[:, -11] > 720.000001).any()
+            or (f[:, -11] > self.soil.capacity + 1e-6).any()
             or np.any(np.diff(f[:, [-12, -10, -9]], axis=0) < -1e-6)
             or not np.allclose(f[:, -12], f[:, -11:-8].sum(axis=1), atol=1e-5)
             or offsets.shape != (count + 1,)
@@ -349,7 +358,7 @@ class Dig:
             if np.any(np.diff(ids) <= 0):
                 raise ValueError("Invalid soil column order")
             updated = values[change].sum(axis=1, dtype=float)
-            ground += (updated - columns[ids]).sum() * (1600 * self._dx**2)
+            ground += (updated - columns[ids]).sum() * (self.soil.density * self._dx**2)
             columns[ids] = updated
             air = packets[starts[i] : starts[i + 1], 3].sum()
             cut, held, spill, dumped = f[i, -12:-8]

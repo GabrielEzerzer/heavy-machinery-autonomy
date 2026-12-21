@@ -104,8 +104,8 @@ def articulated_model(payload_kg=0.0, *, tracks=False, soil_dx=None) -> mj.MjMod
         if soil_dx is not None:
             from hma.world.surface import add_surface
 
-            if payload_kg or soil_dx not in (0.1, 0.05):
-                raise ValueError("Digging requires an empty tool and 100 or 50 mm cells")
+            if payload_kg:
+                raise ValueError("Digging requires an empty tool")
             root.remove(root.find("contact"))
             world.remove(world.find("geom[@name='ground']"))
             for geom in world.iter("geom"):

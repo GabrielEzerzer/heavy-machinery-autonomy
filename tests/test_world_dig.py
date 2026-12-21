@@ -64,6 +64,23 @@ def test_wrench_and_twist_against_native_free_base():
         )
 
 
+def test_material_and_refinement_inputs():
+    from dataclasses import replace
+
+    from hma.world.material import SAND, SOILS
+
+    with pytest.raises(ValueError, match="material"):
+        Dig(device="cpu", material="unknown")
+    for kwargs in ({"density": 0}, {"angle": 90}, {"cohesion": -1}, {"adhesion": np.nan}):
+        with pytest.raises(ValueError):
+            replace(SAND, **kwargs)
+    pytest.importorskip("warp")
+    w = Dig(device="cpu", material="dense-sand", dx=0.025, hz=1024)
+    assert w.soil == SOILS["dense-sand"]
+    assert w.height.shape == (800, 800)
+    assert w.model.opt.timestep == 1 / 1024
+
+
 def test_cpu_settles_repeats_and_rejects_bad_samples():
     pytest.importorskip("warp")
     with pytest.raises(ValueError):
@@ -87,7 +104,7 @@ def test_unsupported_terrain_states_and_mismatches():
     pytest.importorskip("warp")
     from hma.world.terrain import Terrain
 
-    w = Dig(device="cpu")
+    w = Dig(device="cpu", dx=0.1)
     with pytest.raises(ValueError, match="cell size"):
         Terrain(w.model, 1, 0.05, "cpu")
     with pytest.raises(ValueError, match="one matching"):
@@ -138,6 +155,9 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
     live = Dig()
     live.record(path)
     w = Dig(replay=path)
+    assert w._dx == 0.025 and w.hz == 256
+    mass_per_metre = w.soil.density * w._dx**2
+    pile_start = round(12 / w._dx)
     view = _Dig(w)
     view.playing = True
     view.advance(0)
@@ -167,7 +187,8 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
         cut, load, spill, dumped = w.inventory
         assert load == 0
         assert dumped == pytest.approx(previous + held)
-        assert dumped == pytest.approx(w.height[:, 120:].sum(dtype=float) * 16, abs=0.1)
+        pile = w.height[:, pile_start:].sum(dtype=float) * mass_per_metre
+        assert dumped == pytest.approx(pile, abs=0.1)
         assert cut == pytest.approx(dumped + spill)
         np.testing.assert_allclose(heights(w.model), w.height, atol=3e-7)
         previous = dumped
@@ -176,13 +197,19 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
     np.testing.assert_array_equal(w.data.qpos, live.data.qpos)
     np.testing.assert_array_equal(w.height, live.height)
     np.testing.assert_array_equal(w.compaction, live.compaction)
-    assert abs((w.height.astype(float) + w.compaction).sum() * 16) < 0.1
+    assert abs((w.height.astype(float) + w.compaction).sum() * mass_per_metre) < 0.1
     for sim in (w, live):
         sim.reset()
         assert not sim.inventory.any() and not sim.compaction.any()
         assert not sim.height.any() and not heights(sim.model).any()
     with np.load(path) as a:
         bad = dict(a)
+    assert bad["material"].item() == "sand"
+    with pytest.raises(ValueError, match="material"):
+        Dig(replay=path, material="sand")
+    np.savez(path, **(bad | {"material": "clay"}))
+    with pytest.raises(ValueError, match="terrain disagrees"):
+        Dig(replay=path)
     w._values.fill(0)
     with pytest.raises(ValueError, match="terrain disagrees"):
         w._validate()
@@ -234,8 +261,11 @@ def test_port_response_and_soil_isolation():
             terrain.compaction,
             terrain.tool.inventory,
             terrain.tool.airborne,
+            terrain.tool._flight.required_work,
+            terrain.tool._advance,
             terrain.tool.particles,
             terrain.shell.stored,
+            terrain.tracks.history,
             terrain.tracks.loads,
             terrain.wrench,
         )

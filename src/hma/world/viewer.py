@@ -11,7 +11,7 @@ _SPEEDS = (0.125, 0.25, 0.5, 1, 2, 4)
 _PANEL = (0.09, 0.11, 0.14)
 _DIG_TARGET = (4.0, 1.1, 1.2)
 _DIG_VIEW = (16.5, 125, -29)
-_LOOSE, _HEAP = 1600, 0.5
+_HEAP = 0.5
 _MOUND, _MOUND_BACK, _MOUND_HEIGHT = np.array([0.45, 0.39, 0.32]), -0.75, 0.42
 _LOAD_RGBA = (0.46, 0.33, 0.21, 1)
 
@@ -263,7 +263,7 @@ class _Dig(_Cycle):
             identity = np.eye(3).ravel()
             colour = np.array(_LOAD_RGBA, np.float32)
             for packet in self.world.particles:
-                radius = np.cbrt(3 * packet[3] / (4 * np.pi * _LOOSE))
+                radius = np.cbrt(3 * packet[3] / (4 * np.pi * self.world.soil.density))
                 grain = scene.geoms[scene.ngeom]
                 mj.mjv_initGeom(
                     grain,
@@ -278,7 +278,7 @@ class _Dig(_Cycle):
         carried = float(self.world.inventory[1])
         if carried <= 0 or scene.ngeom >= scene.maxgeom:
             return
-        size = min(1.15, np.cbrt(carried / _LOOSE / _HEAP)) * _MOUND
+        size = min(1.15, np.cbrt(carried / self.world.soil.density / _HEAP)) * _MOUND
         bucket = data.body("bucket")
         rotation = bucket.xmat.reshape(3, 3)
         load = scene.geoms[scene.ngeom]
@@ -304,8 +304,9 @@ class _Dig(_Cycle):
             mj.mjtFont.mjFONT_NORMAL,
             mj.mjtGridPos.mjGRID_TOPLEFT,
             viewport,
-            f"ZX120    {w.device}\nIn bucket\nIn flight\nReleased\nSpill\nExcavated",
-            f"{w.stage}\n{carried:,.0f} kg\n{w.airborne:,.0f} kg\n{dumped:,.0f} kg"
+            f"ZX120    {w.device}\nSoil\nIn bucket\nIn flight\nReleased\nSpill\nExcavated",
+            f"{w.stage}\n{w.material.replace('-', ' ')}\n{carried:,.0f} kg"
+            f"\n{w.airborne:,.0f} kg\n{dumped:,.0f} kg"
             f"\n{spill:,.0f} kg\n{excavated:,.0f} kg",
             context,
         )

@@ -7,6 +7,8 @@ import numpy as np
 import warp as wp
 
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_HEIGHT, TUMBLER
+from hma.world.material import SAND
+from hma.world.surface import CELL_SIZES
 
 
 @wp.kernel
@@ -122,7 +124,7 @@ def _clear(
 
 
 class Terrain:
-    def __init__(self, model, count, dx, device):
+    def __init__(self, model, count, dx, device, soil=SAND):
         from hma.world.avalanche import Avalanche
         from hma.world.cutting import Cutting
         from hma.world.footprint import Footprint
@@ -133,7 +135,7 @@ class Terrain:
             raise ValueError("Digging requires the tracked model without rigid contacts")
         if type(count) is not int or count < 1:
             raise ValueError("Expected a positive world count")
-        if dx not in (0.1, 0.05) or model.hfield_nrow[model.hfield("soil").id] != round(20 / dx):
+        if dx not in CELL_SIZES or model.hfield_nrow[model.hfield("soil").id] != round(20 / dx):
             raise ValueError("Expected the same cell size as the model")
         self.model = model
         self.dt = model.opt.timestep
@@ -150,14 +152,14 @@ class Terrain:
             self.pose = wp.empty((count, 2), dtype=wp.transform)
             self.velocity = wp.empty((count, 2), dtype=wp.spatial_vector)
             self.wrench = wp.zeros_like(self.velocity)
-            self.tracks = Footprint(count, dx, dt, self.device)
-            self.tool = Cutting(count, dx, dt, self.device)
-            self.shell = Shell(model, count, dx, dt, self.device)
+            self.tracks = Footprint(count, dx, dt, self.device, soil)
+            self.tool = Cutting(count, dx, dt, self.device, soil)
+            self.shell = Shell(model, count, dx, dt, self.device, soil)
             points = self.shell.points.numpy()
             self.bounds = (wp.vec3(*points.min(axis=0)), wp.vec3(*points.max(axis=0)))
             self.invalid = wp.zeros(count, dtype=wp.bool)
             self.payload = Payload(count, dt, self.device)
-            self.slopes = Avalanche(count, dx, dt, self.device)
+            self.slopes = Avalanche(count, dx, dt, self.device, soil)
             if self.device.is_cpu:
                 self._v = wp.empty((1, model.nv), dtype=float)
                 self._f = wp.empty_like(self._v)
@@ -180,6 +182,7 @@ class Terrain:
                     self.invalid,
                 ],
             )
+            self.tracks.reset(mask)
             self.tool.reset(mask)
             self.shell.reset(mask)
             self.payload.reset(mask)
@@ -202,8 +205,10 @@ class Terrain:
         self.wrench.zero_()
         self.tool.apply(*args, self.wrench)
         self.shell.apply(*args, self.wrench)
-        self.payload.apply(self.pose, self.velocity, self.tool.inventory, self.wrench)
-        self.slopes.apply(self.height, self.compaction)
+        self.payload.apply(
+            self.pose, self.velocity, self.tool.inventory, self.wrench, flight=self.tool._flight
+        )
+        self.slopes.apply(self.height, self.compaction, self.pose, self.shell.points)
 
     def check(self):
         invalid = np.flatnonzero(self.invalid.numpy())

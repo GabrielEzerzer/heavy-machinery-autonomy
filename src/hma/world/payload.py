@@ -1,9 +1,10 @@
-"""Inertial reaction of retained soil at the bucket's load centre. Cutting supplies weight."""
+"""Inertial reaction of retained and departing soil. Cutting supplies weight."""
 
 import numpy as np
 import warp as wp
 
 from hma.world.balance import PAYLOAD_CENTRE
+from hma.world.flight import Launch
 
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _OMEGA = 64.0
@@ -23,18 +24,30 @@ def _apply(
     inventory: wp.array2d(dtype=wp.float64),
     wrench: wp.array2d(dtype=wp.spatial_vector),
     loads: wp.array(dtype=_Load),
+    launches: wp.array(dtype=Launch),
     dt: float,
 ):
     w = wp.tid()
+    r = wp.transform_vector(pose[w, 1], _CENTRE)
+    load = loads[w]
+    if launches:
+        launch = launches[w]
+        origin = wp.vec3d(wp.transform_get_translation(pose[w, 1]))
+        incoming = launch.dumped * wp.vec3d(load.velocity)
+        outgoing_moment = launch.angular - wp.cross(origin, launch.momentum)
+        moment = wp.cross(wp.vec3d(r), incoming) - outgoing_moment
+        torque = wp.vec3(moment / wp.float64(dt))
+        reaction = wp.vec3((incoming - launch.momentum) / wp.float64(dt))
+        wrench[w, 1] += wp.spatial_vector(torque, reaction)
+        launches[w] = Launch()
+
     mass = float(inventory[w, 1])
     if mass == 0.0:
         loads[w] = _Load()
         return
 
-    r = wp.transform_vector(pose[w, 1], _CENTRE)
     twist = velocity[w, 1]
     target = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
-    load = loads[w]
     retained = wp.min(load.mass, mass) / mass
     u = retained * load.velocity
     offset = retained * load.offset
@@ -66,11 +79,12 @@ class Payload:
         self.device = wp.get_device(device)
         self._loads = wp.zeros(count, dtype=_Load, device=self.device)
 
-    def apply(self, pose, velocity, inventory, wrench):
+    def apply(self, pose, velocity, inventory, wrench, flight=None):
+        launches = None if flight is None else flight.launch
         wp.launch(
             _apply,
             self.count,
-            [pose, velocity, inventory, wrench, self._loads, self.dt],
+            [pose, velocity, inventory, wrench, self._loads, launches, self.dt],
             device=self.device,
         )
 

@@ -50,33 +50,37 @@ def test_observation_and_update():
 
 
 @pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
-@pytest.mark.parametrize("count", [1, 3])
-def test_schedule(count):
+@pytest.mark.parametrize("count,hz", [(1, 256), (3, 512), (3, 1024)])
+def test_schedule(count, hz):
+    stride = hz // 32
     events = []
     with wp.ScopedDevice("cuda:0"):
         batch = SimpleNamespace(
             device=wp.get_device(),
             count=count,
-            dt=1 / 256,
+            dt=1 / hz,
             d=SimpleNamespace(qpos=wp.zeros((count, 21)), qvel=wp.zeros((count, 20))),
             oil=wp.zeros((count, 104), dtype=wp.float64),
             reset=events.append,
             run=events.append,
         )
-        commands = np.arange(16 * count * 6).reshape(16, count, 6) / 100
-        with pytest.raises(ValueError, match="groups of eight"):
+        commands = np.arange(2 * stride * count * 6).reshape(2 * stride, count, 6) / 100
+        with pytest.raises(ValueError, match="32 Hz intervals"):
             throughput.measure(batch, commands[:-1])
         result = throughput.measure(batch, commands, repeats=2)
     masks = [np.arange(count) % 2 == i for i in range(min(count, 2))]
-    for actual, expected in zip(events, [*masks, commands[:8], commands[8:]] * 3, strict=True):
+    for actual, expected in zip(
+        events, [*masks, commands[:stride], commands[stride:]] * 3, strict=True
+    ):
         np.testing.assert_array_equal(actual, expected)
     assert result["decisions"] == 4 * count
     assert result["rollout_bytes"] == 2 * count * (28 + 6) * 4
     assert len(result["cuda_free_bytes_before_and_after_each_schedule"]) == 4
     assert len(result["runs"]) == 2
     assert all(value > 0 for run in result["runs"] for value in run.values())
-    assert result["env_steps_per_s"] == pytest.approx(32 * count / result["seconds"])
-    assert result["decisions_per_s"] == result["env_steps_per_s"] / 8
+    assert result["env_steps_per_s"] == pytest.approx(4 * stride * count / result["seconds"])
+    assert result["physics_hz"] == hz
+    assert result["decisions_per_s"] == result["env_steps_per_s"] / stride
     assert result["hours_per_million_decisions"] == pytest.approx(
         1e6 / result["decisions_per_s"] / 3600
     )

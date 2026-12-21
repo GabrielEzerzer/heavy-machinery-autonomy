@@ -17,8 +17,9 @@ LOAD_LIMIT = wp.constant(wp.vec4d(*hydraulic.LOAD_LIMIT))
 LOAD_FILTER = wp.constant(F(hydraulic.LOAD_FILTER))
 TRAVEL_GAIN = wp.constant(F(hydraulic.TRAVEL_GAIN))
 BRAKE_GAIN = wp.constant(F(hydraulic.BRAKE_GAIN))
-BRAKE_FILTER = wp.constant(F(hydraulic.BRAKE_FILTER))
-BRAKE_FRACTION = wp.constant(F(hydraulic.BRAKE_FRACTION))
+BRAKE_TIME = wp.constant(F(hydraulic.BRAKE_TIME))
+BRAKE_LIMIT = wp.constant(F(hydraulic.BRAKE_LIMIT))
+BRAKE_REVERSE = wp.constant(F(hydraulic.BRAKE_REVERSE))
 BELT = wp.constant(F(drive.SPEED))
 RADIUS = wp.constant(F(drive.RADIUS))
 ROLLERS = drive.ROLLERS
@@ -276,11 +277,11 @@ def apply(
         speed = _coordinate(v, w, 6, j)
         effort = F(0.0)
         if commands.shape[2] == 6:
-            a = 2 * j
-            measured = slope * (scale[a] * s.pressure[a] + scale[a + 1] * s.pressure[a + 1])
             if j < 4:
                 effort = F(inertia[w, 6 + j]) + F(bias[w, 6 + j])
                 if observe:
+                    a = 2 * j
+                    measured = slope * (scale[a] * s.pressure[a] + scale[a + 1] * s.pressure[a + 1])
                     if state.ready:
                         nominal = F(measured_inertia[w, 6 + j]) + F(bias[w, 6 + j])
                         nominal += DAMPING[j] * speed
@@ -294,13 +295,13 @@ def apply(
             else:
                 target = wp.clamp(commands[t, w, j], -BELT, BELT)
                 if target == F(0.0):
-                    effort = -BRAKE_GAIN * speed
-                    if measured * effort < F(0.0):
-                        measured = F(0.0)
-                    gain = dt / (BRAKE_FILTER + dt)
-                    state.brake[j - 4] += gain * (BRAKE_FRACTION * measured - state.brake[j - 4])
-                    if state.brake[j - 4] * effort >= F(0.0):
-                        effort += state.brake[j - 4]
+                    damping = -BRAKE_GAIN * speed
+                    limit = wp.max(F(0.0), BRAKE_LIMIT - wp.abs(damping))
+                    brake = state.brake[j - 4]
+                    if brake * damping < F(0.0) and wp.abs(damping) > BRAKE_REVERSE:
+                        brake = F(0.0)
+                    effort = damping + brake
+                    state.brake[j - 4] = wp.clamp(brake + dt / BRAKE_TIME * damping, -limit, limit)
                 else:
                     state.brake[j - 4] = F(0.0)
                     effort = TRAVEL_GAIN * (target / RADIUS - speed)
