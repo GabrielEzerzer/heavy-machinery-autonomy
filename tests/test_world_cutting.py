@@ -109,6 +109,22 @@ def test_short_pulls_with_reversals_pay_for_the_whole_cut(device, retrace, side)
     np.testing.assert_allclose(bed.check_mass()[0], [6.8, 6.8, 0, 0], atol=0.001)
 
 
+def test_short_reversal_before_a_longer_draw_preserves_pending_soil(device):
+    bed = Bed(device, count=2, dx=0.025, dt=1 / 256)
+    bed.step(0, -0.1, pitch=125)
+    x = np.zeros(2)
+    for _ in range(40):
+        for distance in (0.0005, -0.0001, 0.002):
+            step = np.array([0.0008, distance])
+            x -= step
+            velocity = np.zeros((2, 3))
+            velocity[:, 0] = -step * 256
+            bed.step(x, -0.1, pitch=125, velocity=velocity)
+    steady, reversing = bed.check_mass()
+    assert steady[0] > 12
+    np.testing.assert_allclose(reversing, steady, atol=0.001)
+
+
 def test_reversing_curl_sweeps_the_same_soil_as_a_continuous_curl(device):
     bed = Bed(device, count=2, dt=1 / 256)
     bed.step(0, -0.1, pitch=125)

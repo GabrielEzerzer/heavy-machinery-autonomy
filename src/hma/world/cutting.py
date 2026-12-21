@@ -337,7 +337,9 @@ def _cut(
         credit = wp.float32(0.0)
         reserved = wp.float64(0.0)
         aligned = wp.dot(prior.direction, path) > 0.99 and wp.dot(prior.direction, direction) > 0.0
-        if moving and (local or (aligned and wp.length(travel) < dx)):
+        pending_travel = old_edge - wp.transform_point(prior.start, _TIP)
+        resuming = prior.work > 0.0 and wp.dot(pending_travel, direction) > 0.0
+        if moving and (local or ((aligned or resuming) and wp.length(travel) < dx)):
             start = prior.start
             credit = prior.work
             reserved = wp.min(prior.reserved, available)
