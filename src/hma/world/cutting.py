@@ -33,7 +33,7 @@ class _Soil:
     hardening: float
     capacity: float
     friction: float
-    adhesion_acceleration: float
+    hold_force: float
 
 
 @wp.func
@@ -283,13 +283,18 @@ def _cut(
     centre = wp.transform_vector(bucket, _CENTRE)
     outlet = wp.transform_vector(bucket, _TIP - _CENTRE)
     opening = edge
-    if mouth[2] < wp.normalize(outlet)[2]:
+    through_mouth = mouth[2] < wp.normalize(outlet)[2]
+    if through_mouth:
         outlet = -_CENTRE[0] * mouth
         opening = origin + centre + outlet
     down = -wp.normalize(outlet)[2]
-    slide = _G * (down - soil.friction * wp.sqrt(wp.max(0.0, 1.0 - down * down)))
-    slide -= soil.adhesion_acceleration
     carried = inventory[w, 1]
+    slope = wp.sqrt(wp.max(0.0, 1.0 - down * down))
+    slide = _G * (down - soil.friction * slope)
+    if not through_mouth and soil.hold_force > 0.0:
+        mass = wp.max(1.0e-6, float(carried))
+        area_fraction = wp.pow(mass / soil.capacity, 2.0 / 3.0)
+        slide -= slope * soil.hold_force * area_fraction / mass
     room = wp.float64(soil.capacity) - carried
     has_previous = wp.length_sq(wp.transform_get_rotation(previous[w])) > 0.0
     rate = float(room) / dt if has_previous and slide <= 0.0 else 0.0
@@ -320,6 +325,18 @@ def _cut(
     dumped = wp.float64(0.0)
     if slide > 0.0:
         scoop = wp.float64(0.0)
+        omega = wp.spatial_top(twist)
+        centre_speed = wp.spatial_bottom(twist) + wp.cross(omega, centre)
+        change = wp.cross(omega, outlet)
+        kinetic = wp.dot(centre_speed + 0.5 * change, change)
+        slide = wp.max(0.0, slide + wp.min(0.0, kinetic) / wp.length(outlet))
+        n = height.shape[1]
+        for lane in range(3):
+            point = opening + ((float(lane) - 1.0) * _WIDTH / 3.0) * span
+            i = int(wp.floor(point[0] / dx + 0.5 * float(n)))
+            j = int(wp.floor(point[1] / dx + 0.5 * float(n)))
+            if 0 <= i and i < n and 0 <= j and j < n and point[2] < height[w, i, j]:
+                slide = 0.0
         flow = soil.capacity * wp.sqrt(0.5 * slide / wp.length(outlet))
         dumped = wp.min(carried, wp.float64(flow * dt))
     captured = wp.min(kg_per_m * scoop, room)
@@ -391,8 +408,10 @@ class Cutting:
         self._soil.hardening = soil.hardening
         self._soil.capacity = soil.capacity
         self._soil.friction = soil.friction
-        area = _WIDTH * math.dist(_TIP, _CENTRE)
-        self._soil.adhesion_acceleration = soil.adhesion * area / soil.capacity
+        length = math.dist(_TIP, _CENTRE)
+        contact = _WIDTH * length
+        section = 0.5 * (soil.capacity / soil.density) / length
+        self._soil.hold_force = soil.adhesion * contact + soil.cohesion * section
         self.device = wp.get_device(device)
         self.inventory = wp.zeros((count, 4), dtype=wp.float64, device=self.device)
         self._previous = wp.zeros(count, dtype=wp.transform, device=self.device)

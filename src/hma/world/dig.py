@@ -77,7 +77,7 @@ class Dig:
     scene = "dig"
     frame_dt = 1 / FPS
 
-    def __init__(self, *, device="cuda:0", dx=0.1, hz=256, material=None, replay=None):
+    def __init__(self, *, device="cuda:0", dx=0.05, hz=256, material=None, replay=None):
         self.commands, self._stages = schedule()
         self.device = device if replay is None else "Replay"
         self._frames = None

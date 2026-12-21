@@ -104,7 +104,7 @@ def test_unsupported_terrain_states_and_mismatches():
     pytest.importorskip("warp")
     from hma.world.terrain import Terrain
 
-    w = Dig(device="cpu")
+    w = Dig(device="cpu", dx=0.1)
     with pytest.raises(ValueError, match="cell size"):
         Terrain(w.model, 1, 0.05, "cpu")
     with pytest.raises(ValueError, match="one matching"):
@@ -153,6 +153,7 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
 
     path = tmp_path / "dig.npz"
     live = Dig()
+    assert live._dx == 0.05
     live.record(path)
     w = Dig(replay=path)
     view = _Dig(w)
@@ -184,7 +185,7 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
         cut, load, spill, dumped = w.inventory
         assert load == 0
         assert dumped == pytest.approx(previous + held)
-        assert dumped == pytest.approx(w.height[:, 120:].sum(dtype=float) * 16, abs=0.1)
+        assert dumped == pytest.approx(w.height[:, 240:].sum(dtype=float) * 4, abs=0.1)
         assert cut == pytest.approx(dumped + spill)
         np.testing.assert_allclose(heights(w.model), w.height, atol=3e-7)
         previous = dumped
@@ -193,7 +194,7 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
     np.testing.assert_array_equal(w.data.qpos, live.data.qpos)
     np.testing.assert_array_equal(w.height, live.height)
     np.testing.assert_array_equal(w.compaction, live.compaction)
-    assert abs((w.height.astype(float) + w.compaction).sum() * 16) < 0.1
+    assert abs((w.height.astype(float) + w.compaction).sum() * 4) < 0.1
     for sim in (w, live):
         sim.reset()
         assert not sim.inventory.any() and not sim.compaction.any()

@@ -192,6 +192,32 @@ def test_dump_impulse_and_work_in_translating_frames(discharge):
     np.testing.assert_allclose(kinetic - work, drop - friction, atol=0.004)
 
 
+@pytest.mark.parametrize(
+    "pitch,arm,omega,translation",
+    [
+        (0, (0.55, 0, 0.4), (0, 1, 0), (0, 0, 0)),
+        (90, (0.4, 0, -0.55), (0, 0, 1.3), (0, 6.5, 0)),
+    ],
+)
+def test_rotating_discharge_cannot_gain_energy(discharge, pitch, arm, omega, translation):
+    bed, react = discharge
+    bed.step(0, 4, pitch=pitch, velocity=translation, omega=omega)
+    bed.tool.inventory.assign(np.tile([1.0, 1, 0, 0], (3, 1)))
+    for _ in range(24):
+        bed.f.zero_()
+        react()
+    bed.step(0, 4, pitch=pitch, velocity=translation, omega=omega)
+    impulse = react()
+    before = np.linalg.norm(translation + np.cross(omega, arm)) ** 2 / 2
+    origin = bed.pose.numpy()[:, 1, 2] + arm[2]
+    packet = bed.tool.particles.numpy()[:, 2:5]
+    speed = bed.tool._flight.velocity.numpy()[:, 2:5]
+    np.testing.assert_allclose(packet[:, :, 3].sum(1), 1)
+    after = 0.5 * (speed**2).sum(2) + 9.81 * (packet[:, :, 2] - origin[:, None])
+    excess = (after * packet[:, :, 3]).sum(1) - before + impulse @ np.r_[omega, translation]
+    assert excess.max() <= 1e-5
+
+
 def test_twisting_dump_uses_prior_load_velocity_and_each_packet_arm(discharge):
     bed, react = discharge
     bed.tool.inventory.assign(np.tile([10.0, 10, 0, 0], (3, 1)))

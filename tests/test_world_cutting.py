@@ -131,18 +131,37 @@ def test_backward_lift_displaces_without_filling(device):
 def test_adhesion_delays_flow_without_trapping_inverted_load(device):
     clay = SOILS["clay"]
     dumped = []
-    for soil in (clay, replace(clay, adhesion=0)):
+    for soil in (clay, replace(clay, adhesion=0), replace(clay, cohesion=0, adhesion=0)):
         bed = Bed(device, soil=soil)
         bed.step(2, -0.3)
         bed.step(0, -0.3)
         bed.step(0, 2)
         assert bed.check_mass()[0, 1] == pytest.approx(soil.capacity)
-        bed.step(0, 2, pitch=126)
+        bed.step(0, 2, pitch=115)
         dumped.append(bed.check_mass()[0, 3])
         for _ in range(24):
             bed.step(0, 2, pitch=-10)
         assert bed.check_mass()[0, 3] == pytest.approx(soil.capacity)
-    assert dumped[0] == 0 < dumped[1]
+    assert dumped[0] == 0 < dumped[1] < dumped[2]
+
+
+def test_buried_outlet_holds_until_clear(device):
+    bed = Bed(device)
+    bed.tool.inventory.assign(np.array([[120.0, 120, 0, 0]]))
+    bed.step(0, -0.08, pitch=90)
+    assert bed.tool.inventory.numpy()[0, 1] == 120
+    bed.step(0, 0.08, pitch=90)
+    assert bed.tool.inventory.numpy()[0, 1] < 120
+
+
+def test_partial_clay_load_resists_sliding_more_than_full_load(device):
+    clay = SOILS["clay"]
+    bed = Bed(device, count=2, soil=clay)
+    masses = np.array([clay.capacity, 0.125 * clay.capacity])
+    bed.tool.inventory.assign(np.column_stack((masses, masses, np.zeros((2, 2)))))
+    bed.step(0, 2, pitch=110)
+    assert bed.tool.inventory.numpy()[0, 3] > 0
+    assert bed.tool.inventory.numpy()[1, 3] == 0
 
 
 def test_cut_work_includes_lifting_soil_from_mid_depth(device):
