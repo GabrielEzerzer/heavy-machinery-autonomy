@@ -30,7 +30,14 @@ python -m hma.world.verify ../candidate.npz --reference ../fine.npz
 python -m hma.world.verify ../candidate.npz --reference ../accepted.npz
 ```
 
-The verifier reads every mass update and checks both tracks remain loaded after settling. It follows the teeth through both entries and samples the runner, shell and cheeks against the recorded bed. For this script it checks that the bucket reaches the receiving side, each release has enough airborne mass within 600 mm of the lip and no airborne packet lies more than one cell width underground during the dump. A nonadhesive load must empty. Sticky material can leave residue. The machine must advance 7 m before braking, cover more than 7.5 m in total and stop. Displacement must agree with integrated replay velocity within 50 mm per axis throughout travel.
+The verifier reads every mass update. The following checks apply to this script.
+
+- Both tracks must remain loaded after settling. While parked, the base must stay within 50 mm of its start.
+- Compare pose increments with the trapezoidal integral of recorded velocities. Flag a discrepancy over 10 mm or 0.01 rad in one frame, or 50 mm or 0.05 rad accumulated. During the straight drive, each belt must travel within 300 mm of the base.
+- When the cut increases, check the columns that lost mass within 850 mm of the previous lip centre. This covers half the lip, nominal soil runout and a coarse cell. They must account for at least 90% of the removal, allowing for simultaneous redistribution. At least one end of the frame interval must put the tip within 10 mm of that surface or below it.
+- Follow the teeth through both entries and measure all three runners, the shell and both cheeks against the bed from entry through lift. The median vertical tool force in each swing must match the carried weight within 5% plus 1 N.
+- The bucket must reach the receiving side. At each release the mass in flight within 600 mm of the lip must cover the amount released in that frame. No airborne packet may lie more than one cell width underground during the dump. Allow flight to finish during retraction. A nonadhesive load must empty. Sticky material can leave residue.
+- The machine must advance 7 m before braking, cover more than 7.5 m in total and stop. Displacement must agree with integrated replay velocity within 50 mm per axis throughout travel.
 
 A nonzero exit indicates a failed check or an invalid input. A change over 10% in either carry or the total cut requires investigation. Compare an intentional change against the finer run before accepting a new baseline. Never overwrite the failing evidence to obtain a pass.
 

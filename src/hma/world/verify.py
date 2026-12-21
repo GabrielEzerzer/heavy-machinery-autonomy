@@ -5,9 +5,13 @@ import hashlib
 import json
 from pathlib import Path
 
+import mujoco as mj
 import numpy as np
 
 from hma.world.dig import FPS, Dig, schedule
+from hma.world.drive import RADIUS
+
+_RUNNERS = ("bucket_runner_1", "bucket_runner_2", "bucket_runner_3")
 
 
 def _overlap(w, name):
@@ -32,15 +36,44 @@ def _overlap(w, name):
     return nearest.max(), depth.max(), (depth > 0.05).mean()
 
 
+def _cut_source(w, tip):
+    frame = w.index + 1
+    change = slice(w._offsets[frame], w._offsets[frame + 1])
+    cells = w._cells[change]
+    h = w.height.ravel()[cells]
+    mass = h.astype(float) + w.compaction.ravel()[cells]
+    loss = mass - w._values[change].sum(axis=1, dtype=float)
+    xy = (np.column_stack(np.unravel_index(cells, w.height.shape)) + 0.5) * w._dx - 10
+    local = (loss > 0) & (np.linalg.norm(xy - tip[:2], axis=1) < 0.85)
+    return h[local].max(initial=-2), loss[local].sum() * w.soil.density * w._dx**2
+
+
 def _pass(w, number, failures):
     w.step(w._stages.index(f"Enter {number}") - w.index)
     before = w.earthwork()
     tip = w.data.site("bucket_tip").xpos
     entry = None
-    steel = {}
+    steel = {
+        name: dict(
+            nearest_m=0.0,
+            nearest_frame=None,
+            depth_m=0.0,
+            depth_frame=None,
+            vertex_fraction_over_50mm=0.0,
+        )
+        for name in (*_RUNNERS, "bucket_shell", "bucket_cheek_1", "bucket_cheek_2")
+    }
     while w.index < w._stages.index(f"Swing {number}"):
         previous = tip.copy()
+        cut = w._frames[w.index + 1, -12] - w.inventory[0]
+        if cut > 1e-8:
+            surface, removed = _cut_source(w, previous)
         w.step()
+        if cut > 1e-8:
+            if min(tip[2], previous[2]) > surface + 0.01:
+                failures.append(f"Cut above soil at frame {w.index}")
+            if removed + 1e-5 < 0.9 * cut:
+                failures.append(f"Cut away from bucket at frame {w.index}")
         travel = tip - previous
         axis = w.data.body("bucket").xmat.reshape(3, 3) @ [0.134, 0, 0.124]
         if entry is None and w.inventory[0] > before["cut_kg"]:
@@ -48,22 +81,24 @@ def _pass(w, number, failures):
             entry = np.degrees(np.arccos(np.clip(axis @ travel / scale, -1, 1))) if scale else 180
         if w.stage.startswith("Cut") and axis @ travel <= 0:
             failures.append(f"Backward draw at frame {w.index}")
-        for name in ("bucket_runner_2", "bucket_shell", "bucket_cheek_1", "bucket_cheek_2"):
+        for name, peak in steel.items():
             nearest, depth, fraction = _overlap(w, name)
-            peak = steel.setdefault(name, {"nearest_m": 0.0, "depth_m": 0.0})
             if nearest > peak["nearest_m"]:
                 peak.update(nearest_m=nearest, nearest_frame=w.index)
             if depth > peak["depth_m"]:
                 peak.update(depth_m=depth, depth_frame=w.index, vertex_fraction_over_50mm=fraction)
     if entry is None or entry > 35:
         failures.append(f"Pass {number} missing or misaligned entry")
-    if steel["bucket_runner_2"]["nearest_m"] > 0.05:
+    if any(steel[name]["nearest_m"] > 0.05 for name in _RUNNERS):
         failures.append(f"Pass {number} underside exceeds 50 mm")
     held = w.inventory[1]
+    swing = w._frames[w.index + 1 : w._stages.index(f"Tip {number}") + 1]
+    if not np.isclose(np.median(swing[:, -1]), held * w.model.opt.gravity[2], rtol=0.05, atol=1):
+        failures.append(f"Pass {number} swing force disagrees with carried weight")
     start_release = w.inventory[3]
     start_pile = w.earthwork()["delivered_kg"]
     peak_air = 0.0
-    while w.index < w._stages.index(f"Retract {number}"):
+    while w.index < w._stages.index(f"Return {number}"):
         previous_release = w.inventory[3]
         w.step()
         peak_air = max(peak_air, w.airborne)
@@ -109,6 +144,17 @@ def verify(path):
     if not np.array_equal(w.commands, schedule()[0]):
         raise ValueError("Verification requires the current two-pass schedule")
     failures = []
+    nq, nv = w.model.nq, w.model.nv
+    displacement = np.empty(nv)
+    drift = np.zeros(nv)
+    for frame, (a, b) in enumerate(zip(w._frames[:-1], w._frames[1:], strict=True), 1):
+        mj.mj_differentiatePos(w.model, displacement, 1.0, a[:nq], b[:nq])
+        predicted = (a[nq : nq + nv] + b[nq : nq + nv]) / (2 * FPS)
+        error = displacement - predicted
+        drift += error
+        if np.max(np.abs(error)) > 0.01 or np.max(np.abs(drift)) > 0.05:
+            failures.append(f"Pose disagrees with velocity at frame {frame}")
+            break
     w.step(FPS)
     weight = -w.model.body_mass.sum() * w.model.opt.gravity[2]
     support = w.loads.sum() / weight
@@ -119,8 +165,13 @@ def verify(path):
     passes = [_pass(w, i, failures) for i in (1, 2)]
     w.step(w._stages.index("Drive") - w.index)
     parked = w.data.qpos[:2].copy()
+    if np.max(np.linalg.norm(w._frames[: w.index + 1, :2], axis=1)) > 0.05:
+        failures.append("Parked machine moved more than 50 mm")
     before = w.earthwork()
     drive = w._frames[w.index :]
+    belt = (drive[:, 11:nq] - drive[0, 11:nq]).reshape(len(drive), 2, -1).mean(axis=2) * RADIUS
+    if np.max(np.abs(belt - (drive[:, :1] - drive[0, 0]))) > 0.3:
+        failures.append("Belt travel disagrees with base motion")
     velocity = drive[:, w.model.nq : w.model.nq + 3]
     distance = np.cumsum((velocity[1:] + velocity[:-1]) / (2 * FPS), axis=0)
     if np.max(np.abs(drive[1:, :3] - drive[0, :3] - distance)) > 0.05:
@@ -157,6 +208,18 @@ def verify(path):
     }
 
 
+def _compare(result, other):
+    if other["failures"] or other["material"] != result["material"]:
+        raise ValueError("Expected a passing reference on the same soil")
+    result["reference_sha256"] = other["sha256"]
+    values = [p["carry_kg"] for p in result["passes"]] + [result["final"]["cut_kg"]]
+    baseline = [p["carry_kg"] for p in other["passes"]] + [other["final"]["cut_kg"]]
+    change = np.array(values) / baseline - 1
+    result["relative_change"] = dict(zip(("carry_1", "carry_2", "cut"), change, strict=True))
+    if np.any(abs(change) > 0.1):
+        result["failures"].append("Carry or total cut changed by more than 10%")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path)
@@ -165,18 +228,7 @@ def main():
     try:
         result = verify(args.recording)
         if args.reference:
-            other = verify(args.reference)
-            if other["failures"] or other["material"] != result["material"]:
-                raise ValueError("Expected a passing reference on the same soil")
-            result["reference_sha256"] = other["sha256"]
-            values = [p["carry_kg"] for p in result["passes"]] + [result["final"]["cut_kg"]]
-            baseline = [p["carry_kg"] for p in other["passes"]] + [other["final"]["cut_kg"]]
-            change = np.array(values) / baseline - 1
-            result["relative_change"] = dict(
-                zip(("carry_1", "carry_2", "cut"), change, strict=True)
-            )
-            if np.any(abs(change) > 0.1):
-                result["failures"].append("Carry or total cut changed by more than 10%")
+            _compare(result, verify(args.reference))
         print(json.dumps(result, indent=2, allow_nan=False))
     except (ValueError, KeyError, OSError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
