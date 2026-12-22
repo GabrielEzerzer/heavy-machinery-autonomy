@@ -170,3 +170,24 @@ def test_corrupt_summary(trace, tmp_path, field, value, expected):
     path = tmp_path / "damaged.npz"
     np.savez(path, **data)
     assert any(reason.startswith(expected) for reason in verify(path)["failures"])
+
+
+def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_path):
+    from hma.world.experiment import _compare_trace, run
+
+    config, jobs, actions, claims = read_inputs(trace)
+    env = Trials(**config)
+    try:
+        run(env, jobs, actions, claimed=claims, record=True)
+        assert _compare_trace(trace, env) is None
+        with np.load(trace) as archive:
+            damaged = dict(archive)
+        damaged["w0_frames"][3, 0] += 0.01
+        path = tmp_path / "moved.npz"
+        np.savez(path, **damaged)
+        assert _compare_trace(path, env) == "w0_frames"
+        actions[2, 0, 4] = 0.5
+        run(env, jobs, actions, claimed=claims, record=True)
+        assert _compare_trace(trace, env) == "signals"
+    finally:
+        env.close()

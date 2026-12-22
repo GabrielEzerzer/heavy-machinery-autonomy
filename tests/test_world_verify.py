@@ -420,3 +420,41 @@ def test_each_pass_check_rejects_only_its_damage(world, recording, damage, soil,
     failures = []
     _pass(_load(world, data, soil), 1, failures)
     assert {_kind(f) for f in failures} == expected
+
+
+def test_packet_above_bed_cannot_vanish(recording):
+
+    world = Dig(replay=recording.path)
+    start, end = world._packet_offsets[_AT["Tip 1"] : _AT["Return 1"] + 1][[0, -1]]
+    slot = world._slots[start]
+    affected = world._slots[start:end] == slot
+    world._packets[start:end, 2][affected] += 0.4
+    last = start + np.flatnonzero(affected)[-1]
+    arrival = np.searchsorted(world._packet_offsets, last, side="right")
+    failures = []
+    checks._terrain_events(world, failures)
+    assert failures == [f"Packet disappeared above ground at frame {arrival}"]
+
+
+def test_remote_mass_transfer_cannot_cancel_by_next_tick(recording, world):
+
+    data = deepcopy(recording.data)
+    _edit(data, 40, _SIDE, 1, until=41)
+    _edit(data, 40, 39999, -1, until=41)
+    w = _load(world, data)
+    failures = []
+    checks._terrain_events(w, failures)
+    assert failures == ["Unexplained terrain change at frame 40"]
+
+
+def test_pile_must_form_near_landing(recording, world):
+    data = deepcopy(recording.data)
+    cells = data["cells"]
+    cells[cells % 200 >= 120] += 40 * 200
+    for a, b in zip(data["offsets"][:-1], data["offsets"][1:], strict=True):
+        order = np.argsort(cells[a:b])
+        cells[a:b] = cells[a:b][order]
+        data["values"][a:b] = data["values"][a:b][order]
+    failures = []
+    checks._terrain_events(_load(world, data), failures)
+    assert [_kind(f) for f in failures] == ["Landing away from deposit"]

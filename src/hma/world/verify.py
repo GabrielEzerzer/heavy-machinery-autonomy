@@ -138,6 +138,105 @@ def _pass(w, number, failures):
     }
 
 
+def _landing(w, frame, height, compaction, cells, xy, values, failures):
+    """Check vanished slots against the ground before and after the recorded interval."""
+    p, q, r = w._packet_offsets[frame - 1 : frame + 2]
+    if q == p:
+        return None
+    gone = ~np.isin(w._slots[p:q], w._slots[q:r], assume_unique=True)
+    if not gone.any():
+        return None
+    start = w._packets[p:q, :3][gone]
+    end = start + (w._velocity[p:q][gone] - [0, 0, 4.905 / FPS]) / FPS
+    dx = w._dx
+    lo = np.minimum(start, end)[:, :2]
+    hi = np.maximum(start, end)[:, :2]
+    first = np.floor((lo + 10) / dx).astype(int).clip(0, len(height) - 1)
+    last = np.floor((hi + 10) / dx).astype(int).clip(0, len(height) - 1)
+    areas = [(slice(x, u + 1), slice(y, v + 1)) for (x, y), (u, v) in zip(first, last, strict=True)]
+    top = np.array([height[area].max() for area in areas])
+    old = height.ravel()[cells]
+    height.ravel()[cells] = values[:, 0]
+    top = np.maximum(top, [height[area].max() for area in areas])
+    height.ravel()[cells] = old
+    if np.any(np.minimum(start[:, 2], end[:, 2]) > top + dx):
+        failures.append(f"Packet disappeared above ground at frame {frame}")
+    gain = values.sum(axis=1, dtype=float) - old - compaction.ravel()[cells]
+    positive = gain > 0
+    points = xy[positive]
+    local = np.zeros(len(points), bool)
+    for offset in range(0, len(points), 4096):
+        patch = points[offset : offset + 4096]
+        for batch in np.array_split(end[:, :2], 1 + len(end) // 64):
+            local[offset : offset + len(patch)] |= np.any(
+                np.sum((patch[:, None, :] - batch) ** 2, axis=2) <= 0.85**2, axis=1
+            )
+    gained = gain[positive][local].sum() * dx**2 * w.soil.density
+    landed = w._packets[p:q, 3][gone].sum()
+    removed = w._frames[frame, -12] - w._frames[frame - 1, -12]
+    if gained + removed + 1e-5 < 0.9 * landed:
+        failures.append(f"Landing away from deposit at frame {frame}")
+    return lo.min(axis=0), hi.max(axis=0)
+
+
+def _terrain_events(w, failures):
+    """Bound each change by the swept machine, falling packets or a prior unstable slope."""
+    dx = w._dx
+    n = len(w.height)
+    height = w.height.copy()
+    compaction = w.compaction.copy()
+    d = mj.MjData(w.model)
+    reach = {0.1: 1, 0.05: 2, 0.025: 8}[dx]
+    radius = np.sqrt(2) * reach * dx
+    prev = None
+    for frame, row in enumerate(w._frames):
+        d.qpos[:] = row[: w.model.nq]
+        mj.mj_kinematics(w.model, d)
+        centres = np.stack((d.qpos[:3], d.body("bucket").xpos))
+        if prev is None:
+            prev = centres
+            continue
+        a, b = w._offsets[frame : frame + 2]
+        cells = w._cells[a:b]
+        x, y = np.divmod(cells, n)
+        xy = np.column_stack((x, y)) * dx + (0.5 * dx - 10)
+        values = w._values[a:b]
+        before = len(failures)
+        landing = _landing(w, frame, height, compaction, cells, xy, values, failures)
+        if len(failures) > before:
+            return
+        if len(cells):
+            level = np.maximum(height[x, y], w._values[a:b, 0])
+            nearby = np.zeros(len(x), bool)
+            for k, extent in enumerate((2.3, 1.95)):
+                travel = np.linalg.norm(centres[k] - prev[k])
+                distance = np.linalg.norm(xy - prev[k, :2], axis=1)
+                nearby |= (distance <= extent + radius + travel) & (
+                    level + extent + travel >= prev[k, 2]
+                )
+            if landing is not None:
+                margin = 0.30 + radius
+                nearby |= np.all((xy >= landing[0] - margin) & (xy <= landing[1] + margin), axis=1)
+            for group in np.array_split(
+                np.flatnonzero(~nearby), 1 + np.count_nonzero(~nearby) // 4096
+            ):
+                if not len(group):
+                    break
+                delta = np.arange(-reach, reach + 1)
+                xx = (x[group, None] + delta).clip(0, n - 1)
+                yy = (y[group, None] + delta).clip(0, n - 1)
+                region = height[xx[:, :, None], yy[:, None, :]]
+                steep = np.maximum(
+                    abs(np.diff(region, axis=1)).max(axis=(1, 2)),
+                    abs(np.diff(region, axis=2)).max(axis=(1, 2)),
+                )
+                if np.any(steep < dx * w.soil.friction / np.sqrt(2) - 1e-6):
+                    failures.append(f"Unexplained terrain change at frame {frame}")
+                    return
+            height[x, y], compaction[x, y] = w._values[a:b].T
+        prev = centres
+
+
 def _flight(w, failures):
     g = np.array([0, 0, -9.81])
     dt = 1 / FPS
@@ -321,8 +420,24 @@ def verify(path, *, lane=0):
         ):
             raise ValueError("Missing recording provenance")
         monitor = w.summary
-        if not isinstance(monitor, dict) or not all(
-            isinstance(value, (int, float)) and np.isfinite(value) for value in monitor.values()
+        required = {
+            "runner_nearest_m",
+            "steel_depth_m",
+            "positive_work_j",
+            "peak_resistance_n",
+            "shaft_j",
+            "longest_unsupported_s",
+            "peak_tilt_rad",
+            "steps",
+        }
+        if (
+            not isinstance(monitor, dict)
+            or not required.issubset(monitor)
+            or "residual_j" not in monitor
+            or not all(
+                isinstance(value, (int, float)) and np.isfinite(value) for value in monitor.values()
+            )
+            or any(monitor[key] < 0 for key in required)
         ):
             raise ValueError("Invalid recorded measurements")
         if monitor["steps"] != len(w.commands) * w.hz // FPS:
@@ -335,6 +450,7 @@ def verify(path, *, lane=0):
             or np.any(np.linalg.norm(w._frames[:, 4:6], axis=1) > np.sin(np.radians(10)))
         ):
             failures.append("Operating limit exceeded")
+        _terrain_events(w, failures)
     flight = _flight(w, failures)
     case = _events(w, failures) if w.job is not None else _reference(w, failures)
     return {

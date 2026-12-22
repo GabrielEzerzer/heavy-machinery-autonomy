@@ -78,6 +78,19 @@ def run(env, jobs, actions, *, claimed=None, learn=False, record=False):
     )
 
 
+def _compare_trace(path, env):
+    """Report the first differing channel of a same-device rerun without another archive."""
+    with np.load(path, allow_pickle=False) as data:
+        if not np.array_equal(data["signals"], env._signals):
+            return "signals"
+        for i, trace in enumerate(env._traces):
+            for key, actual in trace.arrays(env._results[i]).items():
+                name = f"w{i}_{key}"
+                if name not in data or not np.array_equal(data[name], actual):
+                    return name
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -100,6 +113,7 @@ def main():
     parser.add_argument("--camera", action="store_true")
     parser.add_argument("--challenge", action="store_true")
     args = parser.parse_args()
+    compare = False
     if args.replay:
         if (
             args.record
@@ -112,6 +126,8 @@ def main():
         ):
             parser.error("Replay takes the configuration and commands from the archive")
         config, jobs, actions, claimed = read_inputs(args.inputs)
+        with np.load(args.inputs, allow_pickle=False) as source:
+            compare = "signals" in source and source["device"].item() == args.device
     else:
         if args.inputs.exists():
             parser.error("Choose an unused archive path")
@@ -135,7 +151,11 @@ def main():
     with redirect_stdout(sys.stderr):
         env = Trials(device=args.device, **config)
         try:
-            report = run(env, jobs, actions, claimed=claimed, learn=args.learn, record=args.record)
+            report = run(
+                env, jobs, actions, claimed=claimed, learn=args.learn, record=args.record or compare
+            )
+            if compare:
+                report["first_different_channel"] = _compare_trace(args.inputs, env)
         finally:
             env.close()
             if not args.replay:
@@ -148,6 +168,8 @@ def main():
         device=env.device,
     )
     print(json.dumps(report, allow_nan=False, indent=2))
+    if report.get("first_different_channel") is not None:
+        parser.exit(1, "Rerun differs from recorded state evidence\n")
     if any(row["inspect_contact"] for row in report["results"]):
         parser.exit(1, "Inspect contact before accepting this run\n")
 
