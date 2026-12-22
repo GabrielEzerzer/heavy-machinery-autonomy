@@ -67,7 +67,7 @@ Group the changes into square blocks rounded up to cover the longest sideways pu
 
 Even a small spill can link two blocks. In every frame, join individual changed columns that share a side or corner. For each group, expand its bounding rectangle by one push in each direction. The group's imbalance cannot exceed the sum of absolute changes in other columns inside this rectangle, plus the same rounding allowance. A lip adjustment can also exchange mass with columns within 0.85 m of the lip.
 
-Check the blocks again without groups that already balance. Set aside each balanced group containing a projected landing or lip adjustment. Set aside the other balanced groups only if their absolute errors together fit the allowance.
+Check the blocks again without groups that already balance. Set aside each balanced group containing a projected landing or a release deposited at the lip. Set aside the other balanced groups only if their absolute errors together fit the allowance. An inferred pickup at the lip shares that budget because its actual columns are unknown.
 
 These checks do not identify individual transfers. Changes inside a connected group, near simultaneous movements of comparable mass or between samples can be indistinguishable from local redistribution. If a check fails, replay withholds completion and reports the original flag as `monitor.recorded_complete`.
 

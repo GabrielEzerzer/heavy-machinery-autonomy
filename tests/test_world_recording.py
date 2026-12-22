@@ -79,6 +79,19 @@ def test_accounted_landing_cannot_connect_disconnected_transfers(trace, landing)
     assert _balanced_transfers(w, tip, exchange, impacts, 0, mass)
 
 
+def test_inferred_pickup_shares_the_rounding_budget_with_nearby_changes(trace):
+    w = Dig(replay=trace)
+    tip = np.array([0.05, 0.05, 0.0])
+    cells = 100 * len(w.height) + np.array([98, 100, 102])
+    unit = w.soil.density * w._dx**2
+    small = 0.75e-5 * unit
+    net = np.array([-small, -1.0 - small, 2 * small])
+    impacts = _impacts(w, 1)
+    assert _balanced_transfers(w, tip, (cells, net, None), impacts, 1.0, 0)
+    net[-1] = 0
+    assert not _balanced_transfers(w, tip, (cells, net, None), impacts, 1.0, 0)
+
+
 def test_balanced_push_cannot_bridge_a_larger_transfer(trace):
     w = Dig(replay=trace)
     impacts = _impacts(w, 1)

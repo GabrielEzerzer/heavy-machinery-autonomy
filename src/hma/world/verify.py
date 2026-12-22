@@ -306,7 +306,7 @@ def _balanced_transfers(w, tip, exchange, impacts, cut, land):
         columns = np.concatenate((ids, ij[:, 0] * n + ij[:, 1]))
         ids, index = np.unique(columns, return_inverse=True)
         net = np.bincount(index, weights=np.concatenate((net, -landed)))
-        impact_cells.update(index[-len(end) :])
+        impact_cells.update(index[-len(end) :][landed > 0])
         if abs(direct) > 1e-8:
             lip = index[-1]
     return _local_balance(w, tip, ids, net, impact_cells, lip)
