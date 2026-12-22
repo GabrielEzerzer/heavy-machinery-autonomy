@@ -1,5 +1,5 @@
 # The machine-body seam: lift ratings, plan size, track footprint, travel reach, boom-arm angles.
-# Ratings are the manufacturer's chart (hma.machine.statics.CHART plus its at-max-reach column)
+# Ratings are the manufacturer's chart (hma.machine.statics.CHART and its MAX_REACH column)
 # and the model statics at the same cells, from hma.task.capacity_table. Frame as in kinematics.
 from __future__ import annotations
 
@@ -11,16 +11,13 @@ import mujoco
 import numpy as np
 
 from hma.machine import JOINT_NAMES, inverse_kinematics, load_scene, machine_prefix, statics
+from hma.machine.statics import MAX_REACH
 from hma.machine.tracks import OUTLINE
 from hma.task.capacity_table import TABLE
 
 PITCHES_DEG = tuple(range(-180, 180, 15))
 REACH_SCAN_M = (12.0, 0.05)
 BUCKET_KG = 400.0
-MAX_REACH = {
-    4.5: (6.32, "*2310", "1920"), 3.0: (6.86, "*2300", "1640"), 1.5: (7.04, "2250", "1530"),
-    0.0: (6.89, "2290", "1550"), -1.5: (6.39, "2540", "1710"), -3.0: (5.43, "3240", "2170"),
-}
 
 
 @dataclass(frozen=True)

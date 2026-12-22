@@ -7,8 +7,8 @@ import xml.etree.ElementTree as ET
 import mujoco as mj
 import numpy as np
 
-from hma.hydraulics.circuit import SWING_SPEED, SWING_TORQUE
 from hma.machine import BODY_NAMES, JOINT_NAMES, cylinders, kinematics, mass
+from hma.machine.cylinders import SWING_SPEED, SWING_TORQUE
 from hma.world.balance import PAYLOAD_CENTRE, _bodies
 from hma.world.excavator import Excavator, inspector_xml
 from hma.world.linkage import sync_linkage

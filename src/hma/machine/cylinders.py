@@ -1,6 +1,6 @@
-"""Boom, arm and bucket cylinders: pins in the model's link frames, sizes, relief pressures,
-and cylinder length and lever arm (dL/dq) against joint angle. Pins are (x, y, z); every joint turns
-about its link's y axis, and the bucket cylinder drives the bucket through a four-bar linkage."""
+"""Boom, arm and bucket cylinders and the swing motor ratings: pins in the model's link frames,
+sizes, relief pressures, and cylinder length and lever arm (dL/dq) against joint angle. Pins are
+(x, y, z); every joint turns about its link's y axis, and the bucket cylinder drives a four-bar."""
 
 from __future__ import annotations
 
@@ -34,6 +34,9 @@ COUNT = {"boom": 2, "arm": 1, "bucket": 1}
 CYLINDER_JOINTS = ("boom", "arm", "bucket")
 MAIN_RELIEF = 34.3e6
 PORT_RELIEF = {"boom": (37.3e6, 37.3e6), "arm": (37.3e6, 39.2e6), "bucket": (37.3e6, 39.2e6)}
+SWING_TORQUE = 34.0e3
+SWING_RELIEF = 32.3e6
+SWING_SPEED = 13.7 * 2.0 * math.pi / 60.0
 
 
 SEAL_TEST_ROD = 0.040

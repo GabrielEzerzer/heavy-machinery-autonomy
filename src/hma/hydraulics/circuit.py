@@ -9,7 +9,14 @@ import math
 import numpy as np
 
 from hma.machine import JOINT_LIMITS, JOINT_NAMES
-from hma.machine.cylinders import CYLINDER_JOINTS, areas, cylinder_length
+from hma.machine.cylinders import (
+    CYLINDER_JOINTS,
+    SWING_RELIEF,
+    SWING_SPEED,
+    SWING_TORQUE,
+    areas,
+    cylinder_length,
+)
 
 LITRE_PER_MIN = 1e-3 / 60.0
 PUMPS = 2
@@ -19,9 +26,6 @@ PUMP_EFFICIENCY = 0.85
 PUMP_RESPONSE = 0.1
 STANDBY_FLOW = 20.0 * LITRE_PER_MIN
 STANDBY_PRESSURE = 1.0e6
-SWING_TORQUE = 34.0e3
-SWING_RELIEF = 32.3e6
-SWING_SPEED = 13.7 * 2.0 * math.pi / 60.0
 SWING_VOLUMETRIC = 0.95
 SWING_DISPLACEMENT = PUMP_FLOW * SWING_VOLUMETRIC / SWING_SPEED
 SWING_MECHANICAL = SWING_TORQUE / (SWING_DISPLACEMENT * SWING_RELIEF)
