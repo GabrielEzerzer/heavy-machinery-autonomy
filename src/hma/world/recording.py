@@ -51,12 +51,13 @@ class Trace:
         self.packets.append(packets[ids])
         self.velocities.append(vel[ids])
         self.starts.append(self.starts[-1] + len(ids))
-        surface = np.stack((height.ravel(), compaction.ravel()))
-        changed = np.flatnonzero(np.any(self.previous != surface, axis=0)).astype(np.int32)
+        h, c = height.ravel(), compaction.ravel()
+        changed = np.flatnonzero((self.previous[0] != h) | (self.previous[1] != c)).astype(np.int32)
+        values = np.column_stack((h[changed], c[changed]))
+        self.previous[:, changed] = values.T
         self.cells.append(changed)
-        self.values.append(surface[:, changed].T)
+        self.values.append(values)
         self.offsets.append(self.offsets[-1] + len(changed))
-        self.previous = surface
         cut = np.flatnonzero(cut_kg).astype(np.int32)
         self.cut_cells.append(cut)
         self.cut_kg.append(cut_kg.ravel()[cut])
