@@ -84,6 +84,7 @@ class Dig:
         self.job = None
         self.summary = {}
         self._slots = None
+        self._cut_offsets = self._cut_cells = self._cut_kg = None
         self._frames = None
         self.batch = None
         self.material = "sand" if material is None else material
@@ -124,6 +125,8 @@ class Dig:
                 ) from e
         else:
             self._validate()
+            if self._cut_offsets is not None:
+                self._validate_cuts()
         self.reset()
 
     @property
@@ -268,6 +271,12 @@ class Dig:
             self.terrain.check_end(self.data)
         update_surface(self.model, self.height)
 
+    def record_cuts(self, enabled):
+        if self.batch is None:
+            self.terrain.tool.record_cuts(enabled)
+        else:
+            self.batch.record_cuts(enabled)
+
     def record(self, path):
         if self._frames is not None or Path(path).exists():
             raise ValueError("Record a new run to an unused path")
@@ -275,23 +284,29 @@ class Dig:
         trace = Trace(self.height)
         d = self.data
         t = self.terrain.tool
-        while True:
-            trace.append(
-                d.qpos,
-                d.qvel,
-                d.ctrl,
-                self.oil,
-                self.inventory,
-                self.loads,
-                self.wrench,
-                self.height,
-                self.compaction,
-                t.particles.numpy()[0],
-                t._flight.velocity.numpy()[0],
-            )
-            if self.finished:
-                break
-            self.step()
+        self.record_cuts(True)
+        try:
+            while True:
+                trace.append(
+                    d.qpos,
+                    d.qvel,
+                    d.ctrl,
+                    self.oil,
+                    self.inventory,
+                    self.loads,
+                    self.wrench,
+                    self.height,
+                    self.compaction,
+                    t.particles.numpy()[0],
+                    t._flight.velocity.numpy()[0],
+                    t.cut_kg.numpy()[0],
+                )
+                t.cut_kg.zero_()
+                if self.finished:
+                    break
+                self.step()
+        finally:
+            self.record_cuts(False)
         summary = {k: v[0].item() for k, v in self.monitor.read().items()}
         runner, steel = self.terrain.screen.peak.numpy()[0]
         summary.update(runner_nearest_m=float(runner), steel_depth_m=float(steel))
@@ -354,6 +369,11 @@ class Dig:
                 self._offsets, self._cells, self._values = (
                     a[prefix + k] for k in ("offsets", "cells", "values")
                 )
+                keys = [prefix + k for k in ("cut_offsets", "cut_cells", "cut_kg")]
+                if any(k in a for k in keys):
+                    if any(a.files.count(k) != 1 for k in keys):
+                        raise ValueError("Incomplete or duplicate cut evidence")
+                    self._cut_offsets, self._cut_cells, self._cut_kg = (a[k] for k in keys)
         except (AttributeError, BadZipFile, EOFError, KeyError) as e:
             raise ValueError("Incomplete excavation recording") from e
 
@@ -428,6 +448,34 @@ class Dig:
             cut, held, spill, dumped = f[i, -12:-8]
             if air > spill + dumped + 1e-6 or abs(ground + held + air) > max(0.1, 0.001 * cut):
                 raise ValueError("Recorded terrain disagrees with soil inventory")
+
+    def _validate_cuts(self):
+        offsets, cells, kg = self._cut_offsets, self._cut_cells, self._cut_kg
+        if (
+            not all(isinstance(a, np.ndarray) for a in (offsets, cells, kg))
+            or offsets.shape != (len(self._frames) + 1,)
+            or offsets.dtype != np.int64
+            or offsets[0] != 0
+            or offsets[1] != 0
+            or np.any(offsets[1:] < offsets[:-1])
+            or cells.ndim != 1
+            or cells.dtype != np.int32
+            or cells.size != offsets[-1]
+            or np.any(cells < 0)
+            or np.any(cells >= round(20 / self._dx) ** 2)
+            or kg.shape != cells.shape
+            or kg.dtype != np.float64
+            or not np.isfinite(kg).all()
+            or np.any(kg <= 0)
+        ):
+            raise ValueError("Invalid cut evidence")
+        expected = np.diff(self._frames[:, -12], prepend=0.0)
+        for i, amount in enumerate(expected):
+            change = slice(offsets[i], offsets[i + 1])
+            if np.any(np.diff(cells[change]) <= 0):
+                raise ValueError("Invalid cut column order")
+            if abs(kg[change].sum() - amount) > 1e-8:
+                raise ValueError("Recorded cut disagrees with soil inventory")
 
     def _restore(self, before):
         f = self._frames[self.index]

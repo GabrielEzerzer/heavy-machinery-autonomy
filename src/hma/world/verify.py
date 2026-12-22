@@ -36,16 +36,47 @@ def _overlap(w, name):
     return nearest.max(), depth.max(), (depth > 0.05).mean()
 
 
+def _exchange(w, frame, cells, net):
+    if w._cut_offsets is None:
+        return cells, net, None
+    change = slice(*w._cut_offsets[frame : frame + 2])
+    picked = w._cut_cells[change]
+    ids = np.union1d(cells, picked)
+    delta = np.zeros(len(ids))
+    gross = np.zeros(len(ids))
+    delta[np.searchsorted(ids, cells)] = net
+    gross[np.searchsorted(ids, picked)] = w._cut_kg[change]
+    return ids, delta, gross
+
+
+def _centres(w, cells):
+    return (np.column_stack(np.divmod(cells, len(w.height))) + 0.5) * w._dx - 10
+
+
 def _cut_source(w, tip):
     frame = w.index + 1
     change = slice(w._offsets[frame], w._offsets[frame + 1])
     cells = w._cells[change]
-    h = w.height.ravel()[cells]
-    mass = h.astype(float) + w.compaction.ravel()[cells]
-    loss = mass - w._values[change].sum(axis=1, dtype=float)
-    xy = (np.column_stack(np.unravel_index(cells, w.height.shape)) + 0.5) * w._dx - 10
-    local = (loss > 0) & (np.linalg.norm(xy - tip[:2], axis=1) < 0.85)
-    return h[local].max(initial=-2), loss[local].sum() * w.soil.density * w._dx**2
+    mass = w.height.ravel()[cells].astype(float) + w.compaction.ravel()[cells]
+    net = (w._values[change].sum(axis=1, dtype=float) - mass) * w.soil.density * w._dx**2
+    ids, net, gross = _exchange(w, frame, cells, net)
+    xy = _centres(w, ids)
+    local = np.linalg.norm(xy - tip[:2], axis=1) < 0.85
+    loss = np.maximum(0, -net)
+    supported = loss[local].sum()
+    if gross is None:
+        sources = local & (loss > 0)
+    else:
+        sources = local & (gross > 0)
+        obscured = sources & (gross > loss)
+        if obscured.any() and w._slots is not None:
+            _, end, landed = _impacts(w, frame)
+            if len(end):
+                near = _near(end[:, :2], xy[obscured])
+                covered = _near(xy[obscured], end[:, :2])
+                supported += min(landed[near].sum(), (gross - loss)[obscured][covered].sum())
+        supported = min(supported, gross[sources].sum())
+    return w.height.ravel()[ids[sources]].max(initial=-2), supported
 
 
 def _pass(w, number, failures):
@@ -138,16 +169,30 @@ def _pass(w, number, failures):
     }
 
 
-def _landing(w, frame, height, compaction, cells, xy, values, failures):
-    """Check vanished slots against the ground before and after the recorded interval."""
+def _impacts(w, frame):
     p, q, r = w._packet_offsets[frame - 1 : frame + 2]
-    if q == p:
-        return None
     gone = ~np.isin(w._slots[p:q], w._slots[q:r], assume_unique=True)
-    if not gone.any():
-        return None
     start = w._packets[p:q, :3][gone]
     end = start + (w._velocity[p:q][gone] - [0, 0, 4.905 / FPS]) / FPS
+    return start, end, w._packets[p:q, 3][gone]
+
+
+def _near(points, targets):
+    local = np.zeros(len(points), bool)
+    for offset in range(0, len(points), 4096):
+        patch = points[offset : offset + 4096]
+        for batch in np.array_split(targets, 1 + len(targets) // 64):
+            local[offset : offset + len(patch)] |= np.any(
+                np.sum((patch[:, None, :] - batch) ** 2, axis=2) <= 0.85**2, axis=1
+            )
+    return local
+
+
+def _landing(w, frame, height, compaction, cells, values, failures):
+    """Check vanished slots against the ground before and after the recorded interval."""
+    start, end, landed = _impacts(w, frame)
+    if not len(end):
+        return None
     dx = w._dx
     lo = np.minimum(start, end)[:, :2]
     hi = np.maximum(start, end)[:, :2]
@@ -162,20 +207,10 @@ def _landing(w, frame, height, compaction, cells, xy, values, failures):
     if np.any(np.minimum(start[:, 2], end[:, 2]) > top + dx):
         failures.append(f"Packet disappeared above ground at frame {frame}")
     gain = values.sum(axis=1, dtype=float) - old - compaction.ravel()[cells]
-    points = xy
-    local = np.zeros(len(points), bool)
-    for offset in range(0, len(points), 4096):
-        patch = points[offset : offset + 4096]
-        for batch in np.array_split(end[:, :2], 1 + len(end) // 64):
-            local[offset : offset + len(patch)] |= np.any(
-                np.sum((patch[:, None, :] - batch) ** 2, axis=2) <= 0.85**2, axis=1
-            )
-    local_kg = gain[local] * dx**2 * w.soil.density
-    gained = np.maximum(0, local_kg).sum()
-    landed = w._packets[p:q, 3][gone].sum()
-    removed = w._frames[frame, -12] - w._frames[frame - 1, -12]
-    removed = min(removed, np.maximum(0, -local_kg).sum())
-    if gained + removed + 1e-5 < 0.9 * landed:
+    ids, net, gross = _exchange(w, frame, cells, gain * dx**2 * w.soil.density)
+    local = _near(_centres(w, ids), end[:, :2])
+    deposit = net if gross is None else net + gross
+    if np.maximum(0, deposit[local]).sum() + 1e-5 < 0.9 * landed.sum():
         failures.append(f"Landing away from deposit at frame {frame}")
     return lo.min(axis=0), hi.max(axis=0)
 
@@ -230,7 +265,7 @@ def _terrain_events(w, failures):
         xy = np.column_stack((x, y)) * dx + (0.5 * dx - 10)
         values = w._values[a:b]
         before = len(failures)
-        landing = _landing(w, frame, height, compaction, cells, xy, values, failures)
+        landing = _landing(w, frame, height, compaction, cells, values, failures)
         if len(failures) > before:
             return
         if len(cells):

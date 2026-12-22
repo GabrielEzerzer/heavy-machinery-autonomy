@@ -120,14 +120,19 @@ def test_candidate_has_fine_grid_and_both_drivers():
 @pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
 def test_lane_trace_isolation(tmp_path):
     jobs = [Scenario(2), Scenario(83)]
-    env = Trials(2, dx=0.1, device="cuda:0", horizon=4)
+    env = Trials(2, dx=0.1, device="cuda:0", horizon=240)
+    env.reset(jobs)
+    env.step([j.commands()[0] for j in jobs])
     env.reset(jobs, record=True)
-    for a in np.stack([j.commands()[:4] for j in jobs], axis=1):
+    for a in np.stack([j.commands()[:240] for j in jobs], axis=1):
         env.step(a)
     results = env.finish(claimed=[False, True])
     path = tmp_path / "batch.npz"
     env.save_inputs(path)
     assert read_inputs(path)[1] == jobs
+    with np.load(path) as data:
+        totals = [data[f"w{i}_cut_kg"].sum() for i in range(2)]
+    assert min(totals) > 0 and totals[0] != totals[1]
     for i, r in enumerate(results):
         report = verify(path, lane=i)
         assert not report["failures"]
@@ -192,6 +197,12 @@ def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_pa
         assert _compare_trace(trace, env) is None
         with np.load(trace) as archive:
             damaged = dict(archive)
+        legacy = {key: value for key, value in damaged.items() if not key.startswith("w0_cut_")}
+        path = tmp_path / "legacy.npz"
+        np.savez(path, **legacy)
+        assert _compare_trace(path, env) is None
+        np.savez(path, **legacy, w0_cut_offsets=damaged["w0_cut_offsets"])
+        assert _compare_trace(path, env) == "w0_cut_cells"
         damaged["w0_frames"][3, 0] += 0.01
         path = tmp_path / "moved.npz"
         np.savez(path, **damaged)

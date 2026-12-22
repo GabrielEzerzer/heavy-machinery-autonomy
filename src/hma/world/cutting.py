@@ -164,6 +164,8 @@ def _sweep(
     edge: wp.vec3,
     lip: _Lip,
     commit: bool,
+    cut_kg: wp.array3d(dtype=wp.float64),
+    kg_per_m: wp.float64,
 ):
     span = lip.span
     old_edge = wp.transform_point(previous, _TIP)
@@ -251,6 +253,8 @@ def _sweep(
                 compaction[w, i, j] = left
             amount = wp.float64(top) - wp.float64(level)
             amount += wp.float64(shortening) - wp.float64(left)
+            if commit and cut_kg:
+                cut_kg[w, i, j] += amount * kg_per_m
             result.cut += amount
             result.scoop += amount * (scoop / depth)
             result.spill += spill * (amount / depth)
@@ -306,6 +310,7 @@ def _cut(
     kg_per_m: wp.float64,
     soil: _Soil,
     state: flight.Flight,
+    cut_kg: wp.array3d(dtype=wp.float64),
 ):
     w = wp.tid()
     dx = float(cell)
@@ -377,7 +382,20 @@ def _cut(
             start = prior.start
             credit = prior.work
             reserved = wp.min(prior.reserved, available)
-        actual = _sweep(height, compaction, subcells, state.error, w, dx, start, edge, lip, False)
+        actual = _sweep(
+            height,
+            compaction,
+            subcells,
+            state.error,
+            w,
+            dx,
+            start,
+            edge,
+            lip,
+            False,
+            cut_kg,
+            kg_per_m,
+        )
         rise = _rise(actual, available, wp.float64(1.0))
         cost = float(kg_per_m * rise[0]) * _G
         forecast = wp.float32(0.0)
@@ -386,7 +404,18 @@ def _cut(
         if moving and step <= dx + _TIE:
             ahead = old_edge + dx * direction
             strip = _sweep(
-                height, compaction, subcells, state.error, w, dx, previous[w], ahead, lip, False
+                height,
+                compaction,
+                subcells,
+                state.error,
+                w,
+                dx,
+                previous[w],
+                ahead,
+                lip,
+                False,
+                cut_kg,
+                kg_per_m,
             )
             if strip.samples > 0:
                 sampled = float(strip.samples) * dx * dx * strip.coverage / float(_SAMPLES)
@@ -414,7 +443,20 @@ def _cut(
             advance[w].start = start
         else:
             if actual.cut > wp.float64(0.0):
-                _sweep(height, compaction, subcells, state.error, w, dx, start, edge, lip, True)
+                _sweep(
+                    height,
+                    compaction,
+                    subcells,
+                    state.error,
+                    w,
+                    dx,
+                    start,
+                    edge,
+                    lip,
+                    True,
+                    cut_kg,
+                    kg_per_m,
+                )
                 cut = actual.cut
                 scoop = actual.scoop
             credit -= cost
@@ -491,10 +533,16 @@ def _cut(
 
 
 @wp.kernel
-def _clear_subcells(mask: wp.array(dtype=wp.bool), subcells: wp.array4d(dtype=float)):
+def _clear_subcells(
+    mask: wp.array(dtype=wp.bool),
+    subcells: wp.array4d(dtype=float),
+    cut_kg: wp.array3d(dtype=wp.float64),
+):
     w, i, j, k = wp.tid()
     if mask[w]:
         subcells[w, i, j, k] = 0.0
+        if k == 0 and cut_kg:
+            cut_kg[w, i, j] = wp.float64(0.0)
 
 
 @wp.kernel
@@ -562,10 +610,18 @@ class Cutting:
         self._advance = wp.zeros(count, dtype=_Advance, device=self.device)
         n = round(20 / dx)
         self._subcells = wp.zeros((count, n, n, _SAMPLES + 1), dtype=float, device=self.device)
+        self.cut_kg = None
 
         self._flight = flight.allocate(count, dt, self.device)
         self.airborne = self._flight.airborne
         self.particles = self._flight.particles
+
+    def record_cuts(self, enabled):
+        self.cut_kg = (
+            wp.zeros(self._subcells.shape[:3], dtype=wp.float64, device=self.device)
+            if enabled
+            else None
+        )
 
     def apply(self, height, compaction, pose, velocity, wrench):
         n = height.shape[1]
@@ -591,6 +647,7 @@ class Cutting:
                 self._kg_per_m,
                 self._soil,
                 self._flight,
+                self.cut_kg,
             ],
             device=self.device,
         )
@@ -629,7 +686,10 @@ class Cutting:
             raise ValueError("Expected one boolean per world")
         selected = wp.array(mask, dtype=wp.bool, device=self.device)
         wp.launch(
-            _clear_subcells, self._subcells.shape, [selected, self._subcells], device=self.device
+            _clear_subcells,
+            self._subcells.shape,
+            [selected, self._subcells, self.cut_kg],
+            device=self.device,
         )
         wp.launch(
             _reset,

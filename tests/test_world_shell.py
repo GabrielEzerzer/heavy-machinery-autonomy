@@ -252,6 +252,41 @@ def test_partial_support_weights_pressure_and_damping_before_averaging(grid):
         np.testing.assert_allclose(load[1:], load[0] / 2, rtol=1e-6)
 
 
+def test_drag_caps_each_column_before_averaging(grid):
+    bed = Bed(grid, 4)
+    bed.shell.points.zero_()
+    bed.shell.areas.zero_()
+    bed.shell.areas.numpy()[0] = [0, 1, 0]
+    bed.pose.numpy()[:, 1] = [0, -bed.shell.dt, 0, 0, 0, 0, 1]
+    bed.v.numpy()[:, 1, 4] = 1
+    h = bed.h.numpy()
+    h[0] = 0.01
+    h[1:] = 0.07
+    h[2, : h.shape[1] // 2] = 0.01
+    h[3, : h.shape[1] // 2] = -0.01
+    bed.apply()
+    shallow, deep, mixed, partial = -bed.f.numpy()[:, 1, 4]
+    assert shallow == pytest.approx(SAND.stiffness * 0.01)
+    assert shallow < deep < SAND.stiffness * 0.07
+    assert mixed == pytest.approx((shallow + deep) / 2)
+    assert partial == pytest.approx(deep / 2)
+
+
+def test_relief_stops_at_yield_on_a_half_buried_patch(grid):
+    _, dx = grid
+    bed = Bed(grid)
+    bed.shell.points.zero_()
+    bed.shell.areas.zero_()
+    bed.shell.areas.numpy()[0] = [0, 0, -1]
+    bed.pose.numpy()[0, 1] = [0, dx / 2 - bed.shell.dt, 0, 0, 0, 0, 1]
+    bed.v.numpy()[0, 1, 4] = 1
+    h = bed.h.numpy()[0]
+    mid = len(h) // 2
+    h[mid:] = 0.051
+    bed.apply()
+    assert h[mid, mid] / 2 == pytest.approx(0.025, abs=1e-7)
+
+
 def test_empty_columns_free_tool_and_isolated_support(grid):
     bed = Bed(grid, 4)
     bed.pose.numpy()[:, 1, 2] = [1.5, 0.75, -1.3, 0.75]

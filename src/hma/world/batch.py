@@ -89,6 +89,11 @@ class Batch:
             if self.monitor is not None:
                 self.monitor.reset(self.d, self._samples, self._power, key)
 
+    def record_cuts(self, enabled):
+        if enabled != (self.terrain.tool.cut_kg is not None):
+            self._graph = self._commands = None
+            self.terrain.tool.record_cuts(enabled)
+
     def _capture(self, commands):
         d = self.d
         observe = self.terrain is not None and commands.shape[2] == 6

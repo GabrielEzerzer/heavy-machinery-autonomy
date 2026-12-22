@@ -37,18 +37,19 @@ class Trace:
     def __init__(self, initial):
         self.previous = np.stack((initial.ravel(), np.zeros(initial.size, np.float32)))
         self.frames, self.samples, self.cells, self.values = [], [], [], []
+        self.cut_offsets, self.cut_cells, self.cut_kg = [0], [], []
         self.packets, self.slots, self.velocities = [], [], []
         self.offsets, self.starts = [0], [0]
 
     def append(
-        self, q, v, ctrl, oil, inventory, loads, wrench, height, compaction, packets, velocity
+        self, q, v, ctrl, oil, inventory, loads, wrench, height, compaction, packets, vel, cut_kg
     ):
         self.frames.append(np.concatenate((q, v, ctrl, inventory, loads, wrench)).astype(float))
         self.samples.append(oil.copy())
         ids = np.flatnonzero(packets[:, 3] > 0).astype(np.int32)
         self.slots.append(ids)
         self.packets.append(packets[ids])
-        self.velocities.append(velocity[ids])
+        self.velocities.append(vel[ids])
         self.starts.append(self.starts[-1] + len(ids))
         surface = np.stack((height.ravel(), compaction.ravel()))
         changed = np.flatnonzero(np.any(self.previous != surface, axis=0)).astype(np.int32)
@@ -56,6 +57,10 @@ class Trace:
         self.values.append(surface[:, changed].T)
         self.offsets.append(self.offsets[-1] + len(changed))
         self.previous = surface
+        cut = np.flatnonzero(cut_kg).astype(np.int32)
+        self.cut_cells.append(cut)
+        self.cut_kg.append(cut_kg.ravel()[cut])
+        self.cut_offsets.append(self.cut_offsets[-1] + len(cut))
 
     def arrays(self, summary):
         return dict(
@@ -64,6 +69,9 @@ class Trace:
             cells=np.concatenate(self.cells),
             values=np.vstack(self.values),
             offsets=self.offsets,
+            cut_offsets=self.cut_offsets,
+            cut_cells=np.concatenate(self.cut_cells),
+            cut_kg=np.concatenate(self.cut_kg),
             particles=np.vstack(self.packets),
             packet_offsets=self.starts,
             slots=np.concatenate(self.slots),
