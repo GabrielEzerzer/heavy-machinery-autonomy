@@ -267,8 +267,10 @@ def _extra_cut(data, frame, cell, kg):
 
 def _rehandled(data):
     frame = _AT["Return 1"] + 1
+    cell = _cell((0, 0))
     data["frames"][frame:, -12:-10] += 0.01
-    _extra_cut(data, frame, _SIDE, 0.01)
+    _extra_cut(data, frame, cell, 0.01)
+    _edit(data, frame, cell, -0.01)
 
 
 def _crept(data):
@@ -467,6 +469,24 @@ def test_remote_mass_transfer_cannot_cancel_by_next_tick(recording, world):
     assert failures == ["Unexplained terrain change at frame 40"]
 
 
+def test_missing_deposit_is_detected_before_next_update_restores_column(recording, world):
+    data = deepcopy(recording.data)
+    frame = _AT["Dump 1"] - 1
+    w = _at(world, data, frame - 1)
+    a, b, c = data["offsets"][frame : frame + 3]
+    cells = data["cells"][a:b]
+    before = w.height.ravel()[cells].astype(float) + w.compaction.ravel()[cells]
+    gain = (data["values"][a:b].sum(axis=1, dtype=float) - before) * _KG
+    restored = np.isin(cells, data["cells"][b:c])
+    drop = a + np.flatnonzero(restored & (gain > 0.1) & (gain < 0.001 * w.inventory[0]))[0]
+    data["cells"] = np.delete(data["cells"], drop)
+    data["values"] = np.delete(data["values"], drop, axis=0)
+    data["offsets"][frame + 1 :] -= 1
+    failures = []
+    checks._terrain_events(_load(world, data), failures)
+    assert failures == [f"Unbalanced local soil transfer at frame {i}" for i in (frame, frame + 1)]
+
+
 def test_pile_must_form_near_landing(recording, world):
     data = deepcopy(recording.data)
     cells = data["cells"]
@@ -555,7 +575,8 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
         _cut_kg=np.array([pickup] if pickup else []),
     )
     errors = []
-    checks._landing(w, 1, w.height, w.compaction, cells, values, errors)
+    exchange = checks._exchange(w, 1, cells, values[:, 0] * dx**2 * _SAND.density)
+    checks._landing(w, 1, w.height, cells, values, checks._impacts(w, 1), exchange, errors)
     assert errors == ([] if valid else ["Landing away from deposit at frame 1"])
     if valid and pickup:
         tip = np.array([0.025, 0.025 + dx * cut_offset, 0])

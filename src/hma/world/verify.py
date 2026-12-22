@@ -53,17 +53,13 @@ def _centres(w, cells):
     return (np.column_stack(np.divmod(cells, len(w.height))) + 0.5) * w._dx - 10
 
 
-def _ground_change(w):
+def _cut_source(w, tip):
     frame = w.index + 1
     change = slice(w._offsets[frame], w._offsets[frame + 1])
     cells = w._cells[change]
     mass = w.height.ravel()[cells].astype(float) + w.compaction.ravel()[cells]
     net = (w._values[change].sum(axis=1, dtype=float) - mass) * w.soil.density * w._dx**2
-    return _exchange(w, frame, cells, net)
-
-
-def _cut_source(w, tip, exchange=None):
-    ids, net, gross = _ground_change(w) if exchange is None else exchange
+    ids, net, gross = _exchange(w, frame, cells, net)
     xy = _centres(w, ids)
     local = np.linalg.norm(xy - tip[:2], axis=1) < 0.85
     loss = np.maximum(0, -net)
@@ -74,7 +70,7 @@ def _cut_source(w, tip, exchange=None):
         sources = local & (gross > 0)
         obscured = sources & (gross > loss)
         if obscured.any() and w._slots is not None:
-            _, end, landed = _impacts(w, w.index + 1)
+            _, end, landed = _impacts(w, frame)
             if len(end):
                 near = _near(end[:, :2], xy[obscured])
                 covered = _near(xy[obscured], end[:, :2])
@@ -192,9 +188,9 @@ def _near(points, targets):
     return local
 
 
-def _landing(w, frame, height, compaction, cells, values, failures):
+def _landing(w, frame, height, cells, values, impacts, exchange, failures):
     """Check vanished slots against the ground before and after the recorded interval."""
-    start, end, landed = _impacts(w, frame)
+    start, end, landed = impacts
     if not len(end):
         return None
     dx = w._dx
@@ -210,8 +206,7 @@ def _landing(w, frame, height, compaction, cells, values, failures):
     height.ravel()[cells] = old
     if np.any(np.minimum(start[:, 2], end[:, 2]) > top + dx):
         failures.append(f"Packet disappeared above ground at frame {frame}")
-    gain = values.sum(axis=1, dtype=float) - old - compaction.ravel()[cells]
-    ids, net, gross = _exchange(w, frame, cells, gain * dx**2 * w.soil.density)
+    ids, net, gross = exchange
     local = _near(_centres(w, ids), end[:, :2])
     deposit = net if gross is None else net + gross
     if np.maximum(0, deposit[local]).sum() + 1e-5 < 0.9 * landed.sum():
@@ -291,10 +286,10 @@ def _local_balance(w, tip, ids, net, impacts, lip):
     return not changed.any() or _balanced_patches(x[changed], y[changed], width, height[changed])
 
 
-def _balanced_transfers(w, tip, exchange, cut, land):
-    """Balance each trial patch after local pickup and landing, including same-frame spills."""
+def _balanced_transfers(w, tip, exchange, impacts, cut, land):
+    """Balance each patch after local pickup and landing, including same-frame spills."""
     ids, net, gross = exchange
-    _, end, landed = _impacts(w, w.index)
+    _, end, landed = impacts
     direct = land - landed.sum()
     if gross is None:
         direct -= cut
@@ -304,17 +299,17 @@ def _balanced_transfers(w, tip, exchange, cut, land):
         end = np.vstack((end, tip))
         landed = np.append(landed, direct)
     n = len(w.height)
-    impacts = set()
+    impact_cells = set()
     lip = None
     if len(end):
         ij = np.floor((end[:, :2] + 10) / w._dx).astype(int).clip(0, n - 1)
         columns = np.concatenate((ids, ij[:, 0] * n + ij[:, 1]))
         ids, index = np.unique(columns, return_inverse=True)
         net = np.bincount(index, weights=np.concatenate((net, -landed)))
-        impacts.update(index[-len(end) :])
+        impact_cells.update(index[-len(end) :][landed > 0])
         if abs(direct) > 1e-8:
             lip = index[-1]
-    return _local_balance(w, tip, ids, net, impacts, lip)
+    return _local_balance(w, tip, ids, net, impact_cells, lip)
 
 
 def _terrain_events(w, failures):
@@ -327,10 +322,11 @@ def _terrain_events(w, failures):
     reach = {0.1: 1, 0.05: 2, 0.025: 8}[dx]
     radius = np.sqrt(2) * reach * dx
     prev = None
+    air = 0.0
     for frame, row in enumerate(w._frames):
         d.qpos[:] = row[: w.model.nq]
-        mj.mj_kinematics(w.model, d)
-        centres = np.stack((d.qpos[:3], d.body("bucket").xpos))
+        mj.mj_fwdKinematics(w.model, d)
+        centres = np.stack((d.qpos[:3], d.body("bucket").xpos, d.site("bucket_tip").xpos))
         if prev is None:
             prev = centres
             continue
@@ -339,8 +335,11 @@ def _terrain_events(w, failures):
         x, y = np.divmod(cells, n)
         xy = np.column_stack((x, y)) * dx + (0.5 * dx - 10)
         values = w._values[a:b]
+        change = values.sum(axis=1, dtype=float) - height[x, y] - compaction[x, y]
+        exchange = _exchange(w, frame, cells, change * dx**2 * w.soil.density)
+        impacts = _impacts(w, frame)
         before = len(failures)
-        landing = _landing(w, frame, height, compaction, cells, values, failures)
+        landing = _landing(w, frame, height, cells, values, impacts, exchange, failures)
         if len(failures) > before:
             return
         if len(cells):
@@ -376,12 +375,16 @@ def _terrain_events(w, failures):
                 ):
                     failures.append(f"Unexplained terrain change at frame {frame}")
                     return
-            if not nearby.all():
-                change = values.sum(axis=1, dtype=float) - height[x, y] - compaction[x, y]
-                if not _balanced_slopes(x, y, reach, nearby, change):
-                    failures.append(f"Unbalanced slope transfer at frame {frame}")
-                    return
+            if not nearby.all() and not _balanced_slopes(x, y, reach, nearby, change):
+                failures.append(f"Unbalanced slope transfer at frame {frame}")
+                return
             height[x, y], compaction[x, y] = values.T
+        cut, _, spill, dump = row[-12:-8] - w._frames[frame - 1, -12:-8]
+        start, end = w._packet_offsets[frame : frame + 2]
+        prior_air, air = air, w._packets[start:end, 3].sum()
+        land = prior_air + spill + dump - air
+        if not _balanced_transfers(w, prev[2], exchange, impacts, cut, land):
+            failures.append(f"Unbalanced local soil transfer at frame {frame}")
         prev = centres
 
 
@@ -450,16 +453,13 @@ def _events(w, failures):
         if i:
             prev = tip.copy()
             cut, _, spill, dump = w._frames[i, -12:-8] - w.inventory
-            exchange = _ground_change(w)
             if cut > 1e-8:
-                h, loss = _cut_source(w, prev, exchange)
+                h, loss = _cut_source(w, prev)
             prior_air = w.airborne
             w.index = i
             w._restore(i - 1)
             mj.mj_fwdPosition(w.model, w.data)
             land = prior_air + spill + dump - w.airborne
-            if not _balanced_transfers(w, prev, exchange, cut, land):
-                failures.append(f"Unbalanced local soil transfer at frame {i}")
             if cut > 1e-8:
                 if loss + 1e-5 < 0.9 * cut:
                     failures.append(f"Cut away from bucket at frame {i}")

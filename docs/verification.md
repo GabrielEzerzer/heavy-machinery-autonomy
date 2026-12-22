@@ -59,13 +59,15 @@ Allow movement only within reach of the tracks, bucket, impact spread or a pre-e
 
 The bucket can push soil across the receiving boundary without lifting it, so net delivery can exceed cumulative pickup. A gain near the tracks and an equal loss several metres away near the bucket need evidence of a transfer between them.
 
-For trials, add back pickup at its recorded columns and subtract landings at the projected packet positions. Assign releases that land between samples to the lip, and use the lip for pickup if the recording lacks pickup columns. Sum these contributions per column.
+For both reference and trial recordings with packet slots, check the change in each frame before advancing to the next. A missing deposit can disappear from the final error when a later update restores the column. The [missing-deposit test](../tests/test_world_verify.py) requires a failure at both the omission and the restoration.
+
+Add back pickup at its recorded columns and subtract landings at the projected packet positions. Assign releases that land between samples to the lip, and use the lip for pickup if the recording lacks pickup columns. Sum these contributions per column.
 
 Group the changes into square blocks rounded up to cover the longest sideways push (300 mm plus a quarter of the 850 mm opening). Join blocks that share a side or corner. Each group must balance within 0.00001 m of summed column height, the same allowance as for isolated slopes.
 
 Even a small spill can link two blocks. In every frame, join individual changed columns that share a side or corner. For each group, expand its bounding rectangle by one push in each direction. The group's imbalance cannot exceed the sum of absolute changes in other columns inside this rectangle, plus the same rounding allowance. A lip adjustment can also exchange mass with columns within 0.85 m of the lip.
 
-Check the blocks again without groups that already balance. Set aside each balanced group containing a projected landing or lip adjustment. Set aside the other balanced groups only if their absolute errors together fit the allowance.
+Check the blocks again without groups that already balance. Set aside each balanced group containing a projected landing or a release deposited at the lip. Set aside the other balanced groups only if their absolute errors together fit the allowance. An inferred pickup at the lip shares that budget because its actual columns are unknown.
 
 These checks do not identify individual transfers. Changes inside a connected group, near simultaneous movements of comparable mass or between samples can be indistinguishable from local redistribution. If a check fails, replay withholds completion and reports the original flag as `monitor.recorded_complete`.
 
