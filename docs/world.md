@@ -1,5 +1,7 @@
 # V2 simulation environment
 
+Follow a missed cut through the [engineering diagrams](../design/direction.md#trace-a-missed-trench) or go straight to the [source and tests](../src/hma/README.md).
+
 Watch the ZX120 [dig twice and drive along the cut](#dig-twice-and-drive-along-the-cut), inspect the machine or run the rigid ground checks. The [V1 demo](../README.md) runs separately.
 
 Use [repeatable excavation trials](trials.md) to vary the site or commands, supply delayed observations to a controller, or score a trench against the requested surface.

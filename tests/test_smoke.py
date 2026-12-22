@@ -1,4 +1,8 @@
+import subprocess
+import sys
+
 import mujoco
+import pytest
 
 import hma
 
@@ -26,3 +30,17 @@ def test_mujoco_steps_a_model():
         mujoco.mj_step(model, data)
     assert abs(data.time - 0.5) < 1e-9
     assert data.qpos[0] != 0.0
+
+
+def test_simulator_imports_without_study_packages():
+    pytest.importorskip("warp")
+    code = """
+import sys
+from hma.world import __main__, cycle, dig, experiment, qualify, refinement, stability, verify
+
+list(stability.chart())
+study = {"hma.task", "hma.hydraulics", "hma.train"}.intersection(sys.modules)
+if study:
+    raise RuntimeError(sorted(study))
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)

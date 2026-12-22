@@ -6,7 +6,100 @@ These are design goals. [V1](../docs/results.md) measured propping and turning i
 
 Physical and mathematical correctness comes first, followed by autonomy, local computing performance, scientific understanding and presentation. Reconsider each V1 component from its physical assumptions and replace it where the evidence warrants. Suspended loads are outside the scope of V2.
 
+## Trace a missed trench
+
+A driver can exhaust its commands, leave a ridge and claim a finish. Start with [what it saw](#what-the-driver-can-see), follow [what moved](#where-the-soil-goes), then [test the claim](#what-the-recording-proves). The [source guide](../src/hma/README.md) links each step to its tests.
+
+### Which code defines the machine?
+
+```mermaid
+flowchart LR
+    Data["machine · ratings and kinematics"] --> V2["world · excavation"]
+    Mesh["machine · assets and mass"] --> V2
+    Data --> Study["V1 · hydraulics and task"]
+    Mesh --> Study
+    Study --> Runs["V1 · training and demos"]
+    V2 --> Chart["stability.chart"]
+```
+
+[Joint geometry](../src/hma/machine/kinematics.py), [swing ratings](../src/hma/machine/cylinders.py), [lift ratings](../src/hma/machine/statics.py) and [assets with attribution](../src/hma/machine/assets/) belong to the shared machine. V2 uses them in [articulation](../src/hma/world/articulation.py), [transmission](../src/hma/world/transmission.py) and the [lift chart](../src/hma/world/stability.py). Check both [support lines](../tests/test_world_stability.py) and [study capacity lookups](../tests/test_task_body.py) after a rating change.
+
+The [machine demo](../src/hma/machine/demo.py) and [timing command](../src/hma/machine/throughput.py) still use V1 hydraulics. [Import isolation](../tests/test_smoke.py) covers the V2 entry points and chart. [Removing V1](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/182) also requires a clean installation, replay against the intact build and a retrievable final working study revision.
+
+### What the driver can see
+
+```mermaid
+flowchart TD
+    Job["Scenario"] -->|specification| Driver
+    Job -->|bed and material| World["Trials"]
+    World -->|instruments and optional RGB| Driver
+    Driver -->|six targets| Step["Trials.step"]
+    Step -->|advance 1/32 s| World
+    World -->|true state| Judge["Evaluator"]
+    Driver -->|finish claim| Judge
+```
+
+[Scenario.specification](../src/hma/world/scenario.py) supplies dimensions, destination and tolerances. The [interrupted pour](../src/hma/world/challenge.py) uses the assignment and measured joints. Keep the seed, actual bed, poses and score on the evaluator side. [Trials.step](../src/hma/world/trials.py) accepts four joint targets in radians and two belt speeds in m/s every 1/32 s. Use a single site for variable stopping times because batches stop together.
+
+For a late correction, check the source times first. Normally the [instrument packet](../src/hma/world/sensors.py) arrives one tick late and the [16 Hz camera](../src/hma/world/camera.py) delivers exposures two ticks late. Both hold the reset sample at startup. Compare `timestamp` with `camera_time_s` in the [sensor](../tests/test_world_sensors.py) and [image](../tests/test_world_camera.py) checks. State recordings omit RGB. Recognising a missed cut from unfamiliar views remains unproven.
+
+### Where the soil goes
+
+```mermaid
+flowchart TD
+    Targets["Accepted targets"] --> CPU["CPU · Dig and Circuit"]
+    Targets --> GPU["CUDA · Batch and device hydraulics"]
+    CPU --> Motion["Pressures, forces and motion"]
+    GPU --> Motion
+    Motion --> Bed["Tracks and bucket against columns"]
+    Bed -->|resistance and support| Motion
+    Bed -->|pickup| Load["Carried load"]
+    Load -->|weight and inertia| Motion
+    Load -->|spill or pour| Flight["Airborne packets"]
+    Flight -->|impact| Bed
+    Bed -->|push and slope relaxation| Bed
+```
+
+On [CPU](../src/hma/world/dig.py), `Dig._cpu` applies terrain and [hydraulic forces](../src/hma/world/hydraulic.py) between the two halves of a MuJoCo step, then settles the circuit. A [CUDA batch](../src/hma/world/batch.py) uses [device hydraulics](../src/hma/world/gpu_hydraulic.py) and MuJoCo Warp. Both apply [terrain contact](../src/hma/world/terrain.py) and [monitor](../src/hma/world/monitor.py) substeps. Solvers can diverge. Compare [hydraulic work](../tests/test_world_hydraulic.py) and [independent worlds](../tests/test_world_batch.py) at matched settings.
+
+A ridge can come from a [push](../src/hma/world/shell.py) or a [landing](../src/hma/world/flight.py). Trace the [cut](../src/hma/world/cutting.py) into the [carried load](../src/hma/world/payload.py). [Compaction](../src/hma/world/footprint.py) can lower a surface without removing soil. The [physical checks](../docs/verification.md) cover selected motions. Machine reactions, hydraulic transients and soil response still need [independent measurements](#what-the-simulation-must-account-for).
+
+### What the recording proves
+
+```mermaid
+flowchart TD
+    Live["Trials.finish"] --> Score["Shared scoring rule"]
+    Live --> Save["Trials.save_inputs"]
+    Save --> Archive["Inputs and optional trace"]
+    Archive -->|states| Verify["Offline event checks"]
+    Verify --> Score
+    Archive -->|commands| Repeat["Run solver again"]
+    Repeat --> Compare["Same device? Compare channels"]
+    Fault["Execution fault"] -->|save available inputs| Save
+```
+
+If the bucket tips but the receiving pile stays small, inspect `carried_kg` and `airborne_kg`. A ridge can block the outlet. Run `python -m pytest -q tests/test_world_cutting.py -k "buried_outlet or upward_release"` to compare blocked discharge with an upward launch.
+
+1. **Did the job finish?** [Score](../src/hma/world/scoring.py) measures remaining soil, overdig and net delivery. In the [shallow-cell test](../tests/test_world_scoring.py), one missed cell fails a trench even within the total volume allowance.
+2. **Does the recording support the result?** [Offline verification](../src/hma/world/verify.py) reconstructs events from [stored changes](../src/hma/world/recording.py) and applies the same scoring rule. It cannot independently validate that rule. The [recording tests](../tests/test_world_recording.py) accept a valid trace of a false finish and reject a distant transfer that balances globally.
+3. **Do the commands reproduce the states?** [Run the stored actions again](../docs/trials.md#run-the-same-site-twice). With saved signals on the same device, [experiment](../src/hma/world/experiment.py) reports `first_different_channel`. A missing field means no comparison ran. Preserve inputs before reset. A fault may leave only commands, without states, score or cause. [Evidence gaps](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/180) include incomplete attempts and stale receipts.
+
+When changing a capability, trace its callers and affected claims, update this map and run a control and a counterexample. Apply the [checks for that change](../docs/verification.md#choose-a-check). Before moving code, check source and asset coverage. The source digest visits only top-level Python files under `world`, `machine` and `hydraulics`.
+
 ## Who decides what happens next?
+
+**Proposed planner and skills · pending design review**
+
+```mermaid
+flowchart TD
+    Observe["Estimate terrain and pose"] --> Decide["Choose a view, move or cut"]
+    Decide --> Act["Run or interrupt a skill"]
+    Act --> Inspect["Inspect the changed site"]
+    Inspect -->|uncertain or incomplete| Observe
+    Inspect -->|enough evidence| Stop["Claim finish or report blocked"]
+```
+
+The [interrupted driver](../src/hma/world/challenge.py) exercises the command interface. It has no terrain map or planner. Testing the proposed loop would require a visible miss, the same miss hidden until a second view, and a blocked case in which retrying cannot help.
 
 The job specifies the result in a site coordinate frame. The first experiment assumes surveyed markers visible to the camera. Test localisation without those markers separately. Start with a calibrated camera, joint and track encoders, hydraulic pressures and an inertial unit. Each observation carries a timestamp. Test stereo or lidar if one camera cannot resolve the geometry reliably.
 
