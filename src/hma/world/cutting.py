@@ -1,6 +1,6 @@
 """Swept ZX120 lip on a two-metre bed. Each column stores stratified heights and their mean.
-External rises add a layer across all samples. Settlement shortens each sample proportionally.
-"""
+Pour radii in eighths of the width are 1 ± inner and 3 ± outer, mirrored about the centre.
+The inner and outer phase derivatives weight uniform flux with exact variance per release."""
 
 import math
 
@@ -14,9 +14,11 @@ from hma.world.material import SAND
 
 wp.set_module_options({"enable_backward": False})
 
+F = wp.float64
 _TIP = wp.vec3(0.0, 0.0, BUCKET_LENGTH)
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _WIDTH = 0.85
+_PHASE_STEP = wp.constant(wp.float64((math.sqrt(5.0) - 1.0) / 2.0))
 _TOOTH = 0.13
 _G = 9.81
 _TIE = 2e-6
@@ -257,6 +259,37 @@ def _sweep(
     return result
 
 
+@wp.func
+def _pour(
+    state: flight.Flight,
+    w: int,
+    opening: wp.vec3d,
+    width: wp.vec3d,
+    speed: wp.vec3d,
+    omega: wp.vec3d,
+    mass: F,
+):
+    t = state.phase[w] + _PHASE_STEP
+    t -= wp.floor(t)
+    state.phase[w] = t
+    residual = (t * t * t - t) / F(12.0)
+    shift = F(2.0) * residual / (F(1.0) + wp.sqrt(F(1.0) - t * residual))
+    inner = t + shift
+    outer = t - shift
+    low = F(1.0) + inner * inner
+    high = F(9.0) + outer * outer
+    fraction = (high - F(16.0) / F(3.0)) / (high - low)
+    radii = wp.vec4d(F(1.0) - inner, F(1.0) + inner, F(3.0) - outer, F(3.0) + outer)
+    for pair in range(4):
+        share = fraction if pair < 2 else F(1.0) - fraction
+        packet = mass * share / F(4.0)
+        arm = width * (radii[pair] / F(8.0))
+        change = wp.cross(omega, arm)
+        lane = 2 + 2 * pair
+        flight.emit(state, w, lane, opening - arm, speed - change, packet, wp.vec3())
+        flight.emit(state, w, lane + 1, opening + arm, speed + change, packet, wp.vec3())
+
+
 @wp.kernel
 def _cut(
     height: wp.array3d(dtype=float),
@@ -268,13 +301,14 @@ def _cut(
     inventory: wp.array2d(dtype=wp.float64),
     previous: wp.array(dtype=wp.transform),
     advance: wp.array(dtype=_Advance),
-    dx: float,
+    cell: wp.float64,
     dt: float,
     kg_per_m: wp.float64,
     soil: _Soil,
     state: flight.Flight,
 ):
     w = wp.tid()
+    dx = float(cell)
     state.launch[w] = flight.Launch()
     if state.error[w] != 0:
         return
@@ -410,20 +444,21 @@ def _cut(
     if not has_previous or swept:
         previous[w] = bucket
     dumped = wp.float64(0.0)
+    width = wp.float64(_WIDTH) * wp.vec3d(span)
     if slide > 0.0:
         scoop = wp.float64(0.0)
+    if slide > 0.0 and carried > wp.float64(0.0):
         omega = wp.spatial_top(twist)
         centre_speed = wp.spatial_bottom(twist) + wp.cross(omega, centre)
         change = wp.cross(omega, outlet)
         kinetic = wp.dot(centre_speed + 0.5 * change, change)
         slide = wp.max(0.0, slide + wp.min(0.0, kinetic) / wp.length(outlet))
-        n = height.shape[1]
-        for lane in range(3):
-            point = opening + ((float(lane) - 1.0) * _WIDTH / 3.0) * span
-            i = int(wp.floor(point[0] / dx + 0.5 * float(n)))
-            j = int(wp.floor(point[1] / dx + 0.5 * float(n)))
-            if 0 <= i and i < n and 0 <= j and j < n and point[2] < height[w, i, j]:
-                slide = 0.0
+        left = wp.vec3d(opening) - wp.float64(0.5) * width
+        _, obstruction = flight.contact(height, w, left, width, cell, wp.float64(1.0), False)
+        if obstruction != 0:
+            slide = 0.0
+            if obstruction > 0:
+                state.error[w] = obstruction
         flow = soil.capacity * wp.sqrt(0.5 * slide / wp.length(outlet))
         dumped = wp.min(carried, wp.float64(flow * dt))
     captured = wp.min(kg_per_m * scoop, room)
@@ -434,15 +469,14 @@ def _cut(
             outward = (float(lane) * 2.0 - 1.0) * span
             point = cutter + 0.485 * outward
             speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), point - origin)
-            flight.emit(state, w, lane, point, speed, spill / wp.float64(2.0), outward)
+            half = spill / wp.float64(2.0)
+            flight.emit(state, w, lane, wp.vec3d(point), wp.vec3d(speed), half, outward)
     if dumped > wp.float64(0.0):
         exit_speed = wp.sqrt(2.0 * slide * wp.length(outlet))
-        for lane in range(3):
-            offset = (float(lane) - 1.0) * _WIDTH / 3.0
-            point = opening + offset * span
-            speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), point - origin)
-            speed += exit_speed * wp.normalize(outlet)
-            flight.emit(state, w, lane + 2, point, speed, dumped / wp.float64(3.0), wp.vec3())
+        speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), opening - origin)
+        speed += exit_speed * wp.normalize(outlet)
+        spin = wp.vec3d(wp.spatial_top(twist))
+        _pour(state, w, wp.vec3d(opening), width, wp.vec3d(speed), spin, dumped)
     if spill + dumped > wp.float64(0.0):
         state.cursor[w] = (state.cursor[w] + flight.STREAMS) % state.particles.shape[1]
     inventory[w, 0] += cut * kg_per_m
@@ -552,7 +586,7 @@ class Cutting:
                 self.inventory,
                 self._previous,
                 self._advance,
-                self.dx,
+                wp.float64(self.dx),
                 self.dt,
                 self._kg_per_m,
                 self._soil,

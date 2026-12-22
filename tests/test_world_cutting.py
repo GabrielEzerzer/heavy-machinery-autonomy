@@ -224,6 +224,23 @@ def test_buried_outlet_holds_until_clear(device):
     assert bed.tool.inventory.numpy()[0, 1] < 120
 
 
+@pytest.mark.parametrize("offset", [-0.4125, 0.1375, 0.4125])
+def test_single_high_column_across_opening_blocks_the_whole_pour(device, offset):
+    bed = Bed(device, dx=0.025, dt=1 / 256)
+    bed.tool.inventory.assign(np.array([[120.0, 120, 0, 0]]))
+    ground = np.zeros(bed.h.shape, dtype=np.float32)
+    mid = ground.shape[1] // 2
+    ground[0, mid, mid + int(np.floor(offset / bed.dx))] = 0.11
+    bed.h.assign(ground)
+    bed.step(0.01, 0.1, pitch=90)
+    bed.tool.check()
+    assert bed.tool.inventory.numpy()[0, 1] == 120
+    assert bed.tool.airborne.numpy()[0] == 0
+    bed.step(0.01, 0.12, pitch=90)
+    bed.tool.check()
+    assert bed.tool.airborne.numpy()[0] > 0
+
+
 def test_partial_clay_load_resists_sliding_more_than_full_load(device):
     clay = SOILS["clay"]
     bed = Bed(device, count=2, soil=clay)
@@ -518,7 +535,6 @@ def test_stream_inherits_wrist_twist_and_lands_at_ballistic_range(device, dx, dt
     outlet = np.array([-0.4, 0, -0.68])
     speed = np.sqrt(2 * 9.81 * (0.68 - 0.4 * np.tan(np.pi / 6)))
     vx, _, vz = speed * outlet / np.linalg.norm(outlet) + [0.5 - 1.23 * 0.5, 0, 0.75]
-    span = np.arange(-1, 2) * 0.85 / 3
     duration = (vz + np.sqrt(vz**2 + 2 * 9.81 * 2)) / 9.81
     last = int(duration / dt)
     for _ in range(1, last):
@@ -527,8 +543,10 @@ def test_stream_inherits_wrist_twist_and_lands_at_ballistic_range(device, dx, dt
     for w, sign in enumerate((1, -1)):
         packets = bed.tool.particles.numpy()[w]
         live = packets[packets[:, 3] > 0]
+        span = live[:, 1]
+        assert np.max(abs(span)) <= 0.425
+        assert np.average(span**2, weights=live[:, 3]) == pytest.approx(0.85**2 / 12)
         np.testing.assert_allclose(live[:, 0], (vx - sign * span) * t, atol=1e-6)
-        np.testing.assert_allclose(live[:, 1], span, atol=1e-6)
         np.testing.assert_allclose(live[:, 2], 2 + vz * t - 0.5 * 9.81 * t**2, atol=1e-6)
     bed.check_mass()
     bed.step(3, 3)

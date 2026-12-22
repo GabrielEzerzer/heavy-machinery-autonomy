@@ -1,0 +1,72 @@
+"""Sparse state evidence for one machine, independent of how its commands were chosen."""
+
+import hashlib
+import json
+import subprocess
+from importlib.metadata import version
+from pathlib import Path
+
+import numpy as np
+
+
+def provenance(device):
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for directory in (root, root.parent / "machine"):
+        for path in sorted(directory.glob("*.py")):
+            name = path.relative_to(root.parent).as_posix()
+            digest.update(name.encode() + b"\0" + path.read_text(encoding="utf-8").encode())
+    try:
+        revision = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        revision = "unknown"
+    packages = ["mujoco", "numpy", "warp-lang"]
+    if str(device) != "cpu":
+        packages.append("mujoco-warp")
+    return dict(
+        revision=revision,
+        source_sha256=digest.hexdigest(),
+        versions=[f"{p}=={version(p)}" for p in packages],
+        device=str(device),
+    )
+
+
+class Trace:
+    def __init__(self, initial):
+        self.previous = np.stack((initial.ravel(), np.zeros(initial.size, np.float32)))
+        self.frames, self.samples, self.cells, self.values = [], [], [], []
+        self.packets, self.slots, self.velocities = [], [], []
+        self.offsets, self.starts = [0], [0]
+
+    def append(
+        self, q, v, ctrl, oil, inventory, loads, wrench, height, compaction, packets, velocity
+    ):
+        self.frames.append(np.concatenate((q, v, ctrl, inventory, loads, wrench)).astype(float))
+        self.samples.append(oil.copy())
+        ids = np.flatnonzero(packets[:, 3] > 0).astype(np.int32)
+        self.slots.append(ids)
+        self.packets.append(packets[ids])
+        self.velocities.append(velocity[ids])
+        self.starts.append(self.starts[-1] + len(ids))
+        surface = np.stack((height.ravel(), compaction.ravel()))
+        changed = np.flatnonzero(np.any(self.previous != surface, axis=0)).astype(np.int32)
+        self.cells.append(changed)
+        self.values.append(surface[:, changed].T)
+        self.offsets.append(self.offsets[-1] + len(changed))
+        self.previous = surface
+
+    def arrays(self, summary):
+        return dict(
+            frames=self.frames,
+            oil=self.samples,
+            cells=np.concatenate(self.cells),
+            values=np.vstack(self.values),
+            offsets=self.offsets,
+            particles=np.vstack(self.packets),
+            packet_offsets=self.starts,
+            slots=np.concatenate(self.slots),
+            packet_velocity=np.vstack(self.velocities),
+            summary=json.dumps(summary, allow_nan=False, sort_keys=True),
+        )

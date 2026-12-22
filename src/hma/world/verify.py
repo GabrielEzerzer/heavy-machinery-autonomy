@@ -1,4 +1,4 @@
-"""Replay a two-pass excavation without a window. Print measurements and fail on missing events."""
+"""Replay recorded states from an arbitrary trial or the two-pass reference, without a window."""
 
 import argparse
 import hashlib
@@ -138,10 +138,150 @@ def _pass(w, number, failures):
     }
 
 
-def verify(path):
+def _flight(w, failures):
+    g = np.array([0, 0, -9.81])
+    dt = 1 / FPS
+    tracked = 0
+    peak = 0.0
+    last, speed = np.empty(0, np.int32), np.empty((0, 3))
+    older = previous = np.empty((0, 4))
+    for frame, (start, end) in enumerate(
+        zip(w._packet_offsets[:-1], w._packet_offsets[1:], strict=True)
+    ):
+        air = w._packets[start:end]
+        if w._slots is None:
+            if len(previous) and len(air) >= len(previous) >= len(older) > 0:
+                n = len(older)
+                if np.array_equal(older[:, 3], previous[:n, 3]) and np.array_equal(
+                    older[:, 3], air[:n, 3]
+                ):
+                    error = air[:n, :3] - 2 * previous[:n, :3] + older[:, :3] - g * dt**2
+                    if np.max(abs(error)) > 1e-5:
+                        failures.append(f"Ballistic discontinuity at frame {frame - 1}")
+                        break
+                    tracked += n
+            older, previous = previous, air
+            continue
+        slots = w._slots[start:end]
+        if np.any(np.diff(slots) <= 0):
+            raise ValueError(f"Unordered flight slots at frame {frame}")
+        if frame and (len(air) or len(previous)):
+            _, old, new = np.intersect1d(last, slots, assume_unique=True, return_indices=True)
+            released = (w._frames[frame, -10:-8] - w._frames[frame - 1, -10:-8]).sum()
+            if air[:, 3].sum() - air[new, 3].sum() > released + 1e-6:
+                failures.append(f"Unfunded airborne mass at frame {frame}")
+            if len(new):
+                tracked += len(new)
+                predicted = previous[old, :3] + dt * (speed[old] + 0.5 * dt * g)
+                error = np.max(abs(air[new, :3] - predicted))
+                peak = max(peak, error)
+                if (
+                    error > 1e-5
+                    or np.max(abs(w._velocity[start:end][new] - speed[old] - dt * g)) > 1e-5
+                    or not np.array_equal(air[new, 3], previous[old, 3])
+                ):
+                    failures.append(f"Ballistic discontinuity at frame {frame}")
+                    break
+        last, previous, speed = slots, air, w._velocity[start:end]
+    return dict(
+        packet_intervals=tracked, max_position_error_m=peak if w._slots is not None else None
+    )
+
+
+def _events(w, failures):
+    from hma.world.scoring import score
+    from hma.world.sensors import Sensors, vector
+
+    sensors = Sensors(w.job.rng(10), ideal=w.ideal)
+    if w.signals.shape != (len(w.commands) + 1, 31):
+        raise ValueError("Invalid instrument trace")
+    events = []
+    unsupported = 0
+    tip = w.data.site("bucket_tip").xpos
+    for i in range(len(w.commands) + 1):
+        if i:
+            prev = tip.copy()
+            cut, _, spill, dump = w._frames[i, -12:-8] - w.inventory
+            if cut > 1e-8:
+                h, loss = _cut_source(w, prev)
+            prior_air = w.airborne
+            w.index = i
+            w._restore(i - 1)
+            mj.mj_fwdPosition(w.model, w.data)
+            if cut > 1e-8:
+                if loss + 1e-5 < 0.9 * cut:
+                    failures.append(f"Cut away from bucket at frame {i}")
+                if min(tip[2], prev[2]) > h + 0.01:
+                    failures.append(f"Cut above soil at frame {i}")
+            if i > FPS:
+                unsupported = unsupported + 1 if not np.any(w.loads) else 0
+                if unsupported == 1 + int(np.ceil(0.1 * FPS)):
+                    failures.append(f"Missing track support at frame {i}")
+            if len(w.particles):
+                x, y, z = w.particles[:, :3].T
+                a, b = (
+                    np.floor((np.array([x, y]) + 10) / w._dx).astype(int).clip(0, len(w.height) - 1)
+                )
+                if (z < w.height[a, b] - w._dx).any():
+                    failures.append(f"Airborne material underground at frame {i}")
+                start, end = w._packet_offsets[i : i + 2]
+                prior = w._slots[w._packet_offsets[i - 1] : start]
+                born = ~np.isin(w._slots[start:end], prior, assume_unique=True)
+                opening = w.data.body("bucket")
+                mouth = opening.xpos + 0.55 * opening.xmat.reshape(3, 3)[:, 2]
+                points = w.particles[born, :3]
+                if len(points) and np.any(
+                    np.minimum(
+                        np.linalg.norm(points - tip, axis=1), np.linalg.norm(points - mouth, axis=1)
+                    )
+                    > 0.65 + np.linalg.norm(tip - prev)
+                ):
+                    failures.append(f"Release away from bucket at frame {i}")
+            for name, mass in (
+                ("cut", cut),
+                ("spill", spill),
+                ("dump", dump),
+                ("land", prior_air + spill + dump - w.airborne),
+            ):
+                if mass > 1e-7:
+                    events.append((i, name, float(mass)))
+        packet = sensors.observe(i, w.data.qpos, w.data.qvel, w.oil["pressure"])
+        if not np.array_equal(w.signals[i], np.r_[packet["timestamp"], vector(packet)]):
+            failures.append(f"Instrument mismatch at frame {i}")
+            break
+    dx = w._dx
+    if w.index != len(w.commands):
+        return dict(events=events)
+    result = score(
+        w.job.bed(dx),
+        w.job.target(dx),
+        *w.job.masks(dx),
+        w.height,
+        w.compaction,
+        w.inventory,
+        w.airborne,
+        dx=dx,
+        density=w.soil.density,
+    )
+    inspect = max(w.summary["runner_nearest_m"], w.summary["steel_depth_m"]) > 0.05
+    result["complete"] = result["complete"] and not inspect
+    result.update(
+        inspect_contact=inspect,
+        claimed=w.claim,
+        false_finish=w.claim and not result["complete"],
+        timeout=not w.claim and not result["complete"] and w.index == w.horizon,
+        steps=w.index * w.hz // FPS,
+    )
+    for key, value in result.items():
+        if not np.isclose(value, w.summary[key], rtol=1e-7, atol=1e-6):
+            failures.append(f"Recorded result disagrees with {key}")
+    return dict(events=events, result=result, inspect_wall=inspect, final=w.earthwork())
+
+
+def verify(path, *, lane=0):
     """Use recorded states and mesh geometry. Contact kernels are never called during replay."""
-    w = Dig(replay=path)
-    if not np.array_equal(w.commands, schedule()[0]):
+    w = Dig(replay=path, lane=lane)
+    if w.job is None and not np.array_equal(w.commands, schedule()[0]):
         raise ValueError("Verification requires the current two-pass schedule")
     failures = []
     nq, nv = w.model.nq, w.model.nv
@@ -155,6 +295,51 @@ def verify(path):
         if np.max(np.abs(error)) > 0.01 or np.max(np.abs(drift)) > 0.05:
             failures.append(f"Pose disagrees with velocity at frame {frame}")
             break
+    with Path(path).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    with np.load(path, allow_pickle=False) as archive:
+        device = archive["device"].item() if "device" in archive else "unknown"
+        versions = archive["versions"].tolist() if "versions" in archive else []
+        revision = archive["revision"].item() if "revision" in archive else None
+        source = archive["source_sha256"].item() if "source_sha256" in archive else None
+    if w._slots is not None:
+        monitor = w.summary
+        if not isinstance(monitor, dict) or not all(
+            isinstance(value, (int, float)) and np.isfinite(value) for value in monitor.values()
+        ):
+            raise ValueError("Invalid recorded measurements")
+        if monitor["steps"] != len(w.commands) * w.hz // FPS:
+            failures.append("Substep count disagrees with duration")
+        if abs(monitor["residual_j"]) > 0.02 * monitor["shaft_j"] + 1e-6:
+            failures.append("Hydraulic energy discrepancy exceeds 2%")
+        if (
+            monitor["longest_unsupported_s"] >= 0.1
+            or monitor["peak_tilt_rad"] > np.radians(20)
+            or np.any(np.linalg.norm(w._frames[:, 4:6], axis=1) > np.sin(np.radians(10)))
+        ):
+            failures.append("Operating limit exceeded")
+    flight = _flight(w, failures)
+    case = _events(w, failures) if w.job is not None else _reference(w, failures)
+    return {
+        "sha256": digest,
+        "device": device,
+        "versions": versions,
+        "material": w.material,
+        "job": w.job.parameters() if w.job is not None else None,
+        "model_sha256": w._signature,
+        "cell_m": w._dx,
+        "hz": w.hz,
+        "revision": revision,
+        "source_sha256": source,
+        "flight": flight,
+        "monitor": w.summary,
+        "failures": failures,
+        **case,
+    }
+
+
+def _reference(w, failures):
+    nq = w.model.nq
     w.step(FPS)
     weight = -w.model.body_mass.sum() * w.model.opt.gravity[2]
     support = w.loads.sum() / weight
@@ -186,37 +371,42 @@ def verify(path):
     final = w.earthwork()
     if w.data.qpos[0] - parked[0] <= 7.5 or np.linalg.norm(w.data.qvel[:3]) > 0.01:
         failures.append("Incomplete drive or failure to stop")
-    with Path(path).open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    with np.load(path, allow_pickle=False) as archive:
-        device = archive["device"].item() if "device" in archive else "unknown"
-        versions = archive["versions"].tolist() if "versions" in archive else []
     return {
-        "sha256": digest,
-        "device": device,
-        "versions": versions,
-        "material": w.material,
-        "cell_m": w._dx,
-        "hz": w.hz,
         "settled_weight_fraction": support,
         "passes": passes,
         "parked_displacement_m": np.linalg.norm(parked),
         "travel_m": w.data.qpos[0] - parked[0],
         "before_drive": before,
         "final": final,
-        "inspect_wall": any(peak["depth_m"] > 0.05 for p in passes for peak in p["steel"].values()),
+        "inspect_wall": max(w.summary.get("runner_nearest_m", 0), w.summary.get("steel_depth_m", 0))
+        > 0.05
+        or any(peak["depth_m"] > 0.05 for p in passes for peak in p["steel"].values()),
         "failures": failures,
     }
 
 
 def _compare(result, other):
-    if other["failures"] or other["material"] != result["material"]:
+    if (
+        other["failures"]
+        or other.get("inspect_wall")
+        or other["material"] != result["material"]
+        or "passes" not in other
+    ):
         raise ValueError("Expected a passing reference on the same soil")
     result["reference_sha256"] = other["sha256"]
     values = [p["carry_kg"] for p in result["passes"]] + [result["final"]["cut_kg"]]
     baseline = [p["carry_kg"] for p in other["passes"]] + [other["final"]["cut_kg"]]
     change = np.array(values) / baseline - 1
     result["relative_change"] = dict(zip(("carry_1", "carry_2", "cut"), change, strict=True))
+    for key, limit in (("positive_work_j", 0.1), ("peak_resistance_n", 0.2)):
+        if key in other.get("monitor", {}):
+            base = other["monitor"][key]
+            if key not in result["monitor"] or base <= 0:
+                raise ValueError(f"Missing comparison for {key}")
+            delta = result["monitor"][key] / base - 1
+            result["relative_change"][key] = delta
+            if abs(delta) > limit:
+                result["failures"].append(f"{key} changed by more than {limit:.0%}")
     if np.any(abs(change) > 0.1):
         result["failures"].append("Carry or total cut changed by more than 10%")
 
@@ -224,17 +414,22 @@ def _compare(result, other):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path)
+    parser.add_argument("--lane", type=int, default=0)
     parser.add_argument("--reference", type=Path, help="compare with a finer or accepted run")
     args = parser.parse_args()
     try:
-        result = verify(args.recording)
+        result = verify(args.recording, lane=args.lane)
         if args.reference:
+            if "passes" not in result:
+                raise ValueError("Compare only like two-pass benchmarks")
             _compare(result, verify(args.reference))
         print(json.dumps(result, indent=2, allow_nan=False))
     except (ValueError, KeyError, OSError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
     if result["failures"]:
         parser.exit(1)
+    if result.get("inspect_wall"):
+        parser.exit(2, "Unresolved contact needs inspection\n")
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ class _Forecast:
         self.y.clear()
 
 
-def run(env, jobs, actions, *, claimed=None, learn=False):
+def run(env, jobs, actions, *, claimed=None, learn=False, record=False):
     """Time reset through scoring. Sample held mass at the reference swing times."""
     if learn and any(job.split != "train" for job in jobs):
         raise ValueError("Learning requires training sites")
@@ -55,7 +55,7 @@ def run(env, jobs, actions, *, claimed=None, learn=False):
     markers = {stages.index(f"Swing {i}") for i in (1, 2)}
     loads = []
     start = perf_counter()
-    before = env.reset(jobs)
+    before = env.reset(jobs, record=record)
     for action in actions:
         after = env.step(action)
         if env.tick in markers:
@@ -84,6 +84,9 @@ def main():
         "inputs", type=Path, help="new command archive, or an existing one for replay"
     )
     parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--record", action="store_true", help="include original states for independent verification"
+    )
     parser.add_argument("--replay", action="store_true")
     parser.add_argument(
         "--learn", action="store_true", help="time rate prediction on training sites"
@@ -99,7 +102,8 @@ def main():
     args = parser.parse_args()
     if args.replay:
         if (
-            args.challenge
+            args.record
+            or args.challenge
             or args.camera
             or any(
                 x is not None
@@ -131,7 +135,7 @@ def main():
     with redirect_stdout(sys.stderr):
         env = Trials(device=args.device, **config)
         try:
-            report = run(env, jobs, actions, claimed=claimed, learn=args.learn)
+            report = run(env, jobs, actions, claimed=claimed, learn=args.learn, record=args.record)
         finally:
             env.close()
             if not args.replay:

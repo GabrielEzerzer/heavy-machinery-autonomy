@@ -88,6 +88,11 @@ def _samples(model, spacing):
     return points, area[face] * weight[:, None]
 
 
+@wp.func
+def _patch(h: float, floor: float):
+    return wp.vec2(wp.max(0.0, h - floor), 1.0 if h > floor else 0.0)
+
+
 @wp.kernel
 def _contact(
     height: wp.array3d(dtype=float),
@@ -118,7 +123,9 @@ def _contact(
         energy = stored[w, k]
         stored[w, k] = 0.0
         r = wp.transform_vector(bucket, points[k])
-        p = origin + r
+        speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
+        motion = dt * wp.vec3(speed[0], speed[1], 0.0)
+        p = origin + r + motion * (dx / wp.max(dx, wp.length(motion)))
         x = p[0] / dx + 0.5 * float(n - 1)
         y = p[1] / dx + 0.5 * float(n - 1)
         if x < -0.5 or x >= float(n) - 0.5 or y < -0.5 or y >= float(n) - 0.5:
@@ -134,18 +141,17 @@ def _contact(
         if column <= -_DEPTH:
             continue
         low = wp.min(wp.min(h00, h10), wp.min(h01, h11))
-        if low <= -_DEPTH:
-            surface = column
-        else:
-            a = wp.lerp(h00, h10, x - float(i))
-            b = wp.lerp(h01, h11, x - float(i))
-            surface = wp.lerp(a, b, y - float(j))
         floor = wp.max(-_DEPTH, p[2])
-        depth = surface - floor
-        if depth <= 0.0:
+        if low <= -_DEPTH:
+            patch = _patch(column, floor)
+        else:
+            a = wp.lerp(_patch(h00, floor), _patch(h10, floor), x - float(i))
+            b = wp.lerp(_patch(h01, floor), _patch(h11, floor), x - float(i))
+            patch = wp.lerp(a, b, y - float(j))
+        if patch[1] <= 0.0:
             continue
-        speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
-        area = wp.transform_vector(bucket, areas[k])
+        depth = patch[0] / patch[1]
+        area = wp.transform_vector(bucket, areas[k]) * patch[1]
         down = wp.max(0.0, -area[2])
         pressure = bed.stiffness * depth
         dz = dt * speed[2]
@@ -171,16 +177,20 @@ def _contact(
             push = wp.dot(horizontal, across) * across
         sweep = wp.dot(area, push)
         outer = wp.dot(areas[k], points[k] - _CENTRE) > 0.0
-        behind = wp.dot(lip - p, forward) * wp.sign(wp.dot(mouth, forward))
+        behind = wp.dot(lip - (origin + r), forward) * wp.sign(wp.dot(mouth, forward))
         wall = behind > _TOOTH and low <= floor + _YIELD_DEPTH
         scrape = horizontal if wall else push
-        if not tooth and outer and depth > _YIELD_DEPTH and wp.length(scrape) > 0.0:
-            rate = wp.min(1.0, 4.0 * dt * wp.length(scrape) / dx)
+        if not tooth and outer and patch[0] > _YIELD_DEPTH and wp.length(scrape) > 0.0:
+            rate = 1.0 - wp.exp(-4.0 * dt * wp.length(scrape) / dx)
             for corner in range(4):
                 row = i if corner % 2 == 0 else ii
                 col = j if corner < 2 else jj
                 excess = height[w, row, col] - floor - _YIELD_DEPTH
-                wp.atomic_max(bed.relief, w, row - start[0], col - start[1], rate * excess)
+                wx = wp.min(1.0, 2.0 * (1.0 - wp.abs(float(row) - x)))
+                wy = wp.min(1.0, 2.0 * (1.0 - wp.abs(float(col) - y)))
+                exposure = wp.max(0.0, 1.0 + excess / _YIELD_DEPTH)
+                amount = rate * wp.min(1.0, wx * wy * exposure) * excess
+                wp.atomic_max(bed.relief, w, row - start[0], col - start[1], amount)
             face = (wp.length(area) / wp.max(0.01, wp.length(scrape))) * scrape
             resistance += wp.spatial_vector(wp.cross(r, face), face)
         if sweep > 0.0 and column > floor and outer:

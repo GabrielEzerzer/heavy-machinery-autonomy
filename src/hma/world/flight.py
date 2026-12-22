@@ -11,7 +11,7 @@ wp.set_module_options({"enable_backward": False})
 F = wp.float64
 _G = wp.constant(F(9.81))
 _TIE = 2e-6
-STREAMS = 5
+STREAMS = 10
 
 
 @wp.struct
@@ -31,6 +31,7 @@ class Flight:
     outward: wp.array2d(dtype=wp.vec2)
     airborne: wp.array(dtype=F)
     required_work: wp.array(dtype=F)
+    phase: wp.array(dtype=F)
     cursor: wp.array(dtype=int)
     live: wp.array(dtype=int)
     hits: wp.array2d(dtype=int)
@@ -47,6 +48,7 @@ def allocate(count, dt, device):
     state.outward = wp.zeros((count, slots), dtype=wp.vec2, device=device)
     state.airborne = wp.zeros(count, dtype=F, device=device)
     state.required_work = wp.zeros_like(state.airborne)
+    state.phase = wp.zeros_like(state.airborne)
     state.cursor = wp.zeros(count, dtype=int, device=device)
     state.live = wp.zeros_like(state.cursor)
     state.hits = wp.empty((count, slots), dtype=int, device=device)
@@ -60,8 +62,8 @@ def emit(
     state: Flight,
     w: int,
     lane: int,
-    point: wp.vec3,
-    speed: wp.vec3,
+    point: wp.vec3d,
+    speed: wp.vec3d,
     mass: F,
     outward: wp.vec3,
 ):
@@ -70,9 +72,9 @@ def emit(
         state.error[w] = 2
         return
     for axis in range(3):
-        state.particles[w, k, axis] = F(point[axis])
+        state.particles[w, k, axis] = point[axis]
     state.particles[w, k, 3] = mass
-    state.velocity[w, k] = wp.vec3d(speed)
+    state.velocity[w, k] = speed
     state.outward[w, k] = wp.vec2(outward[0], outward[1])
     state.airborne[w] += mass
     state.live[w] += 1
@@ -81,9 +83,9 @@ def emit(
         launch.dumped += mass
     else:
         launch.spill_end = state.cursor[w] + 2
-    momentum = mass * wp.vec3d(speed)
+    momentum = mass * speed
     launch.momentum += momentum
-    launch.angular += wp.cross(wp.vec3d(point), momentum)
+    launch.angular += wp.cross(point, momentum)
     state.launch[w] = launch
 
 
@@ -96,7 +98,9 @@ def _crossing(x: F, v: F, i: int, n: int, dx: F, dt: F):
 
 
 @wp.func
-def _contact(height: wp.array3d(dtype=float), w: int, p: wp.vec3d, v: wp.vec3d, dx: F, dt: F):
+def contact(
+    height: wp.array3d(dtype=float), w: int, p: wp.vec3d, v: wp.vec3d, dx: F, dt: F, ballistic: bool
+):
     n = height.shape[1]
     half = F(0.5) * F(n)
     i = int(wp.floor(p[0] / dx + half))
@@ -108,15 +112,19 @@ def _contact(height: wp.array3d(dtype=float), w: int, p: wp.vec3d, v: wp.vec3d, 
         h = F(height[w, i, j])
         if not wp.isfinite(h):
             return t, 1
-        z = p[2] + t * (v[2] - F(0.5) * _G * t)
-        if z < h or (z == h and v[2] <= _G * t):
-            return t, -1
         tx = _crossing(p[0], v[0], i, n, dx, dt)
         ty = _crossing(p[1], v[1], j, n, dx, dt)
-        t = wp.clamp(wp.min(tx, ty), t, dt)
-        if t > F(0.0) and p[2] + t * (v[2] - F(0.5) * _G * t) <= h:
-            root = wp.sqrt(wp.max(F(0.0), v[2] * v[2] + F(2.0) * _G * (p[2] - h)))
-            return (v[2] + root) / _G, -1
+        end = wp.clamp(wp.min(tx, ty), t, dt)
+        if ballistic:
+            z = p[2] + t * (v[2] - F(0.5) * _G * t)
+            if z < h or (z == h and v[2] <= _G * t):
+                return t, -1
+            if end > F(0.0) and p[2] + end * (v[2] - F(0.5) * _G * end) <= h:
+                root = wp.sqrt(wp.max(F(0.0), v[2] * v[2] + F(2.0) * _G * (p[2] - h)))
+                return (v[2] + root) / _G, -1
+        elif p[2] + wp.min(t * v[2], end * v[2]) < h:
+            return t, -1
+        t = end
         if t >= dt:
             break
         if tx <= ty:
@@ -137,7 +145,7 @@ def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
     if not wp.isfinite(p) or not wp.isfinite(v) or not wp.isfinite(mass) or mass < F(0.0):
         wp.atomic_max(state.error, w, 1)
         return
-    t, result = _contact(height, w, p, v, dx, dt)
+    t, result = contact(height, w, p, v, dx, dt, True)
     if result > 0:
         wp.atomic_max(state.error, w, result)
         return
@@ -298,6 +306,7 @@ def clear(mask: wp.array(dtype=wp.bool), state: Flight):
             state.launch[w] = Launch()
             state.airborne[w] = F(0.0)
             state.required_work[w] = F(0.0)
+            state.phase[w] = F(0.0)
             state.cursor[w] = 0
             state.live[w] = 0
             state.count[w] = 0

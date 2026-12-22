@@ -210,8 +210,8 @@ def test_rotating_discharge_cannot_gain_energy(discharge, pitch, arm, omega, tra
     impulse = react()
     before = np.linalg.norm(translation + np.cross(omega, arm)) ** 2 / 2
     origin = bed.pose.numpy()[:, 1, 2] + arm[2]
-    packet = bed.tool.particles.numpy()[:, 2:5]
-    speed = bed.tool._flight.velocity.numpy()[:, 2:5]
+    packet = bed.tool.particles.numpy()[:, 2:]
+    speed = bed.tool._flight.velocity.numpy()[:, 2:]
     np.testing.assert_allclose(packet[:, :, 3].sum(1), 1)
     after = 0.5 * (speed**2).sum(2) + 9.81 * (packet[:, :, 2] - origin[:, None])
     excess = (after * packet[:, :, 3]).sum(1) - before + impulse @ np.r_[omega, translation]
@@ -227,9 +227,9 @@ def test_twisting_dump_uses_prior_load_velocity_and_each_packet_arm(discharge):
     reaction = react()
     bed.tool.check()
     dt = bed.tool.dt
-    packets = bed.tool.particles.numpy()[:, 2:5]
+    packets = bed.tool.particles.numpy()[:, 2:]
     gravity = np.array([0, 0, -9.81])
-    velocity = bed.tool._flight.velocity.numpy()[:, 2:5] - dt * gravity
+    velocity = bed.tool._flight.velocity.numpy()[:, 2:] - dt * gravity
     position = packets[:, :, :3] - dt * (velocity + 0.5 * dt * gravity)
     arm = position - bed.pose.numpy()[:, 1:2, :3]
     momentum = packets[:, :, 3:] * velocity

@@ -32,6 +32,25 @@ def _motion(
 
 
 @wp.kernel
+def _guard_pose(
+    ids: wp.vec3i,
+    x: wp.array2d[wp.vec3],
+    q: wp.array2d[wp.quat],
+    pose: wp.array2d[wp.transform],
+):
+    w, k = wp.tid()
+    i = ids[k]
+    r = q[w, i]
+    pose[w, 2 + k] = wp.transform(x[w, i], wp.quat(r[1], r[2], r[3], r[0]))
+
+
+@wp.kernel
+def _resistance(wrench: wp.array2d[wp.spatial_vector], resistance: wp.array[float]):
+    w = wp.tid()
+    resistance[w] = wp.length(wp.spatial_bottom(wrench[w, 1]))
+
+
+@wp.kernel
 def _project(
     base: int,
     bucket: int,
@@ -111,6 +130,9 @@ def _clear(
     wrench: wp.array2d(dtype=wp.spatial_vector),
     loads: wp.array2d(dtype=float),
     invalid: wp.array(dtype=wp.bool),
+    peak: wp.array2d[float],
+    guard: wp.array[int],
+    resistance: wp.array[float],
 ):
     w, i, j = wp.tid()
     if mask[w]:
@@ -118,7 +140,10 @@ def _clear(
         compaction[w, i, j] = 0.0
         if i == 0 and j == 0:
             invalid[w] = False
+            guard[w] = 0
+            resistance[w] = 0.0
         if i == 0 and j < 2:
+            peak[w, j] = 0.0
             wrench[w, j] = wp.spatial_vector()
             loads[w, j] = 0.0
 
@@ -128,6 +153,7 @@ class Terrain:
         from hma.world.avalanche import Avalanche
         from hma.world.cutting import Cutting
         from hma.world.footprint import Footprint
+        from hma.world.monitor import ContactScreen
         from hma.world.payload import Payload
         from hma.world.shell import Shell
 
@@ -141,6 +167,7 @@ class Terrain:
         self.dt = model.opt.timestep
         self.base = model.body("base").id
         self.bucket = model.body("bucket").id
+        self.guards = tuple(model.body(name).id for name in ("arm", "boom", "upper"))
         self.device = wp.get_device(device)
         self.count = count
         self.dx = dx
@@ -149,15 +176,17 @@ class Terrain:
         with wp.ScopedDevice(self.device):
             self.height = wp.zeros((count, n, n), dtype=float)
             self.compaction = wp.zeros_like(self.height)
-            self.pose = wp.empty((count, 2), dtype=wp.transform)
+            self.pose = wp.empty((count, 5), dtype=wp.transform)
             self.velocity = wp.empty((count, 2), dtype=wp.spatial_vector)
             self.wrench = wp.zeros_like(self.velocity)
+            self.resistance = wp.zeros(count, dtype=float)
             self.tracks = Footprint(count, dx, dt, self.device, soil)
             self.tool = Cutting(count, dx, dt, self.device, soil)
             self.shell = Shell(model, count, dx, dt, self.device, soil)
             points = self.shell.points.numpy()
             self.bounds = (wp.vec3(*points.min(axis=0)), wp.vec3(*points.max(axis=0)))
             self.invalid = wp.zeros(count, dtype=wp.bool)
+            self.screen = ContactScreen(self)
             self.payload = Payload(count, dt, self.device)
             self.slopes = Avalanche(count, dx, dt, self.device, soil)
             if self.device.is_cpu:
@@ -180,6 +209,9 @@ class Terrain:
                     self.wrench,
                     self.tracks.loads,
                     self.invalid,
+                    self.screen.peak,
+                    self.screen.guard,
+                    self.resistance,
                 ],
             )
             self.tracks.reset(mask)
@@ -195,6 +227,7 @@ class Terrain:
             [self.pose, self.height, self.dx, *self.bounds, self.invalid],
             device=self.device,
         )
+        self.screen.observe()
         if self.device.is_cpu:
             self.check()
 
@@ -205,6 +238,7 @@ class Terrain:
         self.wrench.zero_()
         self.tool.apply(*args, self.wrench)
         self.shell.apply(*args, self.wrench)
+        wp.launch(_resistance, self.count, [self.wrench, self.resistance], device=self.device)
         self.payload.apply(
             self.pose, self.velocity, self.tool.inventory, self.wrench, flight=self.tool._flight
         )
@@ -216,6 +250,7 @@ class Terrain:
             raise RuntimeError(
                 f"Outside the soil bed, overturned or grounded in worlds {invalid}. Discard run."
             )
+        self.screen.check()
         if self.device.is_cuda:
             self.tool.check()
 
@@ -223,6 +258,9 @@ class Terrain:
         if d.qvel.shape != (self.count, self.model.nv) or d.qvel.device != self.device:
             raise ValueError("Machine state does not match the terrain")
         args = [self.base, self.bucket, d.xpos]
+        wp.launch(
+            _guard_pose, (self.count, 3), [wp.vec3i(*self.guards), d.xpos, d.xquat, self.pose]
+        )
         wp.launch(
             _motion,
             (self.count, 2),
@@ -256,7 +294,7 @@ class Terrain:
 
     def _pose_cpu(self, d):
         pose = self.pose.numpy()[0]
-        for k, body in enumerate((self.base, self.bucket)):
+        for k, body in enumerate((self.base, self.bucket, *self.guards)):
             pose[k, :3] = d.xpos[body]
             pose[k, 3:] = d.xquat[body, [1, 2, 3, 0]]
 

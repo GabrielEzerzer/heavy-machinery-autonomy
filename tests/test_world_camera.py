@@ -132,3 +132,15 @@ def test_synced_soil_occludes_bucket_without_changing_dynamics(world):
     np.testing.assert_array_equal(d.qvel, v)
     np.testing.assert_array_equal(d.ctrl, ctrl)
     assert d.time == 0
+
+
+def test_packet_subdivision_preserves_projected_area_and_centre(world):
+    scene = _scene(world)
+
+    def area(n):
+        world.particles = np.tile([3.0, 0.0, 1.0, 0.4 / n], (n, 1))
+        camera._update_scene(world, scene)
+        geoms = scene.geoms[scene.ngeom - n : scene.ngeom]
+        return sum(np.pi * g.size[0] ** 2 for g in geoms)
+
+    assert area(4) == pytest.approx(area(1))

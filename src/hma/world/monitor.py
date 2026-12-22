@@ -5,16 +5,22 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from hma.machine.collision import link_triangles
 from hma.world.gpu_hydraulic import AUXILIARY, EFFICIENCY, INLET, LIMIT, MAX_FLOW, RELIEF, F, Sample
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 
 _MASS = 1 << 28
 _ENERGY = 1 << 27
+_WORK = 1 << 26
 
 
 def check_balance(flags):
-    for bit, name in ((_MASS, "soil mass"), (_ENERGY, "hydraulic energy")):
+    for bit, name in (
+        (_MASS, "soil mass"),
+        (_WORK, "actuator work"),
+        (_ENERGY, "hydraulic energy"),
+    ):
         worlds = np.flatnonzero(flags & bit)
         if worlds.size:
             raise RuntimeError(f"Invalid substep {name} balance in worlds {worlds}. Discard run.")
@@ -23,6 +29,8 @@ def check_balance(flags):
 @wp.struct
 class _Totals:
     shaft_j: F
+    positive_work_j: F
+    peak_resistance_n: F
     residual_j: F
     max_step_residual_fraction: F
     max_power_w: F
@@ -46,6 +54,9 @@ def _observe(
     dt: F,
     power: F,
     q: wp.array2d[Any],
+    before: wp.array2d[Any],
+    force: wp.array2d[Any],
+    resistance: wp.array[float],
     loads: wp.array2d[float],
     oil: wp.array[Sample],
     totals: wp.array[_Totals],
@@ -54,6 +65,15 @@ def _observe(
     w = wp.tid()
     s = oil[w]
     t = totals[w]
+    work = F(0.0)
+    for j in range(14):
+        delta = F(q[w, 7 + j]) - F(before[w, 7 + j])
+        motor = F(force[w, 6 + j]) * delta
+        work += motor
+        t.positive_work_j += wp.max(motor, F(0.0))
+    if not wp.isfinite(work) or wp.abs(work - s.work) > F(1e-6):
+        overflow[w] = overflow[w] | _WORK
+    t.peak_resistance_n = wp.max(t.peak_resistance_n, F(resistance[w]))
     t.shaft_j += s.shaft * dt
     t.residual_j += s.residual
     if s.shaft > F(0.0):
@@ -76,6 +96,8 @@ def _observe(
         and wp.isfinite(right)
         and right >= 0.0
         and wp.isfinite(t.shaft_j)
+        and wp.isfinite(resistance[w])
+        and wp.isfinite(t.positive_work_j)
         and wp.isfinite(t.residual_j)
         and s.shaft >= AUXILIARY
         and s.shaft <= power + F(1.0e-6)
@@ -120,14 +142,19 @@ def _observe(
     totals[w] = t
 
 
-wp.overload(_observe, {"q": wp.array2d[wp.float32]})
-wp.overload(_observe, {"q": wp.array2d[wp.float64]})
+for _dtype in (wp.float32, wp.float64):
+    wp.overload(_observe, {name: wp.array2d[_dtype] for name in ("q", "before", "force")})
 
 
 class Monitor:
     def __init__(self, terrain):
         self.dt = terrain.dt
         self.loads = terrain.tracks.loads
+        self.resistance = terrain.resistance
+        dtype = F if terrain.device.is_cpu else wp.float32
+        self._before = wp.empty(
+            (terrain.count, terrain.model.nq), dtype=dtype, device=terrain.device
+        )
         self.totals = wp.zeros(terrain.count, dtype=_Totals, device=terrain.device)
         self.audit = None
 
@@ -135,15 +162,33 @@ class Monitor:
         if self.totals.device.is_cpu:
             self.totals.zero_()
             q = wp.array(data.qpos[None], dtype=F, copy=False, device="cpu")
+            force = wp.array(data.qfrc_actuator[None], dtype=F, copy=False, device="cpu")
             sample = oil.reshape(1).view(Sample.numpy_dtype())
             oil = wp.array(sample, dtype=Sample, copy=False, device="cpu")
             self.flags = np.zeros(1, dtype=np.int32)
             flags = wp.array(self.flags, dtype=int, copy=False, device="cpu")
         else:
             wp.launch(_reset, len(self.totals), [key, self.totals], device=self.totals.device)
-            q, flags = data.qpos, data.overflow
+            q, force, flags = data.qpos, data.qfrc_actuator, data.overflow
+        if self.audit is not None:
+            self.audit.restart(oil, key)
+        self._q = q
         self._oil, self._flags = oil, flags
-        self._inputs = [F(self.dt), F(power), q, self.loads, oil, self.totals, flags]
+        self._inputs = [
+            F(self.dt),
+            F(power),
+            q,
+            self._before,
+            force,
+            self.resistance,
+            self.loads,
+            oil,
+            self.totals,
+            flags,
+        ]
+
+    def begin(self):
+        wp.copy(self._before, self._q)
 
     def observe(self):
         wp.launch(_observe, len(self.totals), self._inputs, device=self.totals.device)
@@ -158,6 +203,8 @@ class Monitor:
         t = self.totals.numpy()
         fields = (
             "shaft_j",
+            "positive_work_j",
+            "peak_resistance_n",
             "residual_j",
             "max_step_residual_fraction",
             "max_power_w",
@@ -213,6 +260,14 @@ def _audit(
         flags[w] = flags[w] | _ENERGY
 
 
+@wp.kernel
+def _restart(key: wp.array[int], oil: wp.array[Sample], initial: wp.array[F], stored: wp.array[F]):
+    w = wp.tid()
+    if key[w] >= 0:
+        initial[w] = F(0.0)
+        stored[w] = oil[w].stored
+
+
 class Audit:
     """Reconstruct the balance at every physics step, including steps hidden by a graph."""
 
@@ -221,6 +276,13 @@ class Audit:
         self.ground = wp.empty(terrain.count, dtype=F, device=terrain.device)
         self.initial = wp.empty_like(self.ground)
         self.stored = wp.empty_like(self.ground)
+
+    def restart(self, oil, key):
+        if key is None:
+            key = wp.zeros(1, dtype=int, device="cpu")
+        wp.launch(
+            _restart, len(key), [key, oil, self.initial, self.stored], device=self.terrain.device
+        )
 
     def reset(self, height, stored):
         self.initial.assign(height.sum(axis=(1, 2), dtype=float))
@@ -254,43 +316,97 @@ def _overlap(
     h: wp.array3d[float],
     pose: wp.array2d[wp.transform],
     points: wp.array[wp.vec3],
+    parts: wp.array[int],
     runners: int,
     peak: wp.array2d[float],
+    guard: wp.array[int],
 ):
     w, k = wp.tid()
-    p = wp.transform_point(pose[w, 1], points[k])
+    part = parts[k]
+    p = wp.transform_point(pose[w, part], points[k])
     n = h.shape[1]
-    x = wp.clamp((p[0] + 10.0) / dx - 0.5, 0.0, float(n - 1))
-    y = wp.clamp((p[1] + 10.0) / dx - 0.5, 0.0, float(n - 1))
+    x = wp.clamp(p[0] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
+    y = wp.clamp(p[1] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
     if k < runners:
         nearest = h[w, int(x + 0.5), int(y + 0.5)]
-        wp.atomic_max(peak, w, 0, nearest - p[2])
+        if nearest > p[2]:
+            wp.atomic_max(peak, w, 0, nearest - p[2])
     i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
     a = wp.lerp(h[w, i, j], h[w, i + 1, j], x - float(i))
     b = wp.lerp(h[w, i, j + 1], h[w, i + 1, j + 1], x - float(i))
-    wp.atomic_max(peak, w, 1, wp.lerp(a, b, y - float(j)) - p[2])
+    depth = wp.lerp(a, b, y - float(j)) - p[2]
+    if depth > 0.0:
+        if part == 1:
+            wp.atomic_max(peak, w, 1, depth)
+        else:
+            wp.atomic_or(guard, w, 1 << (part - 2))
+
+
+def _surface(faces, spacing):
+    """Sample each triangle along its shortest edge and from there to the opposite vertex."""
+    lengths = np.linalg.norm(np.roll(faces, -1, axis=1) - faces, axis=2)
+    order = (lengths.argmin(axis=1)[:, None] + np.arange(3)) % 3
+    a, b, c = np.take_along_axis(faces, order[:, :, None], axis=1).transpose(1, 0, 2)
+    u = np.maximum(1, np.ceil(lengths.min(axis=1) / spacing).astype(int))
+    v = np.maximum(1, np.ceil(lengths.max(axis=1) / spacing).astype(int))
+    counts = (u + 1) * (v + 1)
+    face = np.repeat(np.arange(len(counts)), counts)
+    index = np.arange(len(face)) - np.repeat(counts.cumsum() - counts, counts)
+    i, j = np.divmod(index, v[face] + 1)
+    edge = a[face] + (i / u[face])[:, None] * (b[face] - a[face])
+    return edge + (j / v[face])[:, None] * (c[face] - edge)
+
+
+def _house(geom, spacing):
+    axes = [np.linspace(-s, s, 1 + int(np.ceil(2 * s / spacing))) for s in geom.size]
+    surfaces = []
+    for axis in range(3):
+        sides = axes.copy()
+        sides[axis] = sides[axis][[0, -1]] if axis != 2 else sides[axis][:1]
+        surfaces.append(np.stack(np.meshgrid(*sides), axis=-1).reshape(-1, 3))
+    return geom.pos + np.vstack(surfaces)
 
 
 class ContactScreen:
-    """Compare actual runner, cheek and shell vertices with the bed at decision boundaries."""
+    """Screen bucket faces and unsupported links against the bed before each soil update."""
 
     def __init__(self, terrain):
         from hma.world.shell import _triangles
 
-        self.terrain = terrain
+        dx = terrain.dx
         runners, walls = (
-            np.unique(np.vstack(list(_triangles(terrain.model, parts))).reshape(-1, 3), axis=0)
+            _surface(np.vstack(list(_triangles(terrain.model, parts))), dx * 0.5)
             for parts in (("runner",), ("shell", "cheek"))
         )
-        self.count = len(runners)
-        self.points = wp.array(np.vstack((runners, walls)), dtype=wp.vec3, device=terrain.device)
+        groups = [
+            np.vstack((runners, walls)),
+            _surface(link_triangles("arm"), dx),
+            _surface(link_triangles("boom"), dx),
+            _house(terrain.model.geom("house_guard"), dx),
+        ]
+        parts = np.repeat(np.arange(1, 5, dtype=np.int32), [len(g) for g in groups])
         self.peak = wp.zeros((terrain.count, 2), dtype=float, device=terrain.device)
+        self.guard = wp.zeros(terrain.count, dtype=int, device=terrain.device)
+        self._shape = terrain.count, len(parts)
+        self._inputs = [
+            dx,
+            terrain.height,
+            terrain.pose,
+            wp.array(np.vstack(groups), dtype=wp.vec3, device=terrain.device),
+            wp.array(parts, dtype=int, device=terrain.device),
+            len(runners),
+            self.peak,
+            self.guard,
+        ]
 
     def observe(self):
-        t = self.terrain
-        wp.launch(
-            _overlap,
-            (t.count, len(self.points)),
-            [t.dx, t.height, t.pose, self.points, self.count, self.peak],
-            device=t.device,
-        )
+        wp.launch(_overlap, self._shape, self._inputs, device=self.peak.device)
+
+    def check(self):
+        flags = self.guard.numpy()
+        for i, part in enumerate(("arm", "boom", "upper")):
+            worlds = np.flatnonzero(flags & (1 << i))
+            if worlds.size:
+                raise RuntimeError(
+                    f"Invalid unsupported soil contact on {part} in worlds {worlds}. Discard run."
+                )
