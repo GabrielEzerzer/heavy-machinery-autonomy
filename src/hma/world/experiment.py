@@ -83,8 +83,11 @@ def _compare_trace(path, env):
     with np.load(path, allow_pickle=False) as data:
         if not np.array_equal(data["signals"], env._signals):
             return "signals"
+        legacy = not any("_cut_" in name for name in data.files)
         for i, trace in enumerate(env._traces):
             for key, actual in trace.arrays(env._results[i]).items():
+                if legacy and key.startswith("cut_"):
+                    continue
                 name = f"w{i}_{key}"
                 if name not in data or not np.array_equal(data[name], actual):
                     return name

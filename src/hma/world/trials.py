@@ -157,6 +157,7 @@ class Trials:
 
     def close(self):
         self._active = False
+        self._engine.record_cuts(False)
         if self._camera is not None:
             self._camera.close()
             self._camera = None
@@ -178,6 +179,8 @@ class Trials:
         self._peak_ticks = np.zeros((self.count, 2), dtype=int)
         initial = np.stack([j.bed(self.dx) for j in jobs])
         self._traces = [Trace(h) for h in initial] if record else []
+        if record:
+            self._engine.record_cuts(True)
         self._terrain.height.assign(initial)
         oil = self._cpu.circuit.sample if self.device == "cpu" else self._engine.snapshot()[3]
         self._engine.monitor.audit.reset(initial, oil["stored"])
@@ -225,13 +228,15 @@ class Trials:
                     t.compaction,
                     t.tool.particles,
                     t.tool._flight.velocity,
+                    t.tool.cut_kg,
                 )
             ]
             for i, trace in enumerate(self._traces):
-                inv, loads, wrench, height, compaction, air, vel = (a[i] for a in raw)
+                inv, loads, wrench, h, c, air, vel, cut = (a[i] for a in raw)
                 trace.append(
-                    q[i], v[i], ctrl[i], oil[i], inv, loads, wrench[1], height, compaction, air, vel
+                    q[i], v[i], ctrl[i], oil[i], inv, loads, wrench[1], h, c, air, vel, cut
                 )
+            t.tool.cut_kg.zero_()
             self._signals.append(np.stack([np.r_[p["timestamp"], vector(p)] for p in packets]))
         return packets
 

@@ -32,6 +32,9 @@ _ARRAYS = {
     "offsets": "_offsets",
     "cells": "_cells",
     "values": "_values",
+    "cut_cells": "_cut_cells",
+    "cut_kg": "_cut_kg",
+    "cut_offsets": "_cut_offsets",
     "particles": "_packets",
     "packet_offsets": "_packet_offsets",
     "slots": "_slots",
@@ -200,6 +203,7 @@ def _load(world, data, soil=_SAND):
         setattr(world, name, data[key])
     world.soil = soil
     world._validate()
+    world._validate_cuts()
     world.reset()
     return world
 
@@ -250,8 +254,21 @@ def _unsupported(data):
     data["frames"][_AT["Along cut"] + 64, -8] = 0
 
 
+def _extra_cut(data, frame, cell, kg):
+    a, b = data["cut_offsets"][frame : frame + 2]
+    at = a + np.searchsorted(data["cut_cells"][a:b], cell)
+    if at < b and data["cut_cells"][at] == cell:
+        data["cut_kg"][at] += kg
+        return
+    data["cut_offsets"][frame + 1 :] += 1
+    data["cut_cells"] = np.insert(data["cut_cells"], at, cell)
+    data["cut_kg"] = np.insert(data["cut_kg"], at, kg)
+
+
 def _rehandled(data):
-    data["frames"][_AT["Return 1"] + 1 :, -12:-10] += 0.01
+    frame = _AT["Return 1"] + 1
+    data["frames"][frame:, -12:-10] += 0.01
+    _extra_cut(data, frame, _SIDE, 0.01)
 
 
 def _crept(data):
@@ -343,6 +360,7 @@ def _early_release(world, data):
     frame = _AT["Swing 1"] + 4
     tip = _at(world, data, frame).data.site("bucket_tip").xpos.copy()
     data["frames"][frame:, [-12, -9]] += 0.05
+    _extra_cut(data, frame, _SIDE, 0.05)
     _edit(data, frame, _SIDE, -0.05)
     _packet(data, frame, tip, 0.05)
     _edit(data, frame + 1, _cell(tip[:2]), 0.05)
@@ -356,6 +374,7 @@ def _detached(world, data):
 def _gained(world, data):
     frame = _AT["Swing 1"] + 40
     data["frames"][frame:, -12:-10] += 0.2
+    _extra_cut(data, frame, _SIDE, 0.2)
     _edit(data, frame, _SIDE, -0.2)
 
 
@@ -372,8 +391,9 @@ def _hidden_landing(world, data):
 def _retained(world, data):
     frame = _AT["Curl 1"] + 16
     cells, loss = _losses(world, data, frame)
-    for cell, kg in zip(cells, loss, strict=True):
-        _edit(data, frame, cell, -kg / loss.sum())
+    for cell, kg in zip(cells, loss.astype(float) / loss.sum(dtype=float), strict=True):
+        _edit(data, frame, cell, -kg)
+        _extra_cut(data, frame, cell, kg)
     data["frames"][frame:, -12:-10] += 1
 
 
@@ -494,3 +514,51 @@ def test_independent_slopes_cannot_trade_material():
     assert not checks._balanced_slopes(x, y, 2, free, change)
     free[2] = True
     assert checks._balanced_slopes(x, y, 2, free, change)
+
+
+@pytest.mark.parametrize(
+    "pickup, cut_offset, deposit_offset, valid",
+    [
+        (0.0, 0, 0, True),
+        (0.5, 0, 0, True),
+        (1.0, 0, 0, True),
+        (1.5, 0, 0, True),
+        (1.5, 0, 40, False),
+        (1.5, 40, 0, True),
+        (1.5, 40, 80, False),
+    ],
+)
+def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
+    centre = 200 * 400 + 200
+    dx = 0.05
+    changes = {centre + cut_offset: -pickup}
+    target = centre + deposit_offset
+    changes[target] = changes.get(target, 0) + 1
+    cells = np.array(sorted(i for i, kg in changes.items() if kg), dtype=int)
+    values = np.zeros((len(cells), 2))
+    values[:, 0] = [changes[i] / (dx**2 * _SAND.density) for i in cells]
+    w = SimpleNamespace(
+        index=0,
+        soil=_SAND,
+        _dx=dx,
+        height=np.zeros((400, 400)),
+        compaction=np.zeros((400, 400)),
+        _offsets=np.array([0, 0, len(cells)]),
+        _cells=cells,
+        _values=values,
+        _packet_offsets=np.array([0, 1, 1]),
+        _slots=np.array([1]),
+        _packets=np.array([[0.025, 0.025, 0.002, 1.0]]),
+        _velocity=np.zeros((1, 3)),
+        _cut_offsets=np.array([0, 0, int(pickup > 0)]),
+        _cut_cells=np.array([centre + cut_offset] if pickup else [], dtype=np.int32),
+        _cut_kg=np.array([pickup] if pickup else []),
+    )
+    errors = []
+    checks._landing(w, 1, w.height, w.compaction, cells, values, errors)
+    assert errors == ([] if valid else ["Landing away from deposit at frame 1"])
+    if valid and pickup:
+        tip = np.array([0.025, 0.025 + dx * cut_offset, 0])
+        assert checks._cut_source(w, tip) == pytest.approx((0, pickup))
+        w._cut_cells += 80
+        assert checks._cut_source(w, tip)[1] == 0
