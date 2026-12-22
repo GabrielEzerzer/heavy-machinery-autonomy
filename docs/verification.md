@@ -77,7 +77,9 @@ Read the JSON status before using the numbers. `failed` means a check failed, `i
 
 ### Reproduce a disagreement
 
-Each completed case gets a JSON report beside its compressed archive. Rerun the same command to reuse completed cases. The runner checks revision, code digest, package versions, settings, result digest and file digests. A source change during measurement invalidates the case. An archive without a completed report needs a fresh output directory. Digests detect accidental changes. They cannot authenticate the producer.
+Each completed case gets a JSON report beside its compressed archive. Rerun the same command to reuse completed cases. The runner checks revision, code digest, package versions, settings, result digest and file digests. It also checks `assets_sha256` for the names and bytes of the machine's OBJ and XML files. A source or asset change during measurement invalidates the case.
+
+Before writing or reusing a report, the runner compiles the machine at the case's grid spacing and timestep. Its signature must match the verified recording or every command archive in a campaign case. Keep older reports without an asset digest and unfinished archives for inspection. Use a fresh output directory to qualify them again. Digests detect accidental changes. They cannot authenticate the producer.
 
 Keep the accepted recordings, compact reports and smallest failing inputs. Retain the raw failure until a smaller reproduction gives the same error. Share the same read-only files for review. Keep campaign inputs by default and enable full state recording only for selected cases. After checking reproducibility, remove disposable repeats and rendered views that can be regenerated. Never put run directories in the checkout.
 
