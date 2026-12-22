@@ -330,9 +330,12 @@ class Dig:
             with archive as a:
                 prefix = ""
                 if "config" in a:
-                    from hma.world.trials import read_inputs
+                    from hma.world.trials import _read_inputs
 
-                    config, jobs, actions, claims = read_inputs(path)
+                    trial = _read_inputs(path)
+                    self.recorded_rule = trial.recorded_rule
+                    self.original_attempt = trial.original_attempt
+                    config, jobs, actions, claims = trial.inputs
                     prefix = f"w{lane}_"
                     if not 0 <= lane < len(jobs) or prefix + "frames" not in a:
                         raise ValueError("Missing state trace for this lane")

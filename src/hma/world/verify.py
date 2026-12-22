@@ -9,6 +9,7 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 
+from hma.world import scoring
 from hma.world.dig import FPS, Dig, schedule
 from hma.world.drive import RADIUS
 from hma.world.recording import read_provenance
@@ -456,7 +457,6 @@ def _matches_result(key, expected, recorded):
 
 
 def _events(w, failures):
-    from hma.world.scoring import score
     from hma.world.sensors import Sensors, vector
 
     sensors = Sensors(w.job.rng(10), ideal=w.ideal)
@@ -521,7 +521,7 @@ def _events(w, failures):
     dx = w._dx
     if w.index != len(w.commands):
         return dict(events=events, inspect_wall=True)
-    result = score(
+    result = scoring.score(
         w.job.bed(dx),
         w.job.target(dx),
         *w.job.masks(dx),
@@ -533,9 +533,9 @@ def _events(w, failures):
         density=w.soil.density,
     )
     recorded = np.array([w.summary["runner_nearest_m"], w.summary["steel_depth_m"]])
-    if np.any((peaks > 0.05) & (recorded <= 0.05)):
+    if np.any((peaks > scoring.MAX_CONTACT_M) & (recorded <= scoring.MAX_CONTACT_M)):
         failures.append("Unreported contact in replay")
-    inspect = bool(max(peaks.max(), recorded.max()) > 0.05)
+    inspect = bool(max(peaks.max(), recorded.max()) > scoring.MAX_CONTACT_M)
     result["complete"] = result["complete"] and not inspect
     result.update(
         inspect_contact=inspect,
@@ -631,6 +631,12 @@ def verify(path, *, lane=0):
         _terrain_events(w, failures)
     flight = _flight(w, failures)
     case = _events(w, failures) if w.job is not None else _reference(w, failures)
+    if w.job is not None:
+        case["original_attempt"] = w.original_attempt
+        case["monitor_source"] = "recording"
+        case["scoring"] = scoring.comparison(w.recorded_rule, scoring.rule())
+        if "result" in case:
+            case["result_source"] = "rescore"
     monitor = w.summary.copy()
     if failures and "complete" in monitor:
         monitor["recorded_complete"] = monitor.pop("complete")

@@ -16,12 +16,16 @@ The example uses a coarse 100 mm grid for speed. Use the default 25 mm grid at 2
 
 The archive preserves issued and accepted actions, claims, job, material parameters, model signature, device, package versions, revision and source digest. Replay checks the model and the regenerated site and executes the stored targets again. A faulting action is saved too.
 
+Check `original_attempt` before interpreting a command rerun. Its status covers the batch. A scored batch reached the evaluator even if every job failed. A stopped batch ended without a score, and a failed batch hit an execution error. The archive keeps the reason when known. Call `close(reason=...)` for a caller stop and `save_inputs` before resetting. A successful rerun leaves the original attempt unchanged.
+
 Read `trace_compared` before using the rerun as evidence.
 
 - `true` means the recording and rerun used the same device name. Replay compares the instruments, positions, velocities, forces, terrain changes, packets and result. A mismatch sets `first_different_channel` and exits with an error. A match sets it to `null`.
 - `false` means the archive contains commands alone or the device name changed. The results describe the new run. Different solvers and versions can diverge.
 
-Replay rejects partial sets of state channels, including a missing lane or missing instruments. If all state channels disappear, the archive looks like a command-only run. If all pickup columns disappear, it looks like an older trace that never recorded pickup separately.
+Schema 3 binds the trace flag, batch outcome and scoring rule to the inputs. A declared trace requires instruments, states and pickup columns for every lane. Older archives report `unknown` for the attempt and rule comparison. They cannot distinguish loss of all state channels from a command archive or loss of all pickup columns from an older trace without them.
+
+Offline verification reports the original measurements under `monitor` and the current rescore under `result`. The experiment's `--replay` reports `results` from running the commands again. Both reports compare the recorded and current rule IDs, limits and units under `scoring`. Check `comparison` even if both verdicts agree. A discrepancy with a recorded result still fails verification.
 
 To inspect what happened the first time, add `--record` when creating the archive or pass `record=True` to `reset`. A completed trial then includes the states, changed columns, gross pickup by column, airborne positions and velocities, instrument vectors and timestamps for each decision. Inspect one machine with `python -m hma.world.verify ../trial.npz --lane 0`. The [independent replay](verification.md) checks physical events and computes the result again without rerunning the contact solver. It checks `time_s` against the accepted action count divided by 32. A claim at reset has one initial frame, zero elapsed seconds and still counts as a false finish if work remains. RGB images are excluded. Recording every machine in a large batch costs memory and disk space, so use it selectively.
 
@@ -70,7 +74,7 @@ def evaluate(driver, job, archive):
 
 Give the driver only the assignment and sensor packet. The assignment describes the floor, bank slope, receiving zone and tolerances. The initial bed, target raster outside the floor, seed, soil, true pose, forced stops and scoring data belong to the evaluator. For paired tests, reset the driver history too.
 
-A step takes one row per machine. Supply absolute targets in radians for swing within ±π, boom, arm and bucket within [joint travel](world.md#inspect-the-excavator), then left and right belt speeds up to ±5.5 km/h expressed in m/s. The hydraulic circuit follows the targets. Invalid commands raise before advancing. Each step lasts 1/32 s. The default horizon is 2,304 decisions. Batches reset and finish together. A dynamics exception invalidates the block. Discard its samples, retain the inputs and reset before continuing. For a suspect lane, use `read_inputs(path)` to recover the constructor settings, jobs, actions and claims. Set `count=1` and replay that lane separately to isolate it.
+A step takes one row per machine. Supply absolute targets in radians for swing within ±π, boom, arm and bucket within [joint travel](world.md#inspect-the-excavator), then left and right belt speeds up to ±5.5 km/h expressed in m/s. The hydraulic circuit follows the targets. Invalid commands raise before advancing. Each step lasts 1/32 s. The default horizon is 2,304 decisions. Batches reset and finish together. Evaluate variable stopping times with one site per run. A batch stop gives no individual stop reason. A dynamics exception invalidates the block. Discard its samples, retain the inputs and reset before continuing. For a suspect lane, use `read_inputs(path)` to recover the constructor settings, jobs, actions and claims. Set `count=1` and replay that lane separately to isolate it.
 
 ## What the controller sees
 

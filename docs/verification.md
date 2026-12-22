@@ -71,6 +71,8 @@ Check the blocks again without groups that already balance. Set aside each balan
 
 These checks do not identify individual transfers. Changes inside a connected group, near simultaneous movements of comparable mass or between samples can be indistinguishable from local redistribution. If a check fails, replay withholds completion and reports the original flag as `monitor.recorded_complete`.
 
+For [trial recordings](trials.md#run-the-same-site-twice), check the original batch status and scoring rule separately from the replay verdict. The rule covers completion limits. Keep the producer revision for the physical checks. Change `scoring.RULE_ID` when the scoring logic changes. Numeric limits and units are compared directly.
+
 Recorded hydraulic, work, resistance and tilt extrema must cover the samples retained at decision times. Older recordings lack velocities and retain only a partial three-frame check.
 
 Read the JSON status before using the numbers. `failed` means a check failed, `inspect` withholds acceptance for contact review and `incomplete` means required evidence is missing or inconsistent. All three exit unsuccessfully. A comparison outside tolerance calls for investigation. In the patch report inspect `failures` by case and cell size, including coarse grids. A successful command alone does not qualify every grid. In the campaign inspect each job's `complete`, `timeout` and `false_finish` separately. A valid unfinished job is an ordinary outcome.
@@ -128,7 +130,7 @@ When `inspect_wall` is true, inspect the reported frames and nearby frames at qu
 
 ## Independent review
 
-Use two independent reviewers from different model families on routine PRs. Use three families on physics milestones, one reviewer each. Keep builders out of the reviewer pool. Give each a clean context, the same revision, raw recording, intended task and resource limits. Withhold the PR narrative, suspected faults, computed scores and other verdicts until each has written a first assessment. Share the raw evidence read-only. Each reviewer should run their own replay and choose their own challenge.
+Use two independent reviewers from different model families on routine PRs. Use three families on physics milestones, one reviewer each. Keep builders out of the reviewer pool. Give each a clean context, the same revision, raw recording, intended task and resource limits. Withhold the PR narrative, suspected faults, computed scores and other verdicts until each has written a first assessment. Share the raw evidence read-only. If you remove the summary from a review copy, provide separate command inputs for solver checks. The copy alone cannot pass verification. Each reviewer should run their own replay and choose their own challenge.
 
 > Does the machine accomplish the stated task in a physically plausible way? Replay the supplied recording. Inspect the motion and independently reconstruct at least one result from raw states. Choose and test a change of conditions that could disprove your conclusion. Report the revision and recording digest, the frame or input you checked, predicted and observed quantities with units, a reproducible failure if any, your verdict and what you could not check.
 

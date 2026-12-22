@@ -5,13 +5,15 @@ import sys
 import numpy as np
 import pytest
 
+from hma.world import scoring
 from hma.world.scenario import Scenario
 from hma.world.sensors import vector
+from hma.world.verify import verify
 
 pytest.importorskip("warp")
 
 from hma.world.experiment import main, run
-from hma.world.trials import Trials, _binding, _check, _identity, read_inputs
+from hma.world.trials import Trials, _binding, _check, _identity, _read_inputs, read_inputs
 
 
 @pytest.fixture(scope="module")
@@ -34,21 +36,44 @@ def test_replay_reports_whether_states_were_compared(recorded_trial, tmp_path, m
     env.save_inputs(path)
     capsys.readouterr()
 
-    def replay(compared):
+    def replay(compared, comparison="same", status="scored"):
         main()
         report = json.loads(capsys.readouterr().out)
         assert report["decisions"] == 1
+        assert report["results_source"] == "command_rerun"
+        assert report["scoring"]["comparison"] == comparison
+        assert report["scoring"]["current"] == scoring.rule()
+        assert report["original_attempt"] == dict(scope="batch", status=status, reason=None)
+        assert not report["results"][0]["complete"]
         assert report["trace_compared"] is compared
         if compared:
             assert report["first_different_channel"] is None
         else:
             assert "first_different_channel" not in report
+        return report
 
     replay(False)
+    with monkeypatch.context() as change:
+        change.setattr(scoring, "MAX_OFF_TARGET", 0.0)
+        other = replay(False, "different")
+    assert other["scoring"]["recorded"] == scoring.rule()
+    with np.load(path) as data:
+        commands = dict(data)
+    config = json.loads(commands["config"].item())
+    config["schema"] = 2
+    del config["original_attempt"], config["input_sha256"], config["scoring"], config["trace"]
+    config["input_sha256"] = _binding(config, commands["actions"], commands["claims"])
+    np.savez(path, **dict(commands, config=json.dumps(config)))
+    replay(False, "unknown", "unknown")
     np.savez(path, **recorded_trial)
     replay(True)
+    with monkeypatch.context() as change:
+        change.setattr(scoring, "RULE_ID", "changed")
+        replay(True, "different")
     np.savez(path, **{k: v for k, v in recorded_trial.items() if "_cut_" not in k})
-    replay(True)
+    with pytest.raises(SystemExit):
+        main()
+    assert "w0_cut_kg" in capsys.readouterr().err
     np.savez(path, **dict(recorded_trial, device="cuda:0"))
     replay(False)
     np.savez(path, **{k: v for k, v in recorded_trial.items() if k != "signals"})
@@ -56,6 +81,137 @@ def test_replay_reports_whether_states_were_compared(recorded_trial, tmp_path, m
         main()
     assert error.value.code == 1
     assert "signals" in capsys.readouterr().err
+
+
+def test_rescore_identifies_changed_limits_even_when_verdict_agrees(tmp_path, monkeypatch):
+    path = tmp_path / "scored.npz"
+    job = Scenario(19, "validation")
+    env = Trials(dx=0.1)
+    env.reset([job], record=True)
+    (original,) = env.finish(claimed=[True])
+    rule = scoring.rule()
+    assert rule["limits"].keys() == rule["units"].keys()
+    assert rule["units"]["max_off_target"] == "fraction of requested volume"
+    assert rule["units"]["grade_tolerance_m"] == "m"
+    assert rule["limits"]["max_off_target"] == job.specification()["max_off_target"]
+    with monkeypatch.context() as change:
+        change.setattr(scoring, "MAX_OFF_TARGET", 0.0)
+        env.save_inputs(path)
+        report = verify(path)
+        assert report["scoring"] == dict(
+            recorded=rule, current=scoring.rule(), comparison="different"
+        )
+    control = verify(path)
+    assert control["scoring"] == dict(recorded=rule, current=rule, comparison="same")
+    assert control["failures"] == report["failures"] == []
+    assert report["monitor_source"] == "recording" and report["result_source"] == "rescore"
+    assert control["monitor"] == report["monitor"] == original
+    assert control["result"] == report["result"] and report["result"]["false_finish"]
+
+
+def test_scoring_is_bound_to_inputs_and_unknown_on_legacy_traces(
+    recorded_trial, tmp_path, monkeypatch, capsys
+):
+    path = tmp_path / "trial.npz"
+    config = json.loads(recorded_trial["config"].item())
+    config["scoring"]["limits"]["max_off_target"] = 0.0
+    np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
+    with pytest.raises(ValueError, match="Invalid trial inputs"):
+        read_inputs(path)
+    del config["input_sha256"], config["scoring"]["units"]["max_off_target"]
+    config["input_sha256"] = _binding(config, recorded_trial["actions"], recorded_trial["claims"])
+    np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
+    with pytest.raises(ValueError, match="Invalid recorded scoring rule"):
+        read_inputs(path)
+    config["schema"] = 2
+    del config["scoring"], config["input_sha256"], config["trace"], config["original_attempt"]
+    config["input_sha256"] = _binding(config, recorded_trial["actions"], recorded_trial["claims"])
+    np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
+    unknown = dict(recorded=None, current=scoring.rule(), comparison="unknown")
+    report = verify(path)
+    assert report["failures"] == [] and report["scoring"] == unknown
+    monkeypatch.setattr(sys, "argv", ["experiment", str(path), "--replay"])
+    capsys.readouterr()
+    main()
+    rerun = json.loads(capsys.readouterr().out)
+    assert rerun["trace_compared"] and rerun["first_different_channel"] is None
+    assert rerun["scoring"] == unknown
+
+
+def test_original_batch_survives_successful_command_replay(tmp_path, monkeypatch, capsys):
+    env = Trials(dx=0.1)
+    job = Scenario(83, "validation")
+    actions = job.commands()[:1, None]
+
+    def replay(status, reason):
+        path = tmp_path / f"{status}.npz"
+        env.close()
+        env.save_inputs(path)
+        np.testing.assert_array_equal(read_inputs(path)[2], actions)
+        monkeypatch.setattr(sys, "argv", ["experiment", str(path), "--replay"])
+        capsys.readouterr()
+        main()
+        report = json.loads(capsys.readouterr().out)
+        assert report["original_attempt"] == dict(scope="batch", status=status, reason=reason)
+        assert report["decisions"] == 1 and not report["trace_compared"]
+        return report["results"]
+
+    run(env, [job], actions)
+    scored = replay("scored", None)
+    env.reset([job], record=True)
+    env.step(actions[0])
+    env.close(reason="External stop")
+    assert replay("stopped", "External stop") == scored
+
+    def fail(_):
+        raise RuntimeError("Injected stop at monitor")
+
+    with monkeypatch.context() as m:
+        m.setattr("hma.world.trials._check", fail)
+        with pytest.raises(RuntimeError, match="Injected stop"):
+            run(env, [job], actions, record=True)
+    assert replay("failed", "Injected stop at monitor") == scored
+
+
+def test_interrupted_finish_preserves_claim_and_reset_clears_reason(tmp_path, monkeypatch):
+    env = Trials(dx=0.1)
+    job = Scenario(19, "validation")
+    env.reset([job], record=True)
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(env._engine.monitor, "read", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            env.finish(claimed=[True])
+    path = tmp_path / "interrupted.npz"
+    env.save_inputs(path)
+    archive = _read_inputs(path)
+    _, _, actions, claims = archive.inputs
+    assert len(actions) == 0 and claims.tolist() == [True] and archive.trace_device is None
+    assert archive.original_attempt == dict(
+        scope="batch", status="stopped", reason="Interrupted by KeyboardInterrupt"
+    )
+    env.reset([job])
+    env.close()
+    path = tmp_path / "unscored.npz"
+    env.save_inputs(path)
+    assert _read_inputs(path).original_attempt == dict(scope="batch", status="stopped", reason=None)
+
+
+def test_attempt_is_bound_and_cannot_contradict_scored_trace(recorded_trial, tmp_path):
+    path = tmp_path / "trial.npz"
+    config = json.loads(recorded_trial["config"].item())
+    config["original_attempt"]["status"] = "stopped"
+    np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
+    with pytest.raises(ValueError, match="Invalid trial inputs"):
+        read_inputs(path)
+    del config["input_sha256"]
+    config["input_sha256"] = _binding(config, recorded_trial["actions"], recorded_trial["claims"])
+    np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
+    with pytest.raises(ValueError, match="original trial attempt"):
+        read_inputs(path)
 
 
 def test_reader_requires_complete_trial_evidence(recorded_trial, tmp_path):
@@ -80,13 +236,21 @@ def test_reader_checks_soil_on_command_archives(recorded_trial, tmp_path):
     commands = {
         k: v for k, v in recorded_trial.items() if not k.startswith("w0_") and k != "signals"
     }
+    np.savez(path, **commands)
+    with pytest.raises(ValueError, match="Missing state evidence"):
+        read_inputs(path)
+    config = json.loads(commands["config"].item())
+    del config["input_sha256"]
+    config["trace"] = False
+    config["input_sha256"] = _binding(config, commands["actions"], commands["claims"])
+    commands["config"] = np.array(json.dumps(config))
     del commands["soil"]
     np.savez(path, **commands)
     with pytest.raises(ValueError, match="soil"):
         read_inputs(path)
     config = json.loads(commands["config"].item())
     config["schema"] = 1
-    del config["input_sha256"]
+    del config["input_sha256"], config["scoring"], config["original_attempt"], config["trace"]
     legacy = dict(config=json.dumps(config), actions=commands["actions"], claims=commands["claims"])
     np.savez(path, **legacy)
     assert read_inputs(path)[1] == [Scenario(19, "validation")]
@@ -126,13 +290,15 @@ def test_replay_initial_state_and_failure_inputs(tmp_path, monkeypatch, capsys):
     env = Trials(dx=0.1)
     path = tmp_path / "initial.npz"
     env.reset([job], record=True)
-    env.finish()
+    env.finish(claimed=[True])
     env.save_inputs(path)
     monkeypatch.setattr(sys, "argv", ["experiment", str(path), "--replay"])
     capsys.readouterr()
     main()
     report = json.loads(capsys.readouterr().out)
     assert report["decisions"] == 0 and report["trace_compared"]
+    assert report["original_attempt"]["status"] == "scored"
+    assert report["results"][0]["false_finish"]
     assert report["first_different_channel"] is None
 
     env.reset([job], record=True)
