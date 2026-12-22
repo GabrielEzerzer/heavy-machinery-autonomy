@@ -44,6 +44,57 @@ def test_unscheduled_driver_preserves_false_finish(trace):
 
 
 @pytest.mark.parametrize(
+    "source, extra_kg, error",
+    [
+        (115, 0, None),
+        (84, 0, "Unbalanced local soil transfer at frame 10"),
+        (115, 1, "Recorded result disagrees with delivered_kg"),
+    ],
+)
+def test_finish_requires_local_transfer_even_within_machine_reach(
+    trace, monkeypatch, source, extra_kg, error
+):
+    from hma.world.scoring import score
+    from hma.world.verify import _events, _terrain_events
+
+    w = Dig(replay=trace)
+    bed = w.job.bed(w._dx)
+    target = bed.copy()
+    target[100, source] -= 0.125
+    monkeypatch.setattr(Scenario, "_grade", lambda self, dx: target)
+    cells = np.array([source, 120]) + 100 * len(bed)
+    at = w._offsets[-2]
+    insert = at + np.searchsorted(w._cells[at:], cells)
+    w._cells = np.insert(w._cells, insert, cells)
+    w._values = np.insert(w._values, insert, [[-0.125, 0], [0.125, 0]], axis=0)
+    w._offsets[-1] += 2
+    w._validate()
+    w.step(len(w.commands))
+    result = score(
+        bed,
+        target,
+        *w.job.masks(w._dx),
+        w.height,
+        w.compaction,
+        w.inventory,
+        w.airborne,
+        dx=w._dx,
+        density=w.soil.density,
+    )
+    assert result["complete"] and result["delivered_kg"] > result["cut_kg"] == 0
+    w.summary.update(result, false_finish=False)
+    w.summary["delivered_kg"] += extra_kg
+    w.reset()
+    errors = []
+    _terrain_events(w, errors)
+    assert not errors
+    replay = _events(w, errors)["result"]
+    assert errors == ([error] if error else [])
+    assert replay["complete"] is (error is None)
+    assert replay["false_finish"] is (error is not None)
+
+
+@pytest.mark.parametrize(
     "channel", ["issued", "retargeted", "signals", "summary", "missing", "no-source"]
 )
 def test_damaged_trace(trace, tmp_path, channel):
@@ -82,6 +133,9 @@ def test_damaged_trace(trace, tmp_path, channel):
         assert message in report["failures"]
         if channel == "signals":
             assert report["inspect_wall"]
+        else:
+            assert report["monitor"]["recorded_complete"]
+            assert not report["result"]["complete"]
 
 
 @pytest.mark.parametrize("legacy", [True, False])
