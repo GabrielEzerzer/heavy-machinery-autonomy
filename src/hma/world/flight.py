@@ -137,6 +137,8 @@ def contact(
 @wp.kernel
 def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
     w, k = wp.tid()
+    if state.live[w] == 0:
+        return
     mass = state.particles[w, k, 3]
     if mass == F(0.0):
         return
@@ -157,6 +159,41 @@ def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
     if result < 0:
         index = wp.atomic_add(state.count, w, 1)
         state.hits[w, index] = k
+
+
+@wp.kernel
+def advance_cpu(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
+    w = wp.tid()
+    live = state.live[w]
+    if live == 0:
+        return
+    slots = state.particles.shape[1]
+    seen = wp.int32(0)
+    gravity = wp.vec3d(F(0.0), F(0.0), -_G)
+    for k in range(slots):
+        mass = state.particles[w, k, 3]
+        if mass == F(0.0):
+            continue
+        seen += 1
+        p = wp.vec3d(state.particles[w, k, 0], state.particles[w, k, 1], state.particles[w, k, 2])
+        v = state.velocity[w, k]
+        if not wp.isfinite(p) or not wp.isfinite(v) or not wp.isfinite(mass) or mass < F(0.0):
+            state.error[w] = wp.max(state.error[w], 1)
+        else:
+            t, result = contact(height, w, p, v, dx, dt, True)
+            if result > 0:
+                state.error[w] = wp.max(state.error[w], result)
+            else:
+                p += t * (v + (F(0.5) * t) * gravity)
+                state.velocity[w, k] = v + t * gravity
+                for axis in range(3):
+                    state.particles[w, k, axis] = p[axis]
+                if result < 0:
+                    index = state.count[w]
+                    state.count[w] = index + 1
+                    state.hits[w, index] = k
+        if seen >= live:
+            break
 
 
 @wp.func
