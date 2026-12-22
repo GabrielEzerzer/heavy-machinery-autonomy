@@ -48,7 +48,7 @@ def test_native_substeps_and_reset():
     assert all(not values.any() for values in monitor.read().values())
     w.step()
     assert monitor.read()["steps"][0] == len(samples)
-    assert monitor.read()["shaft_j"][0] == shaft
+    assert monitor.read()["shaft_j"][0] == summary["shaft_j"][0]
 
 
 def test_balanced_loss_cannot_hide_false_actuator_work(monkeypatch):
