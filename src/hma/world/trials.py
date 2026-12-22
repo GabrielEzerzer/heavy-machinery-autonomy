@@ -38,12 +38,23 @@ def _identity(jobs, dx):
     return digest.hexdigest()
 
 
+def _binding(config, actions, claims):
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode())
+    digest.update(actions.tobytes())
+    digest.update(claims.tobytes())
+    return digest.hexdigest()
+
+
 def read_inputs(path):
     """Load model inputs only. Recompute the score by running the actions again."""
     try:
         with np.load(path, allow_pickle=False) as data:
             config = json.loads(data["config"].item())
-            if config.pop("schema") != 1:
+            if config["schema"] == 2:
+                signature = config.pop("input_sha256")
+                if signature != _binding(config, data["actions"], data["claims"]):
+                    raise ValueError("Invalid trial inputs or changed site")
+            if config.pop("schema") not in (1, 2):
                 raise ValueError("Unknown input format")
             jobs = [Scenario(**params) for params in config.pop("jobs")]
             digest = config.pop("site_sha256")
@@ -310,7 +321,7 @@ class Trials:
         if not self._jobs:
             raise RuntimeError("Reset before saving inputs")
         config = dict(
-            schema=1,
+            schema=2,
             expected_model=self._signature,
             jobs=[vars(j) for j in self._jobs],
             dx=self.dx,
@@ -321,6 +332,7 @@ class Trials:
             site_sha256=_identity(self._jobs, self.dx),
         )
         actions = np.asarray(self._actions, dtype=float).reshape(-1, self.count, 6)
+        config["input_sha256"] = _binding(config, actions, self._claims)
         evidence = {}
         if self._traces and self._results is not None:
             for i, trace in enumerate(self._traces):

@@ -43,12 +43,15 @@ def test_unscheduled_driver_preserves_false_finish(trace):
     np.testing.assert_array_equal(start, w.height)
 
 
-@pytest.mark.parametrize("channel", ["issued", "signals", "summary", "missing"])
+@pytest.mark.parametrize("channel", ["issued", "retargeted", "signals", "summary", "missing"])
 def test_damaged_trace(trace, tmp_path, channel):
     with np.load(trace, allow_pickle=False) as archive:
         data = dict(archive)
     if channel == "issued":
         data["issued"][0, 0, 0] += 0.001
+    elif channel == "retargeted":
+        data["actions"][:, 0, 4:] = 1.25
+        data["issued"][:, 0, 4:] = 1.25
     elif channel == "signals":
         data["signals"][7, 0, 0] += 0.1
     elif channel == "missing":
@@ -59,8 +62,8 @@ def test_damaged_trace(trace, tmp_path, channel):
         data["w0_summary"] = json.dumps(d)
     path = tmp_path / "damaged.npz"
     np.savez(path, **data)
-    if channel in ("issued", "missing"):
-        with pytest.raises(ValueError, match="Issued|Missing state"):
+    if channel in ("issued", "retargeted", "missing"):
+        with pytest.raises(ValueError, match="Issued|Invalid trial inputs|Missing state"):
             verify(path)
     else:
         message = (
@@ -120,3 +123,50 @@ def test_lane_trace_isolation(tmp_path):
         assert not report["failures"]
         assert report["result"]["false_finish"] == bool(i)
         assert report["result"]["target_m3"] == r["target_m3"]
+
+
+def test_resume_requires_unchanged_source_settings_result_and_evidence(trace, tmp_path):
+    from hma.world.qualify import _checkpoint, _receipt_hash
+    from hma.world.recording import provenance
+
+    identity = dict(**provenance("cpu"), seed=83, profile="smoke")
+    path = tmp_path / "interrupted-256-100.npz"
+    path.write_bytes(trace.read_bytes())
+    args = (tmp_path, path.stem, identity, "interrupted", 0.1, 256)
+    with pytest.raises(ValueError, match="Unfinished evidence"):
+        _checkpoint(*args)
+    result = verify(path)
+    saved = dict(identity=identity, result=result, result_sha256=_receipt_hash(result))
+    receipt = path.with_suffix(".json")
+    receipt.write_text(json.dumps(saved))
+    assert _checkpoint(*args)["sha256"] == result["sha256"]
+    with pytest.raises(ValueError, match="different run"):
+        _checkpoint(tmp_path, path.stem, dict(identity, seed=84), *args[3:])
+    result["failures"].append("changed")
+    receipt.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="result changed"):
+        _checkpoint(*args)
+    result["failures"].clear()
+    receipt.write_text(json.dumps(saved))
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="evidence changed"):
+        _checkpoint(*args)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("steps", 2, "Substep count"),
+        ("longest_unsupported_s", 0.125, "Operating limit"),
+        ("residual_j", 1000, "Hydraulic energy"),
+    ],
+)
+def test_corrupt_summary(trace, tmp_path, field, value, expected):
+    with np.load(trace, allow_pickle=False) as archive:
+        data = dict(archive)
+    measurements = json.loads(data["w0_summary"].item())
+    measurements[field] = value
+    data["w0_summary"] = json.dumps(measurements)
+    path = tmp_path / "damaged.npz"
+    np.savez(path, **data)
+    assert any(reason.startswith(expected) for reason in verify(path)["failures"])

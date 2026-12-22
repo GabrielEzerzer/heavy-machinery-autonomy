@@ -197,6 +197,7 @@ def _events(w, failures):
         raise ValueError("Invalid instrument trace")
     events = []
     unsupported = 0
+    peaks = np.zeros(2)
     tip = w.data.site("bucket_tip").xpos
     for i in range(len(w.commands) + 1):
         if i:
@@ -213,6 +214,11 @@ def _events(w, failures):
                     failures.append(f"Cut away from bucket at frame {i}")
                 if min(tip[2], prev[2]) > h + 0.01:
                     failures.append(f"Cut above soil at frame {i}")
+            for name in (*_RUNNERS, "bucket_shell", "bucket_cheek_1", "bucket_cheek_2"):
+                nearest, depth, _ = _overlap(w, name)
+                if name in _RUNNERS:
+                    peaks[0] = max(peaks[0], nearest)
+                peaks[1] = max(peaks[1], depth)
             if i > FPS:
                 unsupported = unsupported + 1 if not np.any(w.loads) else 0
                 if unsupported == 1 + int(np.ceil(0.1 * FPS)):
@@ -251,7 +257,7 @@ def _events(w, failures):
             break
     dx = w._dx
     if w.index != len(w.commands):
-        return dict(events=events)
+        return dict(events=events, inspect_wall=True)
     result = score(
         w.job.bed(dx),
         w.job.target(dx),
@@ -263,7 +269,10 @@ def _events(w, failures):
         dx=dx,
         density=w.soil.density,
     )
-    inspect = max(w.summary["runner_nearest_m"], w.summary["steel_depth_m"]) > 0.05
+    recorded = np.array([w.summary["runner_nearest_m"], w.summary["steel_depth_m"]])
+    if np.any((peaks > 0.05) & (recorded <= 0.05)):
+        failures.append("Unreported contact in replay")
+    inspect = bool(max(peaks.max(), recorded.max()) > 0.05)
     result["complete"] = result["complete"] and not inspect
     result.update(
         inspect_contact=inspect,
@@ -303,6 +312,14 @@ def verify(path, *, lane=0):
         revision = archive["revision"].item() if "revision" in archive else None
         source = archive["source_sha256"].item() if "source_sha256" in archive else None
     if w._slots is not None:
+        if (
+            not isinstance(source, str)
+            or len(source) != 64
+            or not revision
+            or not versions
+            or device == "unknown"
+        ):
+            raise ValueError("Missing recording provenance")
         monitor = w.summary
         if not isinstance(monitor, dict) or not all(
             isinstance(value, (int, float)) and np.isfinite(value) for value in monitor.values()

@@ -22,6 +22,10 @@ def test_exchanges(dx, hz):
     assert events["spill"]["packets"] == 2
     assert events["release"]["packets"] == flight.STREAMS - 2
     assert events["flight"]["steps"] > 1
+    assert events["pour"]["kg"] == pytest.approx(120.0)
+    assert events["pour"]["variance_m2"] == pytest.approx(0.85**2 / 12)
+    assert events["pour"]["worst_kg"] < 1.5
+    assert report["controls"]["concentrated"]["worst_kg"] > 100
     assert events["impact"]["bed_Ns"][:2] == pytest.approx([2, -0.5])
     assert events["impact"]["excess_J"] < -20
     controls = report["controls"]
