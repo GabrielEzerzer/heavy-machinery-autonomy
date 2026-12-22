@@ -43,6 +43,111 @@ def test_unscheduled_driver_preserves_false_finish(trace):
     np.testing.assert_array_equal(start, w.height)
 
 
+@pytest.mark.parametrize("landing", ["single", "rounded", "spread", "moving", "spill"])
+def test_accounted_landing_cannot_connect_disconnected_transfers(trace, landing):
+    from hma.world.verify import _balanced_transfers
+
+    w = Dig(replay=trace)
+    w.index = 1
+    n = len(w.height)
+    tip = np.array([0.05, -0.15, 0.0])
+    mass = 0.3 if landing == "rounded" else 0.5
+    if landing in ("moving", "spread"):
+        w._packet_offsets = np.array([0, 2, 2])
+        w._slots = np.array([0, 1])
+        w._packets = np.array([[*tip, mass / 2]] * 2)
+        speed = 3.2 if landing == "moving" else 0
+        w._velocity = np.array([[0, speed, -3.2]] * 2)
+    if landing == "spread":
+        x, y = np.mgrid[-2:3, -2:3]
+        deposit = ((100 + x) * n + 98 + y).ravel()
+        weights = (3 - np.hypot(x, y)).ravel()
+    elif landing == "spill":
+        deposit = np.array([95, 105]) * n + 98
+        weights = np.ones(2)
+    else:
+        deposit = np.array([100 * n + 98])
+        weights = np.ones(1)
+    unit = w.soil.density * w._dx**2
+    before = np.float32(0.0 if landing == "single" else 0.1)
+    after = (float(before) + mass * weights / weights.sum() / unit).astype(np.float32)
+    cells = np.r_[deposit, 100 * n + 90, 100 * n + 106]
+    net = np.r_[(after.astype(float) - before) * unit, -2.0, 2.0]
+    gross = np.zeros_like(net)
+    assert not _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
+    cells[-1] = 100 * n + 95
+    assert _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
+    net[-2:] = 0
+    assert _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
+
+
+def test_balanced_push_cannot_bridge_a_larger_transfer(trace):
+    from hma.world.verify import _balanced_transfers
+
+    w = Dig(replay=trace)
+    w.index = 1
+    tip = w.data.site("bucket_tip").xpos
+    cells = 100 * len(w.height) + np.array([90, 98, 99, 106])
+    net = np.array([0.0, -0.5, 0.5, 0.0])
+    exchange = cells, net, np.zeros_like(net)
+    assert _balanced_transfers(w, tip, exchange, 0, 0)
+    net[[0, 3]] = [-2.0, 2.0]
+    assert not _balanced_transfers(w, tip, exchange, 0, 0)
+    cells[-1] = cells[0] + 5
+    assert _balanced_transfers(w, tip, exchange, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "source, extra_kg, error",
+    [
+        (115, 0, None),
+        (84, 0, "Unbalanced local soil transfer at frame 10"),
+        (115, 1, "Recorded result disagrees with delivered_kg"),
+    ],
+)
+def test_finish_requires_local_transfer_even_within_machine_reach(
+    trace, monkeypatch, source, extra_kg, error
+):
+    from hma.world.scoring import score
+    from hma.world.verify import _events, _terrain_events
+
+    w = Dig(replay=trace)
+    bed = w.job.bed(w._dx)
+    target = bed.copy()
+    target[100, source] -= 0.125
+    monkeypatch.setattr(Scenario, "_grade", lambda self, dx: target)
+    cells = np.array([source, 120]) + 100 * len(bed)
+    at = w._offsets[-2]
+    insert = at + np.searchsorted(w._cells[at:], cells)
+    w._cells = np.insert(w._cells, insert, cells)
+    w._values = np.insert(w._values, insert, [[-0.125, 0], [0.125, 0]], axis=0)
+    w._offsets[-1] += 2
+    w._validate()
+    w.step(len(w.commands))
+    result = score(
+        bed,
+        target,
+        *w.job.masks(w._dx),
+        w.height,
+        w.compaction,
+        w.inventory,
+        w.airborne,
+        dx=w._dx,
+        density=w.soil.density,
+    )
+    assert result["complete"] and result["delivered_kg"] > result["cut_kg"] == 0
+    w.summary.update(result, false_finish=False)
+    w.summary["delivered_kg"] += extra_kg
+    w.reset()
+    errors = []
+    _terrain_events(w, errors)
+    assert not errors
+    replay = _events(w, errors)["result"]
+    assert errors == ([error] if error else [])
+    assert replay["complete"] is (error is None)
+    assert replay["false_finish"] is (error is not None)
+
+
 @pytest.mark.parametrize(
     "channel", ["issued", "retargeted", "signals", "summary", "missing", "no-source"]
 )
@@ -82,6 +187,9 @@ def test_damaged_trace(trace, tmp_path, channel):
         assert message in report["failures"]
         if channel == "signals":
             assert report["inspect_wall"]
+        else:
+            assert report["monitor"]["recorded_complete"]
+            assert not report["result"]["complete"]
 
 
 @pytest.mark.parametrize("legacy", [True, False])

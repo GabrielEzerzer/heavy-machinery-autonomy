@@ -53,13 +53,17 @@ def _centres(w, cells):
     return (np.column_stack(np.divmod(cells, len(w.height))) + 0.5) * w._dx - 10
 
 
-def _cut_source(w, tip):
+def _ground_change(w):
     frame = w.index + 1
     change = slice(w._offsets[frame], w._offsets[frame + 1])
     cells = w._cells[change]
     mass = w.height.ravel()[cells].astype(float) + w.compaction.ravel()[cells]
     net = (w._values[change].sum(axis=1, dtype=float) - mass) * w.soil.density * w._dx**2
-    ids, net, gross = _exchange(w, frame, cells, net)
+    return _exchange(w, frame, cells, net)
+
+
+def _cut_source(w, tip, exchange=None):
+    ids, net, gross = _ground_change(w) if exchange is None else exchange
     xy = _centres(w, ids)
     local = np.linalg.norm(xy - tip[:2], axis=1) < 0.85
     loss = np.maximum(0, -net)
@@ -70,7 +74,7 @@ def _cut_source(w, tip):
         sources = local & (gross > 0)
         obscured = sources & (gross > loss)
         if obscured.any() and w._slots is not None:
-            _, end, landed = _impacts(w, frame)
+            _, end, landed = _impacts(w, w.index + 1)
             if len(end):
                 near = _near(end[:, :2], xy[obscured])
                 covered = _near(xy[obscured], end[:, :2])
@@ -217,29 +221,100 @@ def _landing(w, frame, height, compaction, cells, values, failures):
 
 def _balanced_slopes(x, y, reach, nearby, change):
     """Connect changed patches within a frame of slope transport. Isolated patches conserve mass."""
-    width = 2 * reach + 1
-    stride = int(y.max() // width) + 3
-    labels, index = np.unique((x // width) * stride + y // width, return_inverse=True)
-    net = np.bincount(index, weights=change)
-    sources = set(index[nearby])
+    return _balanced_patches(x, y, 2 * reach + 1, change, nearby)
+
+
+def _components(labels, stride):
     blocks = dict(zip(labels.tolist(), range(len(labels)), strict=True))
     while blocks:
         _, first = blocks.popitem()
-        stack = [first]
-        total = 0.0
-        connected = False
-        while stack:
-            i = stack.pop()
-            total += net[i]
-            connected |= i in sources
+        group = [first]
+        for i in group:
             for offset in (-stride, 0, stride):
                 for step in (-1, 0, 1):
                     j = blocks.pop(int(labels[i]) + offset + step, None)
                     if j is not None:
-                        stack.append(j)
-        if not connected and abs(total) > 1e-5:
+                        group.append(j)
+        yield group
+
+
+def _balanced_patches(x, y, width, change, nearby=None):
+    stride = int(y.max() // width) + 3
+    labels, index = np.unique((x // width) * stride + y // width, return_inverse=True)
+    net = np.bincount(index, weights=change)
+    sources = set() if nearby is None else set(index[nearby])
+    return all(
+        not sources.isdisjoint(group) or abs(net[group].sum()) <= 1e-5
+        for group in _components(labels, stride)
+    )
+
+
+def _local_balance(w, tip, ids, net, impacts, lip):
+    """Bound each touching group's imbalance by the movement within one push of its bounds."""
+    n = len(w.height)
+    x, y = np.divmod(ids, n)
+    changed = np.abs(net) > 1e-8 / max(1, len(net))
+    if not changed.any():
+        return True
+    height = net / (w.soil.density * w._dx**2)
+    max_push_m = 0.30 + 0.85 / 4
+    width = int(np.ceil(max_push_m / w._dx))
+    if not _balanced_patches(x[changed], y[changed], width, height[changed]):
+        return False
+    active = np.flatnonzero(changed)
+    isolated = np.zeros_like(changed)
+    residual = 0.0
+    if lip is not None:
+        reach = _near(_centres(w, ids), tip[None, :2])
+    for group in _components(x[active] * (n + 2) + y[active], n + 2):
+        cells = active[group]
+        error = abs(height[cells].sum())
+        if error <= 1e-5:
+            if impacts.isdisjoint(cells):
+                isolated[cells] = True
+                residual += error
+            else:
+                changed[cells] = False
+            continue
+        nearby = (x >= x[cells].min() - width) & (x <= x[cells].max() + width)
+        nearby &= (y >= y[cells].min() - width) & (y <= y[cells].max() + width)
+        if lip is not None:
+            if lip in cells:
+                nearby |= reach
+            elif reach[cells].any():
+                nearby[lip] = True
+        nearby[cells] = False
+        if error > 1e-5 + np.abs(height[nearby]).sum():
             return False
-    return True
+    if residual <= 1e-5:
+        changed[isolated] = False
+    return not changed.any() or _balanced_patches(x[changed], y[changed], width, height[changed])
+
+
+def _balanced_transfers(w, tip, exchange, cut, land):
+    """Balance each trial patch after local pickup and landing, including same-frame spills."""
+    ids, net, gross = exchange
+    _, end, landed = _impacts(w, w.index)
+    direct = land - landed.sum()
+    if gross is None:
+        direct -= cut
+    else:
+        net = net + gross
+    if abs(direct) > 1e-8:
+        end = np.vstack((end, tip))
+        landed = np.append(landed, direct)
+    n = len(w.height)
+    impacts = set()
+    lip = None
+    if len(end):
+        ij = np.floor((end[:, :2] + 10) / w._dx).astype(int).clip(0, n - 1)
+        columns = np.concatenate((ids, ij[:, 0] * n + ij[:, 1]))
+        ids, index = np.unique(columns, return_inverse=True)
+        net = np.bincount(index, weights=np.concatenate((net, -landed)))
+        impacts.update(index[-len(end) :])
+        if abs(direct) > 1e-8:
+            lip = index[-1]
+    return _local_balance(w, tip, ids, net, impacts, lip)
 
 
 def _terrain_events(w, failures):
@@ -375,12 +450,16 @@ def _events(w, failures):
         if i:
             prev = tip.copy()
             cut, _, spill, dump = w._frames[i, -12:-8] - w.inventory
+            exchange = _ground_change(w)
             if cut > 1e-8:
-                h, loss = _cut_source(w, prev)
+                h, loss = _cut_source(w, prev, exchange)
             prior_air = w.airborne
             w.index = i
             w._restore(i - 1)
             mj.mj_fwdPosition(w.model, w.data)
+            land = prior_air + spill + dump - w.airborne
+            if not _balanced_transfers(w, prev, exchange, cut, land):
+                failures.append(f"Unbalanced local soil transfer at frame {i}")
             if cut > 1e-8:
                 if loss + 1e-5 < 0.9 * cut:
                     failures.append(f"Cut away from bucket at frame {i}")
@@ -415,12 +494,7 @@ def _events(w, failures):
                     > 0.65 + np.linalg.norm(tip - prev)
                 ):
                     failures.append(f"Release away from bucket at frame {i}")
-            for name, mass in (
-                ("cut", cut),
-                ("spill", spill),
-                ("dump", dump),
-                ("land", prior_air + spill + dump - w.airborne),
-            ):
+            for name, mass in (("cut", cut), ("spill", spill), ("dump", dump), ("land", land)):
                 if mass > 1e-7:
                     events.append((i, name, float(mass)))
         packet = sensors.observe(i, w.data.qpos, w.data.qvel, w.oil["pressure"])
@@ -456,6 +530,8 @@ def _events(w, failures):
     for key, value in result.items():
         if not np.isclose(value, w.summary[key], rtol=1e-7, atol=1e-6):
             failures.append(f"Recorded result disagrees with {key}")
+    if failures and result["complete"]:
+        result.update(complete=False, false_finish=w.claim, timeout=False)
     return dict(events=events, result=result, inspect_wall=inspect, final=w.earthwork())
 
 
@@ -544,6 +620,9 @@ def verify(path, *, lane=0):
         _terrain_events(w, failures)
     flight = _flight(w, failures)
     case = _events(w, failures) if w.job is not None else _reference(w, failures)
+    monitor = w.summary.copy()
+    if failures and "complete" in monitor:
+        monitor["recorded_complete"] = monitor.pop("complete")
     return {
         "sha256": digest,
         "device": device,
@@ -556,7 +635,7 @@ def verify(path, *, lane=0):
         "revision": revision,
         "source_sha256": source,
         "flight": flight,
-        "monitor": w.summary,
+        "monitor": monitor,
         "failures": failures,
         **case,
     }
