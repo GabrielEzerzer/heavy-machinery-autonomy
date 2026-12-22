@@ -43,24 +43,42 @@ def test_unscheduled_driver_preserves_false_finish(trace):
     np.testing.assert_array_equal(start, w.height)
 
 
-@pytest.mark.parametrize("in_flight", [False, True])
-def test_accounted_landing_cannot_connect_disconnected_transfers(trace, in_flight):
+@pytest.mark.parametrize("landing", ["single", "rounded", "spread", "moving", "spill"])
+def test_accounted_landing_cannot_connect_disconnected_transfers(trace, landing):
     from hma.world.verify import _balanced_transfers
 
     w = Dig(replay=trace)
     w.index = 1
-    cells = 100 * len(w.height) + np.array([90, 98, 107])
+    n = len(w.height)
     tip = np.array([0.05, -0.15, 0.0])
-    if in_flight:
+    mass = 0.3 if landing == "rounded" else 0.5
+    if landing in ("moving", "spread"):
         w._packet_offsets = np.array([0, 2, 2])
         w._slots = np.array([0, 1])
-        w._packets = np.array([[*tip, 0.25], [*tip, 0.25]])
-        w._velocity = np.zeros((2, 3))
-    net = np.array([-0.125, 0.03125, 0.125]) * w.soil.density * w._dx**2
-    gross = np.zeros(3)
-    assert not _balanced_transfers(w, tip, (cells, net, gross), 0, 0.5)
-    net[[0, 2]] = 0
-    assert _balanced_transfers(w, tip, (cells, net, gross), 0, 0.5)
+        w._packets = np.array([[*tip, mass / 2]] * 2)
+        speed = 3.2 if landing == "moving" else 0
+        w._velocity = np.array([[0, speed, -3.2]] * 2)
+    if landing == "spread":
+        x, y = np.mgrid[-2:3, -2:3]
+        deposit = ((100 + x) * n + 98 + y).ravel()
+        weights = (3 - np.hypot(x, y)).ravel()
+    elif landing == "spill":
+        deposit = np.array([95, 105]) * n + 98
+        weights = np.ones(2)
+    else:
+        deposit = np.array([100 * n + 98])
+        weights = np.ones(1)
+    unit = w.soil.density * w._dx**2
+    before = np.float32(0.0 if landing == "single" else 0.1)
+    after = (float(before) + mass * weights / weights.sum() / unit).astype(np.float32)
+    cells = np.r_[deposit, 100 * n + 90, 100 * n + 107]
+    net = np.r_[(after.astype(float) - before) * unit, -2.0, 2.0]
+    gross = np.zeros_like(net)
+    assert not _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
+    cells[-1] = 100 * n + 95
+    assert _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
+    net[-2:] = 0
+    assert _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
 
 
 @pytest.mark.parametrize(

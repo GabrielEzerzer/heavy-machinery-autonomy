@@ -224,29 +224,29 @@ def _balanced_slopes(x, y, reach, nearby, change):
     return _balanced_patches(x, y, 2 * reach + 1, change, nearby)
 
 
+def _components(labels, stride):
+    blocks = dict(zip(labels.tolist(), range(len(labels)), strict=True))
+    while blocks:
+        _, first = blocks.popitem()
+        group = [first]
+        for i in group:
+            for offset in (-stride, 0, stride):
+                for step in (-1, 0, 1):
+                    j = blocks.pop(int(labels[i]) + offset + step, None)
+                    if j is not None:
+                        group.append(j)
+        yield group
+
+
 def _balanced_patches(x, y, width, change, nearby=None):
     stride = int(y.max() // width) + 3
     labels, index = np.unique((x // width) * stride + y // width, return_inverse=True)
     net = np.bincount(index, weights=change)
     sources = set() if nearby is None else set(index[nearby])
-    blocks = dict(zip(labels.tolist(), range(len(labels)), strict=True))
-    while blocks:
-        _, first = blocks.popitem()
-        stack = [first]
-        total = 0.0
-        connected = False
-        while stack:
-            i = stack.pop()
-            total += net[i]
-            connected |= i in sources
-            for offset in (-stride, 0, stride):
-                for step in (-1, 0, 1):
-                    j = blocks.pop(int(labels[i]) + offset + step, None)
-                    if j is not None:
-                        stack.append(j)
-        if not connected and abs(total) > 1e-5:
-            return False
-    return True
+    return all(
+        not sources.isdisjoint(group) or abs(net[group].sum()) <= 1e-5
+        for group in _components(labels, stride)
+    )
 
 
 def _balanced_transfers(w, tip, exchange, cut, land):
@@ -261,18 +261,45 @@ def _balanced_transfers(w, tip, exchange, cut, land):
     if abs(direct) > 1e-8:
         end = np.vstack((end, tip))
         landed = np.append(landed, direct)
+    n = len(w.height)
     if len(end):
-        ij = np.floor((end[:, :2] + 10) / w._dx).astype(int).clip(0, len(w.height) - 1)
-        columns = np.concatenate((ids, ij[:, 0] * len(w.height) + ij[:, 1]))
+        ij = np.floor((end[:, :2] + 10) / w._dx).astype(int).clip(0, n - 1)
+        columns = np.concatenate((ids, ij[:, 0] * n + ij[:, 1]))
         ids, index = np.unique(columns, return_inverse=True)
         net = np.bincount(index, weights=np.concatenate((net, -landed)))
     changed = np.abs(net) > 1e-8 / max(1, len(net))
     if not changed.any():
         return True
-    x, y = np.divmod(ids[changed], len(w.height))
+    x, y = np.divmod(ids, n)
+    height = net / (w.soil.density * w._dx**2)
     max_push_m = 0.30 + 0.85 / 4
     width = int(np.ceil(max_push_m / w._dx))
-    return _balanced_patches(x, y, width, net[changed] / (w.soil.density * w._dx**2))
+    if not _balanced_patches(x[changed], y[changed], width, height[changed]):
+        return False
+    if not len(end):
+        return True
+    active = np.flatnonzero(changed)
+    impacts = set(index[-len(end) :])
+    isolated = np.zeros_like(changed)
+    residual = 0.0
+    for group in _components(x[active] * (n + 2) + y[active], n + 2):
+        cells = active[group]
+        error = abs(height[cells].sum())
+        if error > 1e-5:
+            continue
+        if impacts.isdisjoint(cells):
+            isolated[cells] = True
+            residual += error
+        else:
+            changed[cells] = False
+    if residual <= 1e-5:
+        changed[isolated] = False
+    if direct > 1e-8 and changed[index[-1]]:
+        spill = changed & (net > 0) & _near(_centres(w, ids), tip[None, :2])
+        spill[index[-1]] = True
+        if abs(height[spill].sum()) <= 1e-5:
+            changed[spill] = False
+    return not changed.any() or _balanced_patches(x[changed], y[changed], width, height[changed])
 
 
 def _terrain_events(w, failures):

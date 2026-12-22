@@ -59,9 +59,13 @@ Allow movement only within reach of the tracks, bucket, impact spread or a pre-e
 
 The bucket can push soil across the receiving boundary without lifting it, so net delivery can exceed cumulative pickup. A gain near the tracks and an equal loss several metres away near the bucket need evidence of a transfer between them.
 
-For trials, add back pickup at its recorded columns and subtract landings at the projected packet positions. Assign releases that land between samples to the lip, and use the lip for pickup if the recording lacks pickup columns. Sum these contributions per column first so that a fully explained landing cannot connect separate patches.
+For trials, add back pickup at its recorded columns and subtract landings at the projected packet positions. Assign releases that land between samples to the lip, and use the lip for pickup if the recording lacks pickup columns. Sum these contributions per column.
 
-Group the remaining changes into square blocks rounded up to cover the longest sideways push (300 mm plus a quarter of the 850 mm opening). Join blocks that share a side or corner. Each group must balance within 0.00001 m of summed column height, the same allowance as for isolated slopes. This check can miss transfers within a group or between samples. If a check fails, replay withholds completion and reports the original flag as `monitor.recorded_complete`.
+Group the changes into square blocks rounded up to cover the longest sideways push (300 mm plus a quarter of the 850 mm opening). Join blocks that share a side or corner. Each group must balance within 0.00001 m of summed column height, the same allowance as for isolated slopes.
+
+A landing can spread over many columns. In a frame with landings, check the blocks again without deposits that already balance. First join individual changed columns that share a side or corner. Set aside each group containing a projected landing if it balances within the same allowance. Set aside the other balanced groups only if their absolute errors together fit that allowance. For a spill between samples also set aside the lip adjustment and remaining gains within 0.85 m when they balance together.
+
+A change touching the deposit can still be indistinguishable from local redistribution. The trace cannot resolve individual movements within a connected group or between samples. If a check fails, replay withholds completion and reports the original flag as `monitor.recorded_complete`.
 
 Recorded hydraulic, work, resistance and tilt extrema must cover the samples retained at decision times. Older recordings lack velocities and retain only a partial three-frame check.
 
