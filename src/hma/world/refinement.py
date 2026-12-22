@@ -1,6 +1,8 @@
 """Prescribed lateral sweeps on a four-metre patch. Run with python -m hma.world.refinement."""
 
 import json
+import sys
+from contextlib import redirect_stdout
 
 import numpy as np
 import warp as wp
@@ -220,6 +222,7 @@ def qualify(hz=256):
         ("wall", (0, 0), 0),
         ("translated", (0.017, -0.009), 0),
         ("rotated", (0.017, -0.009), 30),
+        ("diagonal", (0.006, 0.018), 45),
     ):
         for dx in reversed(_GRIDS):
             args = dict(offset=offset, yaw=yaw, hz=hz)
@@ -237,5 +240,6 @@ def qualify(hz=256):
 
 
 if __name__ == "__main__":
-    wp.config.quiet = True
-    print(json.dumps(qualify(), allow_nan=False, indent=2))
+    with redirect_stdout(sys.stderr):
+        report = qualify()
+    print(json.dumps(report, allow_nan=False, indent=2))

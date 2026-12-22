@@ -367,7 +367,7 @@ def _reset(mask: wp.array(dtype=wp.bool), stored: wp.array2d(dtype=float)):
 
 class Shell:
     def __init__(self, model, count, dx, dt, device, soil=SAND):
-        points, areas = _samples(model, min(dx, _YIELD_DEPTH) * 0.5)
+        points, areas = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
         self.partial = wp.empty((count, 256), dtype=wp.spatial_vector, device=device)
