@@ -293,6 +293,61 @@ def test_lane_trace_isolation(tmp_path):
         assert report["result"]["target_m3"] == r["target_m3"]
 
 
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize(
+    "error, status, channel",
+    [(RuntimeError, "failed", "failures"), (ValueError, "incomplete", "missing")],
+)
+def test_resume_preserves_failed_attempt(tmp_path, monkeypatch, partial, error, status, channel):
+    from hma.world import qualify
+
+    calls = []
+
+    def measure(path, *args):
+        calls.append(path)
+        if partial:
+            with path.open("xb") as f:
+                np.savez(f, actions=[1])
+        raise error("Trial at decision 1 - injected failure")
+
+    monkeypatch.setattr(qualify, "_cases", lambda profile: [("interrupted", 0.1, 256)])
+    monkeypatch.setattr(qualify, "_measure", measure)
+    args = (tmp_path, "smoke", "cpu", 83)
+    first = qualify.qualify(*args)
+    assert first["status"] == status and not first["cases"]
+    assert "Trial at decision 1 - injected failure" in first[channel][0]
+    evidence = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    assert calls[0].exists() == partial and not calls[0].with_suffix(".json").exists()
+    assert qualify.qualify(*args) == first
+    assert "different run" in qualify.qualify(*args[:3], 84)["missing"][0]
+    assert len(calls) == 1
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == evidence
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_resume_after_interruption(tmp_path, monkeypatch, partial):
+    from hma.world import qualify
+
+    def measure(path, *args):
+        if partial:
+            path.write_bytes(b"partial")
+        snapshot = tmp_path / "abrupt"
+        snapshot.mkdir()
+        for item in path.parent.iterdir():
+            (snapshot / item.name).write_bytes(item.read_bytes())
+        raise KeyboardInterrupt("cancelled")
+
+    monkeypatch.setattr(qualify, "_cases", lambda profile: [("reference", 0.1, 256)])
+    monkeypatch.setattr(qualify, "_measure", measure)
+    with pytest.raises(KeyboardInterrupt):
+        qualify.qualify(tmp_path / "cancelled", "smoke", "cpu", 83)
+    monkeypatch.setattr(qualify, "_measure", lambda *args: pytest.fail("retried interrupted case"))
+    for folder, reason in [("cancelled", "KeyboardInterrupt cancelled"), ("abrupt", "no cause")]:
+        resumed = qualify.qualify(tmp_path / folder, "smoke", "cpu", 83)
+        assert resumed["status"] == "incomplete" and not resumed["cases"]
+        assert reason in resumed["missing"][0] and not resumed["failures"]
+
+
 def test_resume_requires_unchanged_source_settings_result_and_evidence(trace, tmp_path):
     from hma.world.qualify import _asset_hash, _checkpoint, _receipt_hash
     from hma.world.recording import provenance
@@ -389,6 +444,7 @@ def test_campaign_checks_every_machine(trace, tmp_path, monkeypatch, mismatch):
         assert report["status"] == "incomplete"
         assert "5.npz uses a different machine" in report["missing"][0]
         assert not list(tmp_path.glob("*.json"))
+        assert qualify.qualify(tmp_path, "campaign", "cpu", 83) == report
     else:
         assert report["status"] == "passed"
         assert qualify.qualify(tmp_path, "campaign", "cpu", 83) == report
