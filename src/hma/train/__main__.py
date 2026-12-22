@@ -12,14 +12,13 @@ import math
 import pickle
 import shutil
 import time
-from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
 from hma.train.evaluate import config_settings, on_calibrated_base, read_config
 from hma.train.scene import SNAPSHOT_VERSION
-from hma.train.task import RUNGS, Settings, TurnSettings, dev_seeds, held_out_seeds
+from hma.train.task import RUNGS, Settings, dev_seeds, held_out_seeds
 from hma.train.turn import TASKS
 
 REPO = Path(__file__).resolve().parents[3]
@@ -403,9 +402,8 @@ def score(args) -> None:
             rows += run(args.rung, config["mode"], seeds, args.machines, args.procs,
                         str(checkpoint), config_settings(config, task), task, held)
         elif args.calibrated_base:
-            settings = Settings() if task == "prop" else TurnSettings()
             rows += run(args.rung, "residual", seeds, args.machines, args.procs, None,
-                        replace(settings, calibrated_base=True), task, held)
+                        TASKS[task].settings_type(calibrated_base=True), task, held)
         if prints is not None and fingerprint(checkpoint) != prints:
             raise SystemExit("the checkpoint changed while it was being scored; score it again")
         note = held_out_note(seeds, config, prints) if held else ""
