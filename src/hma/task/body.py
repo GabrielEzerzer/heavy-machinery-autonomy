@@ -87,38 +87,23 @@ def _poses(x: float, y: float, z: float) -> list[np.ndarray]:
     return [q for q in found if q is not None]
 
 
+def _corners(model: mujoco.MjModel, data: mujoco.MjData, g: int) -> np.ndarray:
+    rot = data.geom_xmat[g].reshape(3, 3)
+    if model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH:
+        mesh = model.geom_dataid[g]
+        start, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+        return data.geom_xpos[g] + model.mesh_vert[start:start + count] @ rot.T
+    centre, half = model.geom_aabb[g][:3], model.geom_aabb[g][3:]
+    signs = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+    return np.array([data.geom_xpos[g] + rot @ (centre + s * half) for s in signs])
+
+
 @dataclass
 class MachineBody:
     _model: mujoco.MjModel | None = field(default=None, repr=False)
     _data: mujoco.MjData | None = field(default=None, repr=False)
     _radius: float | None = field(default=None, repr=False)
     _reach: dict[float, float] = field(default_factory=dict, repr=False)
-
-    def _load(self) -> tuple[mujoco.MjModel, mujoco.MjData]:
-        if self._model is None:
-            self._model = load_scene(1, weld=True)
-            self._data = mujoco.MjData(self._model)
-        return self._model, self._data
-
-    def _home(self) -> tuple[mujoco.MjModel, mujoco.MjData, str]:
-        model, data = self._load()
-        prefix = machine_prefix(0)
-        data.qpos[:] = model.qpos0
-        for name in JOINT_NAMES:
-            data.qpos[model.joint(prefix + name).qposadr[0]] = 0.0
-        mujoco.mj_kinematics(model, data)
-        return model, data, prefix
-
-    def _corners(self, g: int) -> list[np.ndarray]:
-        model, data = self._load()
-        rot = data.geom_xmat[g].reshape(3, 3)
-        if model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH:
-            mesh = model.geom_dataid[g]
-            start, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
-            return list(data.geom_xpos[g] + model.mesh_vert[start:start + count] @ rot.T)
-        centre, half = model.geom_aabb[g][:3], model.geom_aabb[g][3:]
-        signs = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
-        return [data.geom_xpos[g] + rot @ (centre + s * half) for s in signs]
 
     def lift_capacity(self, radius_m: float, height_m: float) -> Capacity | None:
         return model_capacity(radius_m, height_m)
@@ -137,12 +122,21 @@ class MachineBody:
 
     def plan_radius(self) -> float:
         if self._radius is None:
-            model, data, prefix = self._home()
+            if self._model is None:
+                self._model = load_scene(1, weld=True)
+                self._data = mujoco.MjData(self._model)
+            model, data = self._model, self._data
+            prefix = machine_prefix(0)
+            data.qpos[:] = model.qpos0
+            for name in JOINT_NAMES:
+                data.qpos[model.joint(prefix + name).qposadr[0]] = 0.0
+            mujoco.mj_kinematics(model, data)
             bodies = {model.body(prefix + "base").id, model.body(prefix + "upper").id}
             radius = 0.0
             for g in range(model.ngeom):
                 if model.geom_bodyid[g] in bodies:
-                    radius = max(radius, *(math.hypot(c[0], c[1]) for c in self._corners(g)))
+                    x, y, _ = _corners(model, data, g).T
+                    radius = max(radius, *map(math.hypot, x, y))
             self._radius = radius
         return self._radius
 
