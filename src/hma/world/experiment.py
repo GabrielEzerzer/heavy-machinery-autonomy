@@ -9,6 +9,7 @@ from time import perf_counter
 
 import numpy as np
 
+from hma.world import scoring
 from hma.world.dig import FPS, schedule
 from hma.world.material import SOILS
 from hma.world.scenario import Scenario
@@ -129,10 +130,11 @@ def main():
         ):
             parser.error("Replay takes the configuration and commands from the archive")
         try:
-            (config, jobs, actions, claimed), trace_device = _read_inputs(args.inputs)
+            archive = _read_inputs(args.inputs)
+            config, jobs, actions, claimed = archive.inputs
         except ValueError as error:
             parser.exit(1, f"{error}\n")
-        compare = trace_device == args.device
+        compare = archive.trace_device == args.device
     else:
         if args.inputs.exists():
             parser.error("Choose an unused archive path")
@@ -160,7 +162,10 @@ def main():
                 env, jobs, actions, claimed=claimed, learn=args.learn, record=args.record or compare
             )
             if args.replay:
+                report["original_attempt"] = archive.original_attempt
                 report["trace_compared"] = compare
+                report["results_source"] = "command_rerun"
+                report["scoring"] = scoring.comparison(archive.recorded_rule, env._scoring)
             if compare:
                 report["first_different_channel"] = _compare_trace(args.inputs, env)
         finally:

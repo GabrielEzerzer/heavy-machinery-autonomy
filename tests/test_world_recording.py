@@ -424,6 +424,9 @@ def test_campaign_checks_every_machine(trace, tmp_path, monkeypatch, mismatch):
         }
     config = json.loads(inputs["config"].item())
     del config["input_sha256"]
+    config["trace"] = False
+    signature = _binding(config, inputs["actions"], inputs["claims"])
+    inputs["config"] = json.dumps(dict(config, input_sha256=signature))
     config["expected_model"] = "0" * 64
     config["input_sha256"] = _binding(config, inputs["actions"], inputs["claims"])
 

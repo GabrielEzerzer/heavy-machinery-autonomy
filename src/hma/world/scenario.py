@@ -80,12 +80,7 @@ class Scenario:
             "side_offset_m": float(BOOM_PIVOT[1]),
             "bank_slope": 0.4,
             "receive_above_y_m": 2.0,
-            "volume_tolerance": scoring.VOLUME_TOLERANCE,
-            "max_off_target": scoring.MAX_OFF_TARGET,
-            "min_delivery": scoring.MIN_DELIVERY,
-            "grade_tolerance_m": scoring.GRADE_TOLERANCE,
-            "min_cut_fraction": scoring.MIN_CUT_FRACTION,
-            "edge_tolerance_m": scoring.EDGE_TOLERANCE,
+            **scoring.job_limits(),
         }
 
     def _grade(self, dx):

@@ -1,5 +1,7 @@
 """Privileged trench evaluation on an initially uncompacted bed. Keep out of observations."""
 
+import sys
+
 import numpy as np
 
 VOLUME_TOLERANCE = 0.05
@@ -8,6 +10,69 @@ MIN_DELIVERY = 0.95
 GRADE_TOLERANCE = 0.05
 MIN_CUT_FRACTION = 0.75
 EDGE_TOLERANCE = 0.002
+EMPTY_KG = 0
+MAX_CONTACT_M = 0.05
+RULE_ID = "trench-v1"
+
+
+def job_limits():
+    return {
+        "volume_tolerance": VOLUME_TOLERANCE,
+        "max_off_target": MAX_OFF_TARGET,
+        "min_delivery": MIN_DELIVERY,
+        "grade_tolerance_m": GRADE_TOLERANCE,
+        "min_cut_fraction": MIN_CUT_FRACTION,
+        "edge_tolerance_m": EDGE_TOLERANCE,
+    }
+
+
+def rule():
+    """Snapshot the trial completion rule. Change the ID when its logic changes."""
+    return {
+        "id": RULE_ID,
+        "limits": {
+            **job_limits(),
+            "required_carried_kg": EMPTY_KG,
+            "required_airborne_kg": EMPTY_KG,
+            "max_contact_m": MAX_CONTACT_M,
+        },
+        "units": {
+            "volume_tolerance": "fraction of requested volume",
+            "max_off_target": "fraction of requested volume",
+            "min_delivery": "fraction of requested mass",
+            "grade_tolerance_m": "m",
+            "min_cut_fraction": "fraction of requested depth",
+            "edge_tolerance_m": "m",
+            "required_carried_kg": "kg",
+            "required_airborne_kg": "kg",
+            "max_contact_m": "m",
+        },
+    }
+
+
+def validate_rule(recorded):
+    if (
+        not isinstance(recorded, dict)
+        or recorded.keys() != {"id", "limits", "units"}
+        or not isinstance(recorded["id"], str)
+        or not recorded["id"].strip()
+        or not isinstance(recorded["limits"], dict)
+        or not isinstance(recorded["units"], dict)
+        or not recorded["limits"]
+        or recorded["limits"].keys() != recorded["units"].keys()
+        or (recorded["id"] == RULE_ID and recorded["limits"].keys() != rule()["limits"].keys())
+        or any(
+            type(v) not in (int, float) or not abs(v) <= sys.float_info.max
+            for v in recorded["limits"].values()
+        )
+        or any(not isinstance(u, str) or not u.strip() for u in recorded["units"].values())
+    ):
+        raise ValueError("Invalid recorded scoring rule")
+
+
+def comparison(recorded, current):
+    status = "unknown" if recorded is None else "same" if recorded == current else "different"
+    return dict(recorded=recorded, current=current, comparison=status)
 
 
 def _finite(value, shape):
@@ -91,7 +156,7 @@ def score(
         and delivered >= MIN_DELIVERY * requested * density
         and max(grade_error, excess) <= GRADE_TOLERANCE
         and np.all(remaining <= np.maximum(EDGE_TOLERANCE, (1 - MIN_CUT_FRACTION) * depth))
-        and held == airborne == 0
+        and held == airborne == EMPTY_KG
     )
     metrics = dict(
         target_m3=requested,

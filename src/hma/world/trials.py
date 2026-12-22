@@ -4,12 +4,14 @@ import hashlib
 import json
 import re
 from pathlib import Path
+from typing import NamedTuple
 from zipfile import BadZipFile
 
 import mujoco as mj
 import numpy as np
 
 from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
+from hma.world import scoring
 from hma.world.articulation import articulated_model, sync
 from hma.world.cycle import _signature
 from hma.world.dig import FPS, Dig
@@ -46,10 +48,12 @@ def _binding(config, actions, claims):
     return digest.hexdigest()
 
 
-def _has_trace(data, count, steps):
+def _has_trace(data, count, steps, declared):
     channels = {key for key in data.files if re.match(r"w\d+_", key)}
-    if not channels and "signals" not in data:
+    if declared is not True and not channels and "signals" not in data:
         return False
+    if declared is False:
+        raise ValueError("Unexpected state evidence in command archive")
     fields = {
         "frames",
         "oil",
@@ -62,7 +66,7 @@ def _has_trace(data, count, steps):
         "packet_velocity",
         "summary",
     }
-    if any("_cut_" in key for key in channels):
+    if declared or any("_cut_" in key for key in channels):
         fields.update(("cut_offsets", "cut_cells", "cut_kg"))
     expected = {f"w{i}_{field}" for i in range(count) for field in fields}
     missing = (expected | {"signals"}).difference(data.files)
@@ -75,24 +79,59 @@ def _has_trace(data, count, steps):
     return True
 
 
+def _read_attempt(config, schema, has_trace):
+    if schema < 3:
+        return dict(scope="batch", status="unknown", reason=None)
+    attempt = config.pop("original_attempt")
+    if (
+        not isinstance(attempt, dict)
+        or attempt.keys() != {"scope", "status", "reason"}
+        or attempt["scope"] != "batch"
+        or attempt["status"] not in ("scored", "stopped", "failed")
+        or (has_trace and attempt["status"] != "scored")
+        or (attempt["status"] == "scored" and attempt["reason"] is not None)
+        or (attempt["status"] == "failed" and not attempt["reason"])
+        or (attempt["reason"] is not None and not isinstance(attempt["reason"], str))
+    ):
+        raise ValueError("Invalid original trial attempt")
+    return attempt
+
+
+class _Archive(NamedTuple):
+    inputs: tuple
+    trace_device: str | None
+    recorded_rule: dict | None
+    original_attempt: dict
+
+
 def _read_inputs(path):
     try:
         with np.load(path, allow_pickle=False) as data:
             if len(set(data.files)) != len(data.files):
                 raise ValueError("Duplicate trial archive entries")
             config = json.loads(data["config"].item())
-            if config["schema"] == 2:
+            recorded_rule = None
+            schema = config["schema"]
+            if type(schema) is not int or schema not in (1, 2, 3):
+                raise ValueError("Unknown input format")
+            declared = None
+            if schema >= 2:
                 signature = config.pop("input_sha256")
                 if signature != _binding(config, data["actions"], data["claims"]):
                     raise ValueError("Invalid trial inputs or changed site")
-            schema = config.pop("schema")
-            if schema not in (1, 2):
-                raise ValueError("Unknown input format")
+            if schema == 3:
+                declared = config.pop("trace")
+                if type(declared) is not bool:
+                    raise ValueError("Invalid trial trace flag")
+                recorded_rule = config.pop("scoring")
+                scoring.validate_rule(recorded_rule)
+            del config["schema"]
             jobs = [Scenario(**params) for params in config.pop("jobs")]
             digest = config.pop("site_sha256")
             actions, claims = data["actions"], data["claims"]
-            has_trace = _has_trace(data, len(jobs), len(actions))
-            device, *_ = read_provenance(data, required=schema == 2 or has_trace)
+            has_trace = _has_trace(data, len(jobs), len(actions), declared)
+            attempt = _read_attempt(config, schema, has_trace)
+            device, *_ = read_provenance(data, required=schema >= 2 or has_trace)
             if "soil" in data:
                 soil = json.loads(data["soil"].item())
                 if (
@@ -101,9 +140,9 @@ def _read_inputs(path):
                     or any(isinstance(value, bool) for value in soil.values())
                 ):
                     raise ValueError("Invalid recorded soil or changed site")
-            elif schema == 2 or has_trace:
+            elif schema >= 2 or has_trace:
                 raise ValueError("Missing recorded soil")
-            if schema == 2 or has_trace or "issued" in data:
+            if schema >= 2 or has_trace or "issued" in data:
                 raw = data["issued"]
                 if (
                     raw.shape != actions.shape
@@ -136,13 +175,14 @@ def _read_inputs(path):
     ):
         raise ValueError("Invalid trial inputs or changed site")
     config.update(count=len(jobs), material=jobs[0].material)
-    return (config, jobs, actions, claims), device if has_trace else None
+    return _Archive(
+        (config, jobs, actions, claims), device if has_trace else None, recorded_rule, attempt
+    )
 
 
 def read_inputs(path):
     """Load model inputs only. Recompute the score by running the actions again."""
-    inputs, _ = _read_inputs(path)
-    return inputs
+    return _read_inputs(path).inputs
 
 
 def _check(reading):
@@ -206,12 +246,25 @@ class Trials:
         self._engine.monitor.audit = Audit(self._terrain)
         self._screen = self._terrain.screen
 
-    def close(self):
+    def close(self, *, reason=None):
+        """Stop the batch, optionally recording why the caller stopped before scoring."""
+        if self._active and reason is not None:
+            self._attempt["reason"] = str(reason)
         self._active = False
         self._engine.record_cuts(False)
         if self._camera is not None:
             self._camera.close()
             self._camera = None
+
+    def _simulate(self, operation, *args):
+        try:
+            return operation(*args)
+        except (KeyboardInterrupt, SystemExit) as error:
+            self._attempt["reason"] = f"Interrupted by {type(error).__name__} {error}".rstrip()
+            raise
+        except Exception as error:
+            self._attempt.update(status="failed", reason=str(error) or type(error).__name__)
+            raise
 
     def reset(self, jobs, *, record=False):
         jobs = tuple(jobs)
@@ -223,8 +276,13 @@ class Trials:
         self._jobs = jobs
         self._actions, self._issued, self._signals = [], [], []
         self._results = None
+        self._scoring = scoring.rule()
         self._claims = np.zeros(self.count, bool)
         self.tick = 0
+        self._attempt = dict(scope="batch", status="stopped", reason=None)
+        return self._simulate(self._reset, jobs, record)
+
+    def _reset(self, jobs, record):
         self._engine.reset()
         self._peaks = np.zeros((self.count, 2))
         self._peak_ticks = np.zeros((self.count, 2), dtype=int)
@@ -308,6 +366,9 @@ class Trials:
         self._active = False
         self._issued.append(a.copy())
         self._actions.append(np.clip(a, _MIN, _MAX))
+        return self._simulate(self._step)
+
+    def _step(self):
         commands = np.repeat(self._actions[-1][None], self.hz // FPS, axis=0)
         if self.device == "cpu":
             self._cpu._cpu(commands[:, 0])
@@ -335,6 +396,9 @@ class Trials:
         if claims.shape != (self.count,) or claims.dtype != bool or np.ma.is_masked(claims):
             raise ValueError("Expected one boolean finish claim per world")
         self._claims = np.array(claims)
+        return self._simulate(self._finish)
+
+    def _finish(self):
         self.close()
         summary = self._engine.monitor.read()
         if (abs(summary["residual_j"]) > 0.02 * summary["shaft_j"] + 1e-6).any():
@@ -345,6 +409,7 @@ class Trials:
         if not np.allclose(t.tool.particles.numpy()[:, :, 3].sum(axis=1), air, rtol=0, atol=1e-6):
             raise RuntimeError("Airborne inventory mismatch")
         results = []
+        self._scoring = scoring.rule()
         for i, job in enumerate(self._jobs):
             row = score(
                 job.bed(self.dx),
@@ -360,16 +425,17 @@ class Trials:
             row.update({name: values[i].item() for name, values in summary.items()})
             row["runner_nearest_m"], row["steel_depth_m"] = self._peaks[i].tolist()
             row["runner_tick"], row["steel_tick"] = self._peak_ticks[i].tolist()
-            row["inspect_contact"] = bool(self._peaks[i].max() > 0.05)
+            row["inspect_contact"] = bool(self._peaks[i].max() > scoring.MAX_CONTACT_M)
             row["complete"] = row["complete"] and not row["inspect_contact"]
             row["time_s"] = self.tick / FPS
-            row["claimed"] = bool(claims[i])
-            row["false_finish"] = bool(claims[i] and not row["complete"])
+            row["claimed"] = bool(self._claims[i])
+            row["false_finish"] = bool(self._claims[i] and not row["complete"])
             row["timeout"] = (
                 self.tick == self.horizon and not row["complete"] and not row["claimed"]
             )
             results.append(row)
         self._results = [row.copy() for row in results]
+        self._attempt["status"] = "scored"
         return results
 
     def save_inputs(self, path):
@@ -377,7 +443,10 @@ class Trials:
         if not self._jobs:
             raise RuntimeError("Reset before saving inputs")
         config = dict(
-            schema=2,
+            schema=3,
+            trace=self._results is not None and bool(self._traces),
+            scoring=self._scoring,
+            original_attempt=self._attempt,
             expected_model=self._signature,
             jobs=[vars(j) for j in self._jobs],
             dx=self.dx,
@@ -390,7 +459,7 @@ class Trials:
         actions = np.asarray(self._actions, dtype=float).reshape(-1, self.count, 6)
         config["input_sha256"] = _binding(config, actions, self._claims)
         evidence = {}
-        if self._traces and self._results is not None:
+        if config["trace"]:
             for i, trace in enumerate(self._traces):
                 for key, value in trace.arrays(self._results[i]).items():
                     evidence[f"w{i}_{key}"] = value
