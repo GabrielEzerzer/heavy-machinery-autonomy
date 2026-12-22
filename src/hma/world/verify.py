@@ -263,9 +263,10 @@ def _balanced_transfers(w, tip, exchange, cut, land):
         landed = np.append(landed, direct)
     if len(end):
         ij = np.floor((end[:, :2] + 10) / w._dx).astype(int).clip(0, len(w.height) - 1)
-        ids = np.concatenate((ids, ij[:, 0] * len(w.height) + ij[:, 1]))
-        net = np.concatenate((net, -landed))
-    changed = net != 0
+        columns = np.concatenate((ids, ij[:, 0] * len(w.height) + ij[:, 1]))
+        ids, index = np.unique(columns, return_inverse=True)
+        net = np.bincount(index, weights=np.concatenate((net, -landed)))
+    changed = np.abs(net) > 1e-8 / max(1, len(net))
     if not changed.any():
         return True
     x, y = np.divmod(ids[changed], len(w.height))

@@ -43,6 +43,26 @@ def test_unscheduled_driver_preserves_false_finish(trace):
     np.testing.assert_array_equal(start, w.height)
 
 
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_accounted_landing_cannot_connect_disconnected_transfers(trace, in_flight):
+    from hma.world.verify import _balanced_transfers
+
+    w = Dig(replay=trace)
+    w.index = 1
+    cells = 100 * len(w.height) + np.array([90, 98, 107])
+    tip = np.array([0.05, -0.15, 0.0])
+    if in_flight:
+        w._packet_offsets = np.array([0, 2, 2])
+        w._slots = np.array([0, 1])
+        w._packets = np.array([[*tip, 0.25], [*tip, 0.25]])
+        w._velocity = np.zeros((2, 3))
+    net = np.array([-0.125, 0.03125, 0.125]) * w.soil.density * w._dx**2
+    gross = np.zeros(3)
+    assert not _balanced_transfers(w, tip, (cells, net, gross), 0, 0.5)
+    net[[0, 2]] = 0
+    assert _balanced_transfers(w, tip, (cells, net, gross), 0, 0.5)
+
+
 @pytest.mark.parametrize(
     "source, extra_kg, error",
     [

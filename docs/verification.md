@@ -55,11 +55,13 @@ For both drivers the runner collapses the fullest airborne frame in memory while
 
 A packet can land in the same cell the bucket cuts during that interval. Full recordings store the mass actually cut from each affected column, including cells with zero net change. Add that mass back to the signed, compaction-corrected change in the same column before summing positive gains. For example, a 1 kg deposit followed by 1.5 kg of cutting leaves a 0.5 kg loss and accounts for 1 kg of landing. A cut elsewhere cannot supply that evidence. For older recordings only the net change is available. Re-record an ambiguous overlap before qualifying it.
 
-Allow movement only within reach of the tracks, bucket, impact spread or a pre-existing slope that could relax in one frame. For slope movement outside those sources, require the surface to stay within the previous neighbourhood’s height range.
+Allow movement only within reach of the tracks, bucket, impact spread or a pre-existing slope that could relax in one frame. For slope movement outside those sources, require the surface to stay within the previous neighbourhood’s height range. Groups of changed patches isolated from all sources must conserve mass separately.
 
 The bucket can push soil across the receiving boundary without lifting it, so net delivery can exceed cumulative pickup. A gain near the tracks and an equal loss several metres away near the bucket need evidence of a transfer between them.
 
-For trials, add back pickup at its recorded columns and subtract landings at the projected packet positions. Assign releases that land between samples to the lip, and use the lip for pickup if the recording lacks pickup columns. Group nonzero balances into square blocks rounded up to cover the longest sideways push (300 mm plus a quarter of the 850 mm opening). Join blocks that share a side or corner. Each group must balance within 0.00001 m of summed column height, the same allowance as for isolated slopes. This check can miss transfers within a group or between samples. If a check fails, replay withholds completion and reports the original flag as `monitor.recorded_complete`.
+For trials, add back pickup at its recorded columns and subtract landings at the projected packet positions. Assign releases that land between samples to the lip, and use the lip for pickup if the recording lacks pickup columns. Sum these contributions per column first so that a fully explained landing cannot connect separate patches.
+
+Group the remaining changes into square blocks rounded up to cover the longest sideways push (300 mm plus a quarter of the 850 mm opening). Join blocks that share a side or corner. Each group must balance within 0.00001 m of summed column height, the same allowance as for isolated slopes. This check can miss transfers within a group or between samples. If a check fails, replay withholds completion and reports the original flag as `monitor.recorded_complete`.
 
 Recorded hydraulic, work, resistance and tilt extrema must cover the samples retained at decision times. Older recordings lack velocities and retain only a partial three-frame check.
 
