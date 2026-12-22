@@ -1,6 +1,7 @@
 """A loaded drive, stop, raise, swing and lower on a rigid pad."""
 
 import hashlib
+import warnings
 from importlib.metadata import version
 from pathlib import Path
 from zipfile import BadZipFile
@@ -12,8 +13,9 @@ from hma.world.articulation import articulated_model, joint_torques, sync
 from hma.world.clearance import Clearance
 from hma.world.drive import drive_torques
 from hma.world.excavator import POSES
-from hma.world.hydraulic import RATED, Circuit, validate
+from hma.world.hydraulic import COMPLIANCE, RATED, Circuit, validate
 from hma.world.physics import _STATE, _Cuda
+from hma.world.transmission import volume
 
 PAYLOAD_KG = 250
 NEAR_LIFT_KG = 2600
@@ -44,6 +46,47 @@ def _signature(model):
     buffer = np.empty(mj.mj_sizeModel(model), dtype=np.uint8)
     mj.mj_saveModel(model, buffer=buffer)
     return hashlib.sha256(buffer).hexdigest()
+
+
+def _validate_balance(model, frames, oil):
+    if any(np.any(oil[k][0]) for k in oil.dtype.names if k not in ("pressure", "stored")):
+        raise ValueError("Invalid hydraulic recording at reset")
+    if np.any(oil["volume_error"] < 0) or oil["volume_error"].sum() > 1e-6:
+        raise ValueError("Invalid hydraulic recording volume error")
+
+    dt = model.opt.timestep
+    displacement = np.diff(frames[:, 7 : model.nq], axis=0)
+    work = (frames[1:, -model.nu :] * displacement).sum(axis=1)
+    stored = (0.5 * COMPLIANCE * oil["pressure"] ** 2).sum(axis=(1, 2))
+    net = (oil["shaft"][1:] - oil["loss"][1:]) * dt
+    residual = net - work - np.diff(stored)
+    for name, start, expected in (
+        ("stored", 0, stored),
+        ("work", 1, work),
+        ("residual", 1, residual),
+    ):
+        matches = np.isclose(oil[name][start:], expected, rtol=0, atol=1e-10)
+        if not matches.all():
+            tick = start + np.argmin(matches)
+            raise ValueError(f"Invalid hydraulic recording {name} at tick {tick}")
+
+    s = oil[1:]
+    flow = s["flow"] - s["bypass"] + s["makeup"] - s["return_flow"] - s["relief"]
+    swept = np.diff([volume(q) for q in frames[:, : model.nq]], axis=0)
+    compression = COMPLIANCE * np.diff(oil["pressure"], axis=0)
+    if np.abs(flow * dt - swept - compression).sum() > 1e-6:
+        raise ValueError("Invalid hydraulic recording chamber volume balance")
+
+    shaft = s["shaft"].sum() * dt
+    if abs(residual.sum()) > 0.02 * shaft:
+        worst = np.argmax(abs(residual))
+        warnings.warn(
+            f"Hydraulic energy discrepancy exceeds 2% of shaft input "
+            f"({residual.sum():.3f} J over {shaft:.3f} J). "
+            f"Largest interval error {residual[worst]:.3f} J at tick {worst + 1}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 class Cycle:
@@ -118,6 +161,7 @@ class Cycle:
                 raise ValueError("Recording uses a different compiled model")
             if hydraulic:
                 validate(self.oil_trace, self.priority, self.power, len(self.trace))
+                _validate_balance(self.model, self.trace, self.oil_trace)
                 if type(self.combined) is not bool or (
                     self.combined and self.payload != PAYLOAD_KG
                 ):

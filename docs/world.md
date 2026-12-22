@@ -243,7 +243,11 @@ The ordinary CPU run at 256 Hz used 98.9 kJ of shaft energy. On a 10° rigid gra
 
 ### Reading a recording
 
-Hydraulic recordings extend the rigid cycle archive below. The extra fields are `combined`, `power` in watts, the port `priority` mask and `oil`, one structured sample per frame. Ports run in swing, boom, arm, bucket, left and right order. The first face expands with cylinder extension or positive motor rotation. Pressures and valve commands are gauge Pa, flows are m³/s (subtract bypass from pump flow for inlet delivery), shaft and loss are W, stored energy, interval work and residual are J, and volume error is m³. Each command and flow belongs to the interval ending at the recorded state. Replay restores samples directly. To run the same pressure requests through physics again, pass each saved `command` after the initial frame to `Cycle.drive(None, None, None, valves=command)` on a fresh matching hydraulic cycle.
+Hydraulic recordings extend the rigid cycle archive below. The extra fields are `combined`, `power` in watts, the port `priority` mask and `oil`, one structured sample per frame. Ports run in swing, boom, arm, bucket, left and right order. The first face expands with cylinder extension or positive motor rotation. Pressures and valve commands are gauge Pa, flows are m³/s (subtract bypass from pump flow for inlet delivery), shaft and loss are W, stored energy, interval work and residual are J, and volume error is m³. Each command and flow belongs to the interval ending at the recorded state. Replay restores samples directly.
+
+Before playback the [rigid cycle reader](../src/hma/world/cycle.py) reconstructs work from torque and joint travel, stored energy from port pressures and the energy residual from the shaft, losses, work and change in storage. It rejects inconsistent records and checks the 1 mL cumulative limit against both recorded volume errors and the balance of net port flow, motion and compression. If the records agree but the cycle residual exceeds 2% of shaft input, replay warns and identifies the worst interval. Keep the failing run for inspection. The 32 Hz excavation archive lacks the intervening samples for this calculation.
+
+To run the same pressure requests through physics again, pass each saved `command` after the initial frame to `Cycle.drive(None, None, None, valves=command)` on a fresh matching hydraulic cycle.
 
 ## Drive and swing with independent motors
 
