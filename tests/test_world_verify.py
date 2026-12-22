@@ -458,3 +458,39 @@ def test_pile_must_form_near_landing(recording, world):
     failures = []
     checks._terrain_events(_load(world, data), failures)
     assert [_kind(f) for f in failures] == ["Landing away from deposit"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "shaft_j",
+        "positive_work_j",
+        "peak_resistance_n",
+        "peak_tilt_rad",
+        "max_pressure_pa",
+        "max_power_w",
+    ],
+)
+def test_summary_cannot_undercut_recorded_samples(world, recording, monkeypatch, key):
+    w = _load(world, recording.data)
+    monkeypatch.setitem(w.summary, key, 0)
+    if key == "shaft_j":
+        monkeypatch.setitem(w.summary, "residual_j", 0.0)
+    errors = []
+    checks._measurements(w, errors)
+    assert errors == [f"Recorded {key} below observed samples"]
+
+
+def test_independent_slopes_cannot_trade_material():
+    x = np.array([8, 10, 90, 91, 92])
+    y = np.array([7, 9, 3, 5, 6])
+    free = np.zeros(5, bool)
+    change = np.array([0.02, -0.02, -0.05, 0.03, 0.02])
+    assert checks._balanced_slopes(x, y, 2, free, change)
+    change[0] += 0.001
+    change[-1] -= 0.001
+    assert not checks._balanced_slopes(x, y, 2, free, change)
+    free[0] = True
+    assert not checks._balanced_slopes(x, y, 2, free, change)
+    free[2] = True
+    assert checks._balanced_slopes(x, y, 2, free, change)

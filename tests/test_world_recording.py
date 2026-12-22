@@ -43,7 +43,9 @@ def test_unscheduled_driver_preserves_false_finish(trace):
     np.testing.assert_array_equal(start, w.height)
 
 
-@pytest.mark.parametrize("channel", ["issued", "retargeted", "signals", "summary", "missing"])
+@pytest.mark.parametrize(
+    "channel", ["issued", "retargeted", "signals", "summary", "missing", "no-source"]
+)
 def test_damaged_trace(trace, tmp_path, channel):
     with np.load(trace, allow_pickle=False) as archive:
         data = dict(archive)
@@ -54,6 +56,8 @@ def test_damaged_trace(trace, tmp_path, channel):
         data["issued"][:, 0, 4:] = 1.25
     elif channel == "signals":
         data["signals"][7, 0, 0] += 0.1
+    elif channel == "no-source":
+        del data["source_sha256"]
     elif channel == "missing":
         del data["w0_frames"]
     else:
@@ -62,7 +66,10 @@ def test_damaged_trace(trace, tmp_path, channel):
         data["w0_summary"] = json.dumps(d)
     path = tmp_path / "damaged.npz"
     np.savez(path, **data)
-    if channel in ("issued", "retargeted", "missing"):
+    if channel == "no-source":
+        with pytest.raises(ValueError, match="Missing recording provenance"):
+            verify(path)
+    elif channel in ("issued", "retargeted", "missing"):
         with pytest.raises(ValueError, match="Issued|Invalid trial inputs|Missing state"):
             verify(path)
     else:
@@ -71,7 +78,10 @@ def test_damaged_trace(trace, tmp_path, channel):
             if channel == "signals"
             else "Recorded result disagrees with complete"
         )
-        assert message in verify(path)["failures"]
+        report = verify(path)
+        assert message in report["failures"]
+        if channel == "signals":
+            assert report["inspect_wall"]
 
 
 @pytest.mark.parametrize("legacy", [True, False])
@@ -191,3 +201,31 @@ def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_pa
         assert _compare_trace(trace, env) == "signals"
     finally:
         env.close()
+
+
+def test_contact_missed_by_the_recorded_summary(trace):
+    from hma.world.verify import _events
+
+    world = Dig(replay=trace)
+    original = world.height.copy()
+    world.step(5)
+    geom = world.data.geom("bucket_runner_1")
+    mesh = world.model.mesh(world.model.geom("bucket_runner_1").dataid[0])
+    vertex = world.model.mesh_vert[mesh.vertadr[0]] @ geom.xmat.reshape(3, 3).T + geom.xpos
+    i, j = np.floor((vertex[:2] + 10) / world._dx).astype(int)
+    cell = i * len(original) + j
+    ids = cell + np.arange(5)
+    ground = original.ravel()[ids]
+    rise = vertex[2] + 0.18 - ground[0]
+    for frame in (5, 6):
+        a, b = world._offsets[frame : frame + 2]
+        at = a + np.searchsorted(world._cells[a:b], ids)
+        h = ground + rise * np.array([1, -0.25, -0.25, -0.25, -0.25]) if frame == 5 else ground
+        world._cells = np.insert(world._cells, at, ids)
+        world._values = np.insert(world._values, at, np.column_stack([h, np.zeros(5)]), axis=0)
+        world._offsets[frame + 1 :] += 5
+    world._validate()
+    world.reset()
+    errors = []
+    assert _events(world, errors)["inspect_wall"]
+    assert "Unreported contact in replay" in errors

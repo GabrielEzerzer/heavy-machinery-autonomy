@@ -162,8 +162,7 @@ def _landing(w, frame, height, compaction, cells, xy, values, failures):
     if np.any(np.minimum(start[:, 2], end[:, 2]) > top + dx):
         failures.append(f"Packet disappeared above ground at frame {frame}")
     gain = values.sum(axis=1, dtype=float) - old - compaction.ravel()[cells]
-    positive = gain > 0
-    points = xy[positive]
+    points = xy
     local = np.zeros(len(points), bool)
     for offset in range(0, len(points), 4096):
         patch = points[offset : offset + 4096]
@@ -171,12 +170,41 @@ def _landing(w, frame, height, compaction, cells, xy, values, failures):
             local[offset : offset + len(patch)] |= np.any(
                 np.sum((patch[:, None, :] - batch) ** 2, axis=2) <= 0.85**2, axis=1
             )
-    gained = gain[positive][local].sum() * dx**2 * w.soil.density
+    local_kg = gain[local] * dx**2 * w.soil.density
+    gained = np.maximum(0, local_kg).sum()
     landed = w._packets[p:q, 3][gone].sum()
     removed = w._frames[frame, -12] - w._frames[frame - 1, -12]
+    removed = min(removed, np.maximum(0, -local_kg).sum())
     if gained + removed + 1e-5 < 0.9 * landed:
         failures.append(f"Landing away from deposit at frame {frame}")
     return lo.min(axis=0), hi.max(axis=0)
+
+
+def _balanced_slopes(x, y, reach, nearby, change):
+    """Connect changed patches within a frame of slope transport. Isolated patches conserve mass."""
+    width = 2 * reach + 1
+    stride = int(y.max() // width) + 3
+    labels, index = np.unique((x // width) * stride + y // width, return_inverse=True)
+    net = np.bincount(index, weights=change)
+    sources = set(index[nearby])
+    blocks = dict(zip(labels.tolist(), range(len(labels)), strict=True))
+    while blocks:
+        _, first = blocks.popitem()
+        stack = [first]
+        total = 0.0
+        connected = False
+        while stack:
+            i = stack.pop()
+            total += net[i]
+            connected |= i in sources
+            for offset in (-stride, 0, stride):
+                for step in (-1, 0, 1):
+                    j = blocks.pop(int(labels[i]) + offset + step, None)
+                    if j is not None:
+                        stack.append(j)
+        if not connected and abs(total) > 1e-5:
+            return False
+    return True
 
 
 def _terrain_events(w, failures):
@@ -230,10 +258,20 @@ def _terrain_events(w, failures):
                     abs(np.diff(region, axis=1)).max(axis=(1, 2)),
                     abs(np.diff(region, axis=2)).max(axis=(1, 2)),
                 )
-                if np.any(steep < dx * w.soil.friction / np.sqrt(2) - 1e-6):
+                next_height = values[group, 0]
+                if (
+                    np.any(steep < dx * w.soil.friction / np.sqrt(2) - 1e-6)
+                    or np.any(next_height > region.max(axis=(1, 2)) + 1e-6)
+                    or np.any(next_height < region.min(axis=(1, 2)) - 1e-6)
+                ):
                     failures.append(f"Unexplained terrain change at frame {frame}")
                     return
-            height[x, y], compaction[x, y] = w._values[a:b].T
+            if not nearby.all():
+                change = values.sum(axis=1, dtype=float) - height[x, y] - compaction[x, y]
+                if not _balanced_slopes(x, y, reach, nearby, change):
+                    failures.append(f"Unbalanced slope transfer at frame {frame}")
+                    return
+            height[x, y], compaction[x, y] = values.T
         prev = centres
 
 
@@ -386,6 +424,54 @@ def _events(w, failures):
     return dict(events=events, result=result, inspect_wall=inspect, final=w.earthwork())
 
 
+def _measurements(w, failures):
+    """Substep maxima must at least cover the samples retained at decision times."""
+    m = w.summary
+    required = {
+        "runner_nearest_m",
+        "steel_depth_m",
+        "positive_work_j",
+        "peak_resistance_n",
+        "max_pressure_pa",
+        "max_power_w",
+        "shaft_j",
+        "longest_unsupported_s",
+        "peak_tilt_rad",
+        "steps",
+    }
+    if (
+        not isinstance(m, dict)
+        or not required.issubset(m)
+        or "residual_j" not in m
+        or not all(
+            type(m[k]) in (int, float) and np.isfinite(m[k]) for k in required | {"residual_j"}
+        )
+        or any(m[k] < 0 for k in required)
+    ):
+        raise ValueError("Invalid recorded measurements")
+    if m["steps"] != len(w.commands) * w.hz // FPS:
+        failures.append("Substep count disagrees with duration")
+    if abs(m["residual_j"]) > 0.02 * m["shaft_j"] + 1e-6:
+        failures.append("Hydraulic energy discrepancy exceeds 2%")
+    f = w._frames
+    tilt = 2 * np.arcsin(min(1.0, np.linalg.norm(f[:, 4:6], axis=1).max()))
+    if m["longest_unsupported_s"] >= 0.1 or max(m["peak_tilt_rad"], tilt) > np.radians(20):
+        failures.append("Operating limit exceeded")
+    oil = w._oil[1:]
+    empty = (f[:-1, -11] == 0) & (f[1:, -11] == 0) & (np.diff(f[:, -12]) == 0)
+    lower = {
+        "max_pressure_pa": oil["pressure"].max(initial=0),
+        "max_power_w": oil["shaft"].max(initial=0),
+        "shaft_j": oil["shaft"].sum() / w.hz,
+        "positive_work_j": np.maximum(oil["work"], 0).sum(),
+        "peak_tilt_rad": tilt,
+        "peak_resistance_n": np.linalg.norm(f[1:, -3:][empty], axis=1).max(initial=0),
+    }
+    for key, observed in lower.items():
+        if m[key] + 1e-6 * max(1.0, observed) < observed:
+            failures.append(f"Recorded {key} below observed samples")
+
+
 def verify(path, *, lane=0):
     """Use recorded states and mesh geometry. Contact kernels are never called during replay."""
     w = Dig(replay=path, lane=lane)
@@ -419,37 +505,7 @@ def verify(path, *, lane=0):
             or device == "unknown"
         ):
             raise ValueError("Missing recording provenance")
-        monitor = w.summary
-        required = {
-            "runner_nearest_m",
-            "steel_depth_m",
-            "positive_work_j",
-            "peak_resistance_n",
-            "shaft_j",
-            "longest_unsupported_s",
-            "peak_tilt_rad",
-            "steps",
-        }
-        if (
-            not isinstance(monitor, dict)
-            or not required.issubset(monitor)
-            or "residual_j" not in monitor
-            or not all(
-                isinstance(value, (int, float)) and np.isfinite(value) for value in monitor.values()
-            )
-            or any(monitor[key] < 0 for key in required)
-        ):
-            raise ValueError("Invalid recorded measurements")
-        if monitor["steps"] != len(w.commands) * w.hz // FPS:
-            failures.append("Substep count disagrees with duration")
-        if abs(monitor["residual_j"]) > 0.02 * monitor["shaft_j"] + 1e-6:
-            failures.append("Hydraulic energy discrepancy exceeds 2%")
-        if (
-            monitor["longest_unsupported_s"] >= 0.1
-            or monitor["peak_tilt_rad"] > np.radians(20)
-            or np.any(np.linalg.norm(w._frames[:, 4:6], axis=1) > np.sin(np.radians(10)))
-        ):
-            failures.append("Operating limit exceeded")
+        _measurements(w, failures)
         _terrain_events(w, failures)
     flight = _flight(w, failures)
     case = _events(w, failures) if w.job is not None else _reference(w, failures)
