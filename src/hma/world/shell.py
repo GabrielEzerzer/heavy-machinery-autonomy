@@ -109,8 +109,14 @@ def _upper(
 
 
 @wp.func
-def _patch(h: float, floor: float):
-    return wp.vec2(wp.max(0.0, h - floor), 1.0 if h > floor else 0.0)
+def _patch(h: float, floor: float, stiffness: float, drag_limit: float):
+    depth = wp.max(0.0, h - floor)
+    return wp.vec4(
+        depth,
+        1.0 if h > floor else 0.0,
+        wp.max(0.0, depth - _YIELD_DEPTH),
+        wp.min(stiffness * depth, drag_limit),
+    )
 
 
 @wp.func
@@ -167,7 +173,15 @@ def _contact(
         floor = wp.max(-_DEPTH, p[2])
         left = int(wp.floor(x - 0.5 * (width - 1.0)))
         back = int(wp.floor(y - 0.5 * (width - 1.0)))
-        patch = wp.vec2()
+        horizontal = wp.vec3(speed[0], speed[1], 0.0)
+        tooth = points[k][2] >= BUCKET_LENGTH - _TOOTH
+        drawing = wp.dot(horizontal, forward) * wp.dot(mouth, forward) > 0.0
+        push = horizontal
+        if tooth or (drawing and p[2] >= lip[2] + points[k][1] * span[2]):
+            push = wp.dot(horizontal, across) * across
+        sliding = push if tooth and drawing else horizontal
+        drag_limit = _DAMPING * wp.length(sliding)
+        patch = wp.vec4()
         low = column
         for site in range(size * size):
             row, col = left + site % size, back + site // size
@@ -175,14 +189,14 @@ def _contact(
             if weight > 0.0 and 0 <= row and row < n and 0 <= col and col < n:
                 z = height[w, row, col]
                 low = wp.min(low, z)
-                patch += weight * _patch(z, floor)
+                patch += weight * _patch(z, floor, bed.stiffness, drag_limit)
         patch = patch / (width * width)
         if patch[1] <= 0.0:
             continue
         depth = patch[0] / patch[1]
-        area = wp.transform_vector(bucket, areas[k]) * patch[1]
+        steel = wp.transform_vector(bucket, areas[k])
+        area = steel * patch[1]
         down = wp.max(0.0, -area[2])
-        pressure = bed.stiffness * depth
         dz = dt * speed[2]
         remaining = wp.max(0.0, depth - dz)
         load = down * wp.max(0.0, bed.stiffness * remaining - _DAMPING * speed[2])
@@ -197,13 +211,7 @@ def _contact(
         load_up = load - breakout * wp.clamp(speed[2] / 0.05, 0.0, 1.0)
         if dz >= 0.0:
             load_up -= wp.max(0.0, area[2]) * bed.weight * depth
-        horizontal = wp.vec3(speed[0], speed[1], 0.0)
         shear = (bed.friction * load / wp.max(0.05, wp.length(horizontal))) * horizontal
-        tooth = points[k][2] >= BUCKET_LENGTH - _TOOTH
-        drawing = wp.dot(horizontal, forward) * wp.dot(mouth, forward) > 0.0
-        push = horizontal
-        if tooth or (drawing and p[2] >= lip[2] + points[k][1] * span[2]):
-            push = wp.dot(horizontal, across) * across
         sweep = wp.dot(area, push)
         outer = wp.dot(areas[k], points[k] - _CENTRE) > 0.0
         behind = wp.dot(lip - (origin + r), forward) * wp.sign(wp.dot(mouth, forward))
@@ -212,6 +220,8 @@ def _contact(
         relief = not tooth and patch[0] > _YIELD_DEPTH and wp.length(scrape) > 0.0
         if outer and (relief or sweep > 0.0):
             rate = 4.0 * dt * wp.length(scrape) / (width * dx)
+            if relief and patch[2] > 0.0:
+                rate = wp.min(rate, (patch[0] - _YIELD_DEPTH) / patch[2])
             travel = wp.normalize(push)
             volume = sweep * dt / (width * width * patch[1])
             flux = travel * (volume / (dx * dx) * _FLUX)
@@ -240,11 +250,8 @@ def _contact(
             if sweep > 0.0:
                 face = (sweep / wp.max(0.01, wp.length(push))) * travel
                 resistance += wp.spatial_vector(wp.cross(r, face), face)
-        if tooth and drawing:
-            horizontal = push
-        direction = horizontal / wp.max(0.01, wp.length(horizontal))
-        leading = wp.max(0.0, wp.dot(area, direction))
-        drag = wp.min(pressure, _DAMPING * wp.length(horizontal)) * leading
+        direction = sliding / wp.max(0.01, wp.length(sliding))
+        drag = patch[3] * wp.max(0.0, wp.dot(steel, direction))
         force = wp.vec3(0.0, 0.0, load_up) - drag * direction - shear
         total += wp.spatial_vector(wp.cross(r, force), force)
     partial[w, lane] = total
@@ -360,7 +367,7 @@ def _reset(mask: wp.array(dtype=wp.bool), stored: wp.array2d(dtype=float)):
 
 class Shell:
     def __init__(self, model, count, dx, dt, device, soil=SAND):
-        points, areas = _samples(model, dx * 0.5)
+        points, areas = _samples(model, min(dx, _YIELD_DEPTH) * 0.5)
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
         self.partial = wp.empty((count, 256), dtype=wp.spatial_vector, device=device)
