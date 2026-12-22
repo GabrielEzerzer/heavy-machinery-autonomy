@@ -232,12 +232,17 @@ class _Cycle(_Viewer):
             )
 
 
+def _projected_radius(mass, density):
+    """Project a 60 mm thick sheet. Subdividing a packet preserves total projected area."""
+    return np.sqrt(mass / (density * 0.06 * np.pi))
+
+
 def _material(world, scene):
     if world.particles.size:
         identity = np.eye(3).ravel()
         colour = np.array(_LOAD_RGBA, np.float32)
         for packet in world.particles:
-            radius = np.cbrt(3 * packet[3] / (4 * np.pi * world.soil.density))
+            radius = _projected_radius(packet[3], world.soil.density)
             grain = scene.geoms[scene.ngeom]
             mj.mjv_initGeom(
                 grain,
@@ -248,6 +253,7 @@ def _material(world, scene):
                 colour,
             )
             grain.category, grain.castshadow = mj.mjtCatBit.mjCAT_DECOR, 0
+            grain.specular, grain.shininess = 0.0, 0.0
             scene.ngeom += 1
     carried = float(world.inventory[1])
     if carried <= 0 or scene.ngeom >= scene.maxgeom:
@@ -494,7 +500,7 @@ def _draw(viewer, window, scene, context, viewport):
 
 
 def _scene(world):
-    packets = 15 * world.hz if getattr(world, "scene", None) == "dig" else 0
+    packets = 30 * world.hz if getattr(world, "scene", None) == "dig" else 0
     return mj.MjvScene(world.model, maxgeom=world.model.ngeom + 100 + packets)
 
 

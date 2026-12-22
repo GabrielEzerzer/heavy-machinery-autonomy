@@ -235,6 +235,23 @@ def test_rebound_gives_way_to_sustained_withdrawal_resistance(grid):
         z[2] += vz[5] * bed.shell.dt
 
 
+def test_partial_support_weights_pressure_and_damping_before_averaging(grid):
+    bed = Bed(grid, 3)
+    bed.shell.points.zero_()
+    bed.shell.areas.zero_()
+    bed.shell.areas.numpy()[0] = [0, 0, -1]
+    bed.pose.numpy()[:, 1] = [0, 0, -0.02, 0, 0, 0, 1]
+    h = bed.h.numpy()
+    h[1, :, : h.shape[2] // 2] = -0.1
+    h[2, :, : h.shape[2] // 2] = -0.5
+    for speed in (0, -0.1):
+        bed.v.numpy()[:, 1, 5] = speed
+        bed.apply()
+        load = bed.f.numpy()[:, 1, 5]
+        assert load[0] >= SAND.stiffness * 0.02
+        np.testing.assert_allclose(load[1:], load[0] / 2, rtol=1e-6)
+
+
 def test_empty_columns_free_tool_and_isolated_support(grid):
     bed = Bed(grid, 4)
     bed.pose.numpy()[:, 1, 2] = [1.5, 0.75, -1.3, 0.75]

@@ -2,7 +2,7 @@
 Snapshots at 32 Hz include changed columns and the last substep of hydraulic and contact data.
 """
 
-from importlib.metadata import version
+import json
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -16,6 +16,7 @@ from hma.world.clearance import Clearance
 from hma.world.cycle import _signature
 from hma.world.excavator import POSES
 from hma.world.material import SOILS
+from hma.world.recording import Trace, provenance
 from hma.world.surface import CELL_SIZES, update_surface
 
 FPS = 32
@@ -77,16 +78,19 @@ class Dig:
     scene = "dig"
     frame_dt = 1 / FPS
 
-    def __init__(self, *, device="cuda:0", dx=0.025, hz=256, material=None, replay=None):
+    def __init__(self, *, device="cuda:0", dx=0.025, hz=256, material=None, replay=None, lane=0):
         self.commands, self._stages = schedule()
         self.device = device if replay is None else "Replay"
+        self.job = None
+        self.summary = {}
+        self._slots = None
         self._frames = None
         self.batch = None
         self.material = "sand" if material is None else material
         if replay is not None:
             if material is not None:
                 raise ValueError("Replay takes the soil material from the recording")
-            self._read(replay)
+            self._read(replay, lane)
             dx, hz = self._dx, self.hz
         if not isinstance(self.material, str) or self.material not in SOILS:
             raise ValueError("Unknown soil material")
@@ -149,6 +153,8 @@ class Dig:
         self.height = np.zeros((round(20 / self._dx),) * 2, dtype=np.float32)
         self.compaction = np.zeros_like(self.height)
         if self._frames is not None:
+            if self.job is not None:
+                self.height[:] = self.job.bed(self._dx)
             self._restore(0)
         else:
             if self.batch is not None:
@@ -202,6 +208,8 @@ class Dig:
         """Measure the current bed against initial grade and the two-pass receiving zone."""
         area = self._dx**2
         mass = np.add(self.height, self.compaction, dtype=float) * (area * self.soil.density)
+        if self.job is not None:
+            mass -= self.job.bed(self._dx) * (area * self.soil.density)
         destination = round(12 / self._dx)
         cut, held, spill, released = self.inventory
         removed = -np.minimum(mass, 0).sum()
@@ -227,6 +235,7 @@ class Dig:
             self._clearance.check(d)
             self.terrain.apply_cpu(m, d)
             self.circuit.apply(d, self.circuit.request(m, d, row[:4], *row[4:]))
+            self.monitor.begin()
             mj.mj_step2(m, d)
             self.circuit.settle(d)
             if not (
@@ -263,77 +272,88 @@ class Dig:
         if self._frames is not None or Path(path).exists():
             raise ValueError("Record a new run to an unused path")
         self.reset()
-        frames, samples, cells, values = [], [], [], []
-        offsets, packet_offsets, packets = [0], [0], []
-        previous = np.zeros((2, self.height.size), dtype=np.float32)
+        trace = Trace(self.height)
         d = self.data
+        t = self.terrain.tool
         while True:
-            frames.append(
-                np.concatenate(
-                    (
-                        d.qpos,
-                        d.qvel,
-                        d.ctrl,
-                        self.inventory,
-                        self.loads,
-                        self.wrench,
-                    )
-                )
+            trace.append(
+                d.qpos,
+                d.qvel,
+                d.ctrl,
+                self.oil,
+                self.inventory,
+                self.loads,
+                self.wrench,
+                self.height,
+                self.compaction,
+                t.particles.numpy()[0],
+                t._flight.velocity.numpy()[0],
             )
-            samples.append(self.oil.copy())
-            packets.append(self.particles)
-            packet_offsets.append(packet_offsets[-1] + len(self.particles))
-            surface = np.stack((self.height.ravel(), self.compaction.ravel()))
-            changed = np.flatnonzero(np.any(previous != surface, axis=0)).astype(np.int32)
-            cells.append(changed)
-            values.append(surface[:, changed].T)
-            offsets.append(offsets[-1] + len(changed))
-            previous = surface
             if self.finished:
                 break
             self.step()
-        packages = ["mujoco", "numpy", "warp-lang"]
-        if self.batch is not None:
-            packages.append("mujoco-warp")
-        versions = [f"{p}=={version(p)}" for p in packages]
+        summary = {k: v[0].item() for k, v in self.monitor.read().items()}
+        runner, steel = self.terrain.screen.peak.numpy()[0]
+        summary.update(runner_nearest_m=float(runner), steel_depth_m=float(steel))
         with open(path, "xb") as f:
             np.savez_compressed(
                 f,
-                device=self.device,
                 material=self.material,
-                versions=versions,
                 dx=self._dx,
                 hz=self.hz,
                 model_sha256=self._signature,
                 commands=self.commands,
-                frames=frames,
-                oil=samples,
-                offsets=offsets,
-                cells=np.concatenate(cells),
-                values=np.vstack(values),
-                particles=np.vstack(packets),
-                packet_offsets=packet_offsets,
+                **trace.arrays(summary),
+                **provenance(self.device),
             )
 
-    def _read(self, path):
+    def _read(self, path, lane):
         try:
             archive = np.load(path, allow_pickle=False)
             if not isinstance(archive, np.lib.npyio.NpzFile):
                 raise ValueError("Expected an NPZ excavation recording")
             with archive as a:
-                self._dx, self.hz = a["dx"].item(), a["hz"].item()
-                self.material = a["material"].item() if "material" in a else "sand"
-                self._identity = a["model_sha256"].item()
-                if "particles" not in a:
-                    self.commands, self._stages = schedule(legacy=True)
-                    self._packets = np.empty((0, 4))
-                    self._packet_offsets = np.zeros(len(self.commands) + 2, np.int64)
+                prefix = ""
+                if "config" in a:
+                    from hma.world.trials import read_inputs
+
+                    config, jobs, actions, claims = read_inputs(path)
+                    prefix = f"w{lane}_"
+                    if not 0 <= lane < len(jobs) or prefix + "frames" not in a or not len(actions):
+                        raise ValueError("Missing state trace for this lane")
+                    self.job = jobs[lane]
+                    self.claim = bool(claims[lane])
+                    self._dx, self.hz = config["dx"], config["hz"]
+                    self.material = self.job.material
+                    self._identity = config["expected_model"]
+                    self.commands = actions[:, lane]
+                    self._stages = ["Trial"] * len(actions)
+                    self.signals = a["signals"][:, lane]
+                    self.ideal, self.horizon = config["ideal"], config["horizon"]
                 else:
-                    self._packets, self._packet_offsets = a["particles"], a["packet_offsets"]
-                if not np.array_equal(a["commands"], self.commands):
-                    raise ValueError("Recording uses different targets")
-                self._frames, self._oil = a["frames"], a["oil"]
-                self._offsets, self._cells, self._values = a["offsets"], a["cells"], a["values"]
+                    if lane:
+                        raise ValueError("Reference dig has one lane")
+                    self._dx, self.hz = a["dx"].item(), a["hz"].item()
+                    self.material = a["material"].item() if "material" in a else "sand"
+                    self._identity = a["model_sha256"].item()
+                    if "particles" not in a:
+                        self.commands, self._stages = schedule(legacy=True)
+                    if not np.array_equal(a["commands"], self.commands):
+                        raise ValueError("Recording uses different targets")
+                if prefix + "particles" not in a and self.job is None:
+                    self._packet_offsets = np.zeros(len(self.commands) + 2, np.int64)
+                    self._packets = np.empty((0, 4))
+                else:
+                    self._packets = a[prefix + "particles"]
+                    self._packet_offsets = a[prefix + "packet_offsets"]
+                if self.job is not None or prefix + "slots" in a or "source_sha256" in a:
+                    self._slots = a[prefix + "slots"]
+                    self._velocity = a[prefix + "packet_velocity"]
+                    self.summary = json.loads(a[prefix + "summary"].item())
+                self._frames, self._oil = a[prefix + "frames"], a[prefix + "oil"]
+                self._offsets, self._cells, self._values = (
+                    a[prefix + k] for k in ("offsets", "cells", "values")
+                )
         except (AttributeError, BadZipFile, EOFError, KeyError) as e:
             raise ValueError("Incomplete excavation recording") from e
 
@@ -351,7 +371,7 @@ class Dig:
             or starts[0] != 0
             or starts[1] != 0
             or np.any(starts[1:] < starts[:-1])
-            or np.any(np.diff(starts) > 15 * self.hz)
+            or np.any(np.diff(starts) > 30 * self.hz)
             or packets.shape != (starts[-1], 4)
             or packets.dtype != np.float64
             or not np.isfinite(packets).all()
@@ -385,6 +405,16 @@ class Dig:
             raise ValueError("Invalid excavation recording")
         hydraulic.validate(self._oil, np.zeros((6, 2), bool), hydraulic.RATED, count)
         columns = np.zeros(round(20 / self._dx) ** 2)
+        if self.job is not None:
+            columns[:] = self.job.bed(self._dx).ravel()
+        if self._slots is not None and (
+            self._slots.shape != (len(packets),)
+            or self._slots.dtype != np.int32
+            or np.any((self._slots < 0) | (self._slots >= 30 * self.hz))
+            or self._velocity.shape != (len(packets), 3)
+            or not np.isfinite(self._velocity).all()
+        ):
+            raise ValueError("Invalid flight metadata")
         ground = 0.0
         for i in range(count):
             change = slice(offsets[i], offsets[i + 1])

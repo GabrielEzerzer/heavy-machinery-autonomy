@@ -37,6 +37,7 @@ class _Bed:
     gain: wp.array3d(dtype=int)
     resistance: wp.array2d(dtype=wp.spatial_vector)
     rise: wp.array2d(dtype=float)
+    upper: wp.array(dtype=float)
 
 
 @wp.func
@@ -89,6 +90,35 @@ def _samples(model, spacing):
 
 
 @wp.kernel
+def _upper(
+    height: wp.array3d(dtype=float),
+    pose: wp.array2d(dtype=wp.transform),
+    dx: float,
+    bed: _Bed,
+):
+    w, lane = wp.tid()
+    side = bed.flow.shape[1]
+    n = height.shape[1]
+    start = _start(pose[w, 1], dx, n, side)
+    top = wp.float32(-_DEPTH)
+    for k in range(lane, side * side, bed.rise.shape[1]):
+        i, j = start[0] + k // side, start[1] + k % side
+        if 0 <= i and i < n and 0 <= j and j < n:
+            top = wp.max(top, height[w, i, j])
+    wp.atomic_max(bed.upper, w, top)
+
+
+@wp.func
+def _patch(h: float, floor: float):
+    return wp.vec2(wp.max(0.0, h - floor), 1.0 if h > floor else 0.0)
+
+
+@wp.func
+def _cover(cell: int, centre: float, width: float):
+    return wp.clamp(0.5 * (1.0 + width) - wp.abs(float(cell) - centre), 0.0, 1.0)
+
+
+@wp.kernel
 def _contact(
     height: wp.array3d(dtype=float),
     bed: _Bed,
@@ -114,38 +144,43 @@ def _contact(
     start = _start(bucket, dx, n, bed.flow.shape[1])
     total = wp.spatial_vector()
     resistance = wp.spatial_vector()
+    width = wp.max(1.0, 2.0 * _YIELD_DEPTH / dx)
+    size = int(wp.ceil(width)) + 1
     for k in range(lane, points.shape[0], partial.shape[1]):
         energy = stored[w, k]
         stored[w, k] = 0.0
         r = wp.transform_vector(bucket, points[k])
-        p = origin + r
+        if origin[2] + r[2] >= bed.upper[w]:
+            continue
+        speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
+        motion = dt * wp.vec3(speed[0], speed[1], 0.0)
+        p = origin + r + motion * (dx / wp.max(dx, wp.length(motion)))
         x = p[0] / dx + 0.5 * float(n - 1)
         y = p[1] / dx + 0.5 * float(n - 1)
         if x < -0.5 or x >= float(n) - 0.5 or y < -0.5 or y >= float(n) - 0.5:
             continue
         x = wp.clamp(x, 0.0, float(n - 1))
         y = wp.clamp(y, 0.0, float(n - 1))
-        i, j = int(x), int(y)
-        ii, jj = wp.min(i + 1, n - 1), wp.min(j + 1, n - 1)
-        h00, h10 = height[w, i, j], height[w, ii, j]
-        h01, h11 = height[w, i, jj], height[w, ii, jj]
-        ix, iy = int(x + 0.5), int(y + 0.5)
-        column = height[w, ix, iy]
+        column = height[w, int(x + 0.5), int(y + 0.5)]
         if column <= -_DEPTH:
             continue
-        low = wp.min(wp.min(h00, h10), wp.min(h01, h11))
-        if low <= -_DEPTH:
-            surface = column
-        else:
-            a = wp.lerp(h00, h10, x - float(i))
-            b = wp.lerp(h01, h11, x - float(i))
-            surface = wp.lerp(a, b, y - float(j))
         floor = wp.max(-_DEPTH, p[2])
-        depth = surface - floor
-        if depth <= 0.0:
+        left = int(wp.floor(x - 0.5 * (width - 1.0)))
+        back = int(wp.floor(y - 0.5 * (width - 1.0)))
+        patch = wp.vec2()
+        low = column
+        for site in range(size * size):
+            row, col = left + site % size, back + site // size
+            weight = _cover(row, x, width) * _cover(col, y, width)
+            if weight > 0.0 and 0 <= row and row < n and 0 <= col and col < n:
+                z = height[w, row, col]
+                low = wp.min(low, z)
+                patch += weight * _patch(z, floor)
+        patch = patch / (width * width)
+        if patch[1] <= 0.0:
             continue
-        speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
-        area = wp.transform_vector(bucket, areas[k])
+        depth = patch[0] / patch[1]
+        area = wp.transform_vector(bucket, areas[k]) * patch[1]
         down = wp.max(0.0, -area[2])
         pressure = bed.stiffness * depth
         dz = dt * speed[2]
@@ -171,27 +206,40 @@ def _contact(
             push = wp.dot(horizontal, across) * across
         sweep = wp.dot(area, push)
         outer = wp.dot(areas[k], points[k] - _CENTRE) > 0.0
-        behind = wp.dot(lip - p, forward) * wp.sign(wp.dot(mouth, forward))
+        behind = wp.dot(lip - (origin + r), forward) * wp.sign(wp.dot(mouth, forward))
         wall = behind > _TOOTH and low <= floor + _YIELD_DEPTH
         scrape = horizontal if wall else push
-        if not tooth and outer and depth > _YIELD_DEPTH and wp.length(scrape) > 0.0:
-            rate = wp.min(1.0, 4.0 * dt * wp.length(scrape) / dx)
-            for corner in range(4):
-                row = i if corner % 2 == 0 else ii
-                col = j if corner < 2 else jj
-                excess = height[w, row, col] - floor - _YIELD_DEPTH
-                wp.atomic_max(bed.relief, w, row - start[0], col - start[1], rate * excess)
-            face = (wp.length(area) / wp.max(0.01, wp.length(scrape))) * scrape
-            resistance += wp.spatial_vector(wp.cross(r, face), face)
-        if sweep > 0.0 and column > floor and outer:
+        relief = not tooth and patch[0] > _YIELD_DEPTH and wp.length(scrape) > 0.0
+        if outer and (relief or sweep > 0.0):
+            rate = 4.0 * dt * wp.length(scrape) / (width * dx)
             travel = wp.normalize(push)
-            flux = travel * (sweep * dt / (dx * dx) * _FLUX)
-            cell = wp.vec2l(wp.int64(wp.round(flux[0])), wp.int64(wp.round(flux[1])))
-            u, v = ix - start[0], iy - start[1]
-            wp.atomic_add(bed.flow, w, u, v, cell)
-            wp.atomic_max(bed.depth, w, u, v, column - floor)
-            face = (sweep / wp.max(0.01, wp.length(push))) * travel
-            resistance += wp.spatial_vector(wp.cross(r, face), face)
+            volume = sweep * dt / (width * width * patch[1])
+            flux = travel * (volume / (dx * dx) * _FLUX)
+            for site in range(size * size):
+                row, col = left + site % size, back + site // size
+                if row < 0 or row >= n or col < 0 or col >= n:
+                    continue
+                contact = height[w, row, col] - floor
+                weight = _cover(row, x, width) * _cover(col, y, width)
+                if contact <= 0.0 or weight <= 0.0:
+                    continue
+                u, v = row - start[0], col - start[1]
+                if relief and contact > _YIELD_DEPTH:
+                    exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
+                    fraction = wp.min(1.0, rate * exposure)
+                    amount = fraction * (contact - _YIELD_DEPTH)
+                    wp.atomic_max(bed.relief, w, u, v, amount)
+                if sweep > 0.0:
+                    moved = flux * weight
+                    cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
+                    wp.atomic_add(bed.flow, w, u, v, cell)
+                    wp.atomic_max(bed.depth, w, u, v, contact)
+            if relief:
+                face = (wp.length(area) / wp.max(0.01, wp.length(scrape))) * scrape
+                resistance += wp.spatial_vector(wp.cross(r, face), face)
+            if sweep > 0.0:
+                face = (sweep / wp.max(0.01, wp.length(push))) * travel
+                resistance += wp.spatial_vector(wp.cross(r, face), face)
         if tooth and drawing:
             horizontal = push
         direction = horizontal / wp.max(0.01, wp.length(horizontal))
@@ -318,7 +366,7 @@ class Shell:
         self.partial = wp.empty((count, 256), dtype=wp.spatial_vector, device=device)
         self.stored = wp.zeros((count, len(points)), dtype=float, device=device)
         self.dx, self.dt = dx, dt
-        reach = np.linalg.norm(points, axis=1).max() + _RUNOUT + 0.25 * _WIDTH
+        reach = np.linalg.norm(points, axis=1).max() + _RUNOUT + 0.25 * _WIDTH + _YIELD_DEPTH
         side = 2 * int(np.ceil(reach / dx)) + 5
         shape = count, side, side
         self.bed = bed = _Bed()
@@ -335,6 +383,7 @@ class Shell:
         bed.gain = wp.empty(shape, dtype=int, device=device)
         bed.resistance = wp.empty_like(self.partial)
         bed.rise = wp.empty(self.partial.shape, dtype=float, device=device)
+        bed.upper = wp.empty(count, dtype=float, device=device)
 
     def apply(self, height, compaction, pose, velocity, wrench):
         device = self.partial.device
@@ -343,6 +392,8 @@ class Shell:
         bed.depth.zero_()
         bed.relief.zero_()
         bed.gain.zero_()
+        bed.upper.fill_(-_DEPTH)
+        wp.launch(_upper, self.partial.shape, [height, pose, self.dx, bed], device=device)
         args = [height, bed, pose, velocity, self.points, self.areas, self.dx, self.dt]
         wp.launch(_contact, self.partial.shape, [*args, self.stored, self.partial], device=device)
         transfer = [height, compaction, pose, self.dx, bed]

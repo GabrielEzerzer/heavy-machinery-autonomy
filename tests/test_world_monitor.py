@@ -16,15 +16,19 @@ def test_native_substeps_and_reset():
     monitor = w.monitor
     before = monitor.read()
     initial = float(w.circuit.sample["stored"])
-    samples, tilts = [], []
+    samples, tilts, work = [], [], []
     for row in w.commands[:8]:
+        start = w.data.qpos[7:].copy()
         w._cpu(row[None])
+        work.append(w.data.actuator_force * (w.data.qpos[7:] - start))
         samples.append(w.circuit.sample.copy())
         tilts.append(2 * np.arcsin(np.linalg.norm(w.data.qpos[4:6])))
     oil = np.array(samples)
     shaft = oil["shaft"].sum() / w.hz
     expected = {
         "shaft_j": shaft,
+        "positive_work_j": np.maximum(work, 0).sum(),
+        "peak_resistance_n": 0.0,
         "residual_j": shaft
         - oil["loss"].sum() / w.hz
         - oil["work"].sum()
@@ -45,6 +49,129 @@ def test_native_substeps_and_reset():
     w.step()
     assert monitor.read()["steps"][0] == len(samples)
     assert monitor.read()["shaft_j"][0] == shaft
+
+
+def test_balanced_loss_cannot_hide_false_actuator_work(monkeypatch):
+    from hma.world.scenario import Scenario
+    from hma.world.trials import Trials
+
+    env = Trials(dx=0.1)
+    job = Scenario(83)
+    env.reset([job])
+    circuit = env._cpu.circuit
+    settle = circuit.settle
+
+    def damage(data):
+        settle(data)
+        if data.time == 1 / env.hz:
+            circuit.sample["work"] -= 1000
+            circuit.sample["loss"] += 256000
+
+    monkeypatch.setattr(circuit, "settle", damage)
+    with pytest.raises(RuntimeError, match="substep actuator work"):
+        env.step(job.commands()[:1])
+    with pytest.raises(RuntimeError, match="valid"):
+        env.finish()
+    env.reset([job])
+    env.step(job.commands()[:1])
+    assert env.finish()[0]["positive_work_j"] > 0
+
+
+def test_work_uses_solver_force_and_not_requested_torque():
+    w = Dig(device="cpu", dx=0.1)
+    w.model.actuator_gear[1, 0] *= 0.5
+    with pytest.raises(RuntimeError, match="substep actuator work"):
+        w.step()
+
+
+def test_resistance_excludes_payload_and_keeps_intermediate_peak(monkeypatch):
+    w = Dig(device="cpu", dx=0.1)
+    terrain = w.terrain
+    apply = terrain.shell.apply
+
+    def load(*args):
+        apply(*args)
+        if w.data.time == 1 / w.hz:
+            terrain.wrench.numpy()[0, 1, 3:] = [300, 400, 0]
+
+    monkeypatch.setattr(terrain.shell, "apply", load)
+    terrain.tool.inventory.numpy()[0, :2] = 50
+    w.step()
+    assert w.tool_force > 0
+    assert w.monitor.read()["peak_resistance_n"][0] == 500
+    w.reset()
+    assert w.monitor.read()["peak_resistance_n"][0] == 0
+
+
+def test_interior_overlap_between_decisions_survives_until_reset(monkeypatch):
+    from hma.world.verify import _RUNNERS, _overlap
+
+    w = Dig(device="cpu", dx=0.1)
+    w.height[148, 96] = 1.0
+    names = (*_RUNNERS, "bucket_shell", "bucket_cheek_1", "bucket_cheek_2")
+    assert max(_overlap(w, name)[1] for name in names) < 0
+    terrain = w.terrain
+    check = terrain._check_pose
+
+    def transient():
+        if w.data.time == 1 / w.hz:
+            height = terrain.height.numpy()
+            height[0, 148, 96] = 1.0
+            check()
+            height[0, 148, 96] = 0.0
+        else:
+            check()
+
+    monkeypatch.setattr(terrain, "_check_pose", transient)
+    w.step()
+    assert w.height[148, 96] == 0
+    assert terrain.screen.peak.numpy()[0, 1] > 0.05
+    w.reset()
+    assert not terrain.screen.peak.numpy().any()
+
+
+@pytest.mark.parametrize(
+    "part,i,j,height", [("arm", 146, 98, 2.4), ("boom", 128, 98, 4.6), ("upper", 83, 104, 1.1)]
+)
+def test_unsupported_berm_contact_is_rejected(part, i, j, height):
+    w = Dig(device="cpu", dx=0.1)
+    w.terrain.height.numpy()[0, i - 1 : i + 2, j - 1 : j + 2] = height
+    with pytest.raises(RuntimeError, match=f"unsupported soil contact on {part}"):
+        w.step()
+    w.reset()
+    w.step()
+
+
+def test_contact_and_audit_masked_reset():
+    import warp as wp
+
+    from hma.world.gpu_hydraulic import Sample
+    from hma.world.monitor import Audit
+    from hma.world.terrain import Terrain
+
+    w = Dig(device="cpu", dx=0.1)
+    w.terrain._pose_cpu(w.data)
+    t = Terrain(w.model, 2, 0.1, "cpu")
+    t.pose.numpy()[:] = w.terrain.pose.numpy()
+    t.height.numpy()[:, 148, 96] = 1.0
+    t.height.numpy()[:, 145:148, 97:100] = 2.4
+    t.screen.observe()
+    audit = Audit(t)
+    audit.reset(t.height.numpy(), [10.0, 20.0])
+    initial = audit.initial.numpy().copy()
+    peaks = t.screen.peak.numpy().copy()
+    assert (peaks > 0.05).all()
+    oil = wp.zeros(2, dtype=Sample, device="cpu")
+    oil.numpy()["stored"] = [5.0, 6.0]
+    audit.restart(oil, wp.array([0, -1], dtype=int, device="cpu"))
+    t.reset(np.array([True, False]))
+    np.testing.assert_array_equal(audit.initial.numpy(), [0, initial[1]])
+    np.testing.assert_array_equal(audit.stored.numpy(), [5, 20])
+    np.testing.assert_array_equal(t.screen.peak.numpy(), [np.zeros(2), peaks[1]])
+    with pytest.raises(RuntimeError, match=r"arm in worlds \[1\]"):
+        t.check()
+    t.reset()
+    t.check()
 
 
 def test_unloaded_streak_ignores_settling_and_resets_on_either_track(monkeypatch):
@@ -103,7 +230,10 @@ def test_cuda_graph_and_masked_reset():
     batch.run(block)
     before = batch.monitor.read()
     assert before["shaft_j"][0] != before["shaft_j"][1]
+    screen = batch.terrain.screen
+    screen.peak.assign(np.full((2, 2), 0.2, np.float32))
     batch.reset(np.array([True, False]))
+    np.testing.assert_allclose(screen.peak.numpy(), [[0, 0], [0.2, 0.2]])
     for name, value in batch.monitor.read().items():
         np.testing.assert_array_equal(value, [0, before[name][1]])
     batch.run(block[:1])
@@ -116,3 +246,34 @@ def test_cuda_graph_and_masked_reset():
     assert after["max_power_w"][0] == oil["shaft"][0]
     batch.reset()
     assert all(not values.any() for values in batch.monitor.read().values())
+
+
+@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+def test_cuda_graph_catches_offsetting_work_and_loss(monkeypatch):
+    import warp as wp
+
+    from hma.world.gpu_hydraulic import Sample
+    from hma.world.scenario import Scenario
+    from hma.world.trials import Trials
+
+    @wp.kernel
+    def damage(oil: wp.array[Sample], cursor: wp.array[int]):
+        if cursor[1] == 1:
+            sample = oil[1]
+            sample.work -= wp.float64(1000)
+            sample.loss += wp.float64(256000)
+            oil[1] = sample
+
+    env = Trials(2, dx=0.1, device="cuda:0")
+    jobs = [Scenario(0), Scenario(83)]
+    env.reset(jobs)
+    batch = env._engine
+    observe = batch.monitor.observe
+
+    def corrupt():
+        wp.launch(damage, 1, [batch._samples, batch._cursor], device=batch.device)
+        observe()
+
+    monkeypatch.setattr(batch.monitor, "observe", corrupt)
+    with pytest.raises(RuntimeError, match=r"actuator work balance in worlds \[1\]"):
+        env.step(np.stack([job.commands()[0] for job in jobs]))

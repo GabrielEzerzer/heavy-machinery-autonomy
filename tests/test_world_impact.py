@@ -145,6 +145,27 @@ def test_simultaneous_impacts_respect_layers_already_deposited(device):
     assert state.airborne.numpy()[0] == 1
 
 
+def test_immediate_pour_keeps_launch_impulse_and_cannot_charge_spill_work(device):
+    from test_world_cutting import Bed
+
+    bed = Bed(device, dx=DX, dt=1 / 256)
+    bed.tool.inventory.assign(np.array([[1.0, 1, 0, 0]]))
+    bed.step(0, 0, pitch=90)
+    bed.tool.check()
+    state = bed.tool._flight
+    launch = state.launch.numpy()[0]
+    assert launch["dumped"] == pytest.approx(1)
+    assert launch["spill_work"] == state.required_work.numpy()[0] == 0
+    assert state.airborne.numpy()[0] == state.live.numpy()[0] == 0
+    speed = np.sqrt(2 * G * (0.68 - 0.4 * np.tan(np.pi / 6)))
+    np.testing.assert_allclose(
+        launch["momentum"], speed * np.array([-0.4, 0, -0.68]) / np.hypot(0.4, 0.68), atol=1e-6
+    )
+    height = bed.h.numpy()[0].astype(float)
+    assert KG_PER_M * height.sum() == pytest.approx(1)
+    assert 0 < G * KG_PER_M * (height**2).sum() <= speed**2
+
+
 def test_immediate_spill_onto_a_high_bank_charges_the_moving_bucket(device):
     from test_world_cutting import Bed
 

@@ -14,10 +14,11 @@ from hma.world.cycle import _signature
 from hma.world.dig import FPS, Dig
 from hma.world.drive import SPEED
 from hma.world.material import SOILS
-from hma.world.monitor import Audit, ContactScreen
+from hma.world.monitor import Audit
+from hma.world.recording import Trace, provenance
 from hma.world.scenario import Scenario
 from hma.world.scoring import score
-from hma.world.sensors import Sensors
+from hma.world.sensors import Sensors, vector
 from hma.world.surface import CELL_SIZES, update_surface
 
 _LO, _HI = np.array(list(JOINT_LIMITS.values())).T
@@ -37,16 +38,37 @@ def _identity(jobs, dx):
     return digest.hexdigest()
 
 
+def _binding(config, actions, claims):
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode())
+    digest.update(actions.tobytes())
+    digest.update(claims.tobytes())
+    return digest.hexdigest()
+
+
 def read_inputs(path):
     """Load model inputs only. Recompute the score by running the actions again."""
     try:
         with np.load(path, allow_pickle=False) as data:
             config = json.loads(data["config"].item())
-            if config.pop("schema") != 1:
+            if config["schema"] == 2:
+                signature = config.pop("input_sha256")
+                if signature != _binding(config, data["actions"], data["claims"]):
+                    raise ValueError("Invalid trial inputs or changed site")
+            if config.pop("schema") not in (1, 2):
                 raise ValueError("Unknown input format")
             jobs = [Scenario(**params) for params in config.pop("jobs")]
             digest = config.pop("site_sha256")
             actions, claims = data["actions"], data["claims"]
+            if "issued" in data or "source_sha256" in data:
+                raw = data["issued"]
+                if (
+                    raw.shape != actions.shape
+                    or raw.dtype != np.float64
+                    or (raw < _LOWER).any()
+                    or (raw > _UPPER).any()
+                    or not np.array_equal(np.clip(raw, _MIN, _MAX), actions)
+                ):
+                    raise ValueError("Issued and accepted commands differ")
     except (AttributeError, BadZipFile, EOFError, KeyError, TypeError) as error:
         raise ValueError("Invalid trial input archive") from error
     if (
@@ -131,7 +153,7 @@ class Trials:
             raise ValueError("Machine model differs from saved inputs")
         self._terrain = self._engine.terrain
         self._engine.monitor.audit = Audit(self._terrain)
-        self._screen = ContactScreen(self._terrain)
+        self._screen = self._terrain.screen
 
     def close(self):
         self._active = False
@@ -139,7 +161,7 @@ class Trials:
             self._camera.close()
             self._camera = None
 
-    def reset(self, jobs):
+    def reset(self, jobs, *, record=False):
         jobs = tuple(jobs)
         if len(jobs) != self.count or any(
             not isinstance(j, Scenario) or j.material != self.material for j in jobs
@@ -147,14 +169,15 @@ class Trials:
             raise ValueError("Expected a matching scenario for every world")
         self.close()
         self._jobs = jobs
-        self._actions = []
+        self._actions, self._issued, self._signals = [], [], []
+        self._results = None
         self._claims = np.zeros(self.count, bool)
         self.tick = 0
         self._engine.reset()
-        self._screen.peak.zero_()
         self._peaks = np.zeros((self.count, 2))
         self._peak_ticks = np.zeros((self.count, 2), dtype=int)
         initial = np.stack([j.bed(self.dx) for j in jobs])
+        self._traces = [Trace(h) for h in initial] if record else []
         self._terrain.height.assign(initial)
         oil = self._cpu.circuit.sample if self.device == "cpu" else self._engine.snapshot()[3]
         self._engine.monitor.audit.reset(initial, oil["stored"])
@@ -173,7 +196,7 @@ class Trials:
             v = self.data.qvel[None]
             pressure = self._cpu.circuit.sample["pressure"][None]
         else:
-            q, v, _, oil = self._engine.snapshot()
+            q, v, ctrl, oil = self._engine.snapshot()
             pressure = oil["pressure"]
         packets = [
             sensor.observe(self.tick, q[i], v[i], pressure[i])
@@ -188,6 +211,28 @@ class Trials:
             self.particles = particles[particles[:, 3] > 0]
         if self._camera is not None:
             packets[0].update(self._camera.observe(self.tick))
+        if self._traces:
+            if self.device == "cpu":
+                ctrl, oil = self.data.ctrl[None], self._cpu.circuit.sample.reshape(1)
+            t = self._terrain
+            raw = [
+                a.numpy()
+                for a in (
+                    t.tool.inventory,
+                    t.tracks.loads,
+                    t.wrench,
+                    t.height,
+                    t.compaction,
+                    t.tool.particles,
+                    t.tool._flight.velocity,
+                )
+            ]
+            for i, trace in enumerate(self._traces):
+                inv, loads, wrench, height, compaction, air, vel = (a[i] for a in raw)
+                trace.append(
+                    q[i], v[i], ctrl[i], oil[i], inv, loads, wrench[1], height, compaction, air, vel
+                )
+            self._signals.append(np.stack([np.r_[p["timestamp"], vector(p)] for p in packets]))
         return packets
 
     def step(self, actions):
@@ -205,6 +250,7 @@ class Trials:
         ):
             raise ValueError("Expected reachable swing, boom, arm, bucket and belt targets")
         self._active = False
+        self._issued.append(a.copy())
         self._actions.append(np.clip(a, _MIN, _MAX))
         commands = np.repeat(self._actions[-1][None], self.hz // FPS, axis=0)
         if self.device == "cpu":
@@ -215,7 +261,6 @@ class Trials:
         else:
             self._engine.run(commands)
         self.tick += 1
-        self._screen.observe()
         peaks = self._screen.peak.numpy()
         self._peak_ticks[peaks > self._peaks] = self.tick
         self._peaks[:] = peaks
@@ -268,6 +313,7 @@ class Trials:
                 self.tick == self.horizon and not row["complete"] and not row["claimed"]
             )
             results.append(row)
+        self._results = [row.copy() for row in results]
         return results
 
     def save_inputs(self, path):
@@ -275,7 +321,7 @@ class Trials:
         if not self._jobs:
             raise RuntimeError("Reset before saving inputs")
         config = dict(
-            schema=1,
+            schema=2,
             expected_model=self._signature,
             jobs=[vars(j) for j in self._jobs],
             dx=self.dx,
@@ -286,12 +332,21 @@ class Trials:
             site_sha256=_identity(self._jobs, self.dx),
         )
         actions = np.asarray(self._actions, dtype=float).reshape(-1, self.count, 6)
+        config["input_sha256"] = _binding(config, actions, self._claims)
+        evidence = {}
+        if self._traces and self._results is not None:
+            for i, trace in enumerate(self._traces):
+                for key, value in trace.arrays(self._results[i]).items():
+                    evidence[f"w{i}_{key}"] = value
+            evidence["signals"] = self._signals
         with Path(path).open("xb") as stream:
             np.savez_compressed(
                 stream,
                 config=json.dumps(config),
                 actions=actions,
                 claims=self._claims,
-                device=str(self.device),
+                issued=np.asarray(self._issued, dtype=float).reshape(actions.shape),
+                **provenance(self.device),
+                **evidence,
                 soil=json.dumps(vars(self.soil)),
             )

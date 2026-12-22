@@ -1,0 +1,231 @@
+"""State evidence for arbitrary drivers and independent checks of individual damaged channels."""
+
+import json
+import os
+
+import numpy as np
+import pytest
+
+from hma.world.dig import Dig
+from hma.world.scenario import Scenario
+from hma.world.verify import _flight, verify
+
+pytest.importorskip("warp")
+
+from hma.world.qualify import _cases
+from hma.world.trials import Trials, read_inputs
+
+
+@pytest.fixture(scope="module")
+def trace(tmp_path_factory):
+    path = tmp_path_factory.mktemp("record") / "hold.npz"
+    env = Trials(dx=0.1, horizon=10)
+    job = Scenario(83, "validation")
+    env.reset([job], record=True)
+    for action in job.commands()[:10]:
+        action[0] -= 0.02
+        env.step([action])
+    env.finish(claimed=[True])
+    env.save_inputs(path)
+    return path
+
+
+def test_unscheduled_driver_preserves_false_finish(trace):
+    report = verify(trace)
+    assert report["result"]["false_finish"] and not report["result"]["timeout"]
+    assert report["failures"] == [] and not report["events"]
+    assert len(report["source_sha256"]) == 64 and report["versions"]
+    w = Dig(replay=trace)
+    start = w.job.bed(0.1)
+    w.step(10)
+    assert w.finished
+    w.reset()
+    np.testing.assert_array_equal(start, w.height)
+
+
+@pytest.mark.parametrize(
+    "channel", ["issued", "retargeted", "signals", "summary", "missing", "no-source"]
+)
+def test_damaged_trace(trace, tmp_path, channel):
+    with np.load(trace, allow_pickle=False) as archive:
+        data = dict(archive)
+    if channel == "issued":
+        data["issued"][0, 0, 0] += 0.001
+    elif channel == "retargeted":
+        data["actions"][:, 0, 4:] = 1.25
+        data["issued"][:, 0, 4:] = 1.25
+    elif channel == "signals":
+        data["signals"][7, 0, 0] += 0.1
+    elif channel == "no-source":
+        del data["source_sha256"]
+    elif channel == "missing":
+        del data["w0_frames"]
+    else:
+        d = json.loads(data["w0_summary"].item())
+        d["complete"] = True
+        data["w0_summary"] = json.dumps(d)
+    path = tmp_path / "damaged.npz"
+    np.savez(path, **data)
+    if channel == "no-source":
+        with pytest.raises(ValueError, match="Missing recording provenance"):
+            verify(path)
+    elif channel in ("issued", "retargeted", "missing"):
+        with pytest.raises(ValueError, match="Issued|Invalid trial inputs|Missing state"):
+            verify(path)
+    else:
+        message = (
+            "Instrument mismatch at frame 7"
+            if channel == "signals"
+            else "Recorded result disagrees with complete"
+        )
+        report = verify(path)
+        assert message in report["failures"]
+        if channel == "signals":
+            assert report["inspect_wall"]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_ballistic_collapse_cannot_hide_behind_mass(legacy):
+    from types import SimpleNamespace
+
+    t = np.arange(3)[:, None] / 32
+    p = np.zeros((3, 3, 4))
+    p[:, :, 1] = [-0.28, 0, 0.28]
+    p[:, :, 2] = 2 - 4.905 * t**2
+    p[:, :, 3] = 1
+    v = np.zeros((3, 3, 3))
+    v[:, :, 2] = -9.81 * t
+    w = SimpleNamespace(
+        _slots=None if legacy else np.tile(np.arange(3), 3),
+        _packets=p.reshape(-1, 4),
+        _velocity=v.reshape(-1, 3),
+        _packet_offsets=np.arange(0, 10, 3),
+        _frames=np.zeros((3, 12)),
+    )
+    errors = []
+    assert _flight(w, errors)["packet_intervals"] > 0
+    assert errors == []
+    p[1, :, 1] = 0
+    _flight(w, errors)
+    assert errors == ["Ballistic discontinuity at frame 1"]
+
+
+def test_candidate_has_fine_grid_and_both_drivers():
+    cases = _cases("candidate")
+    assert ("reference", 0.025, 1024) in cases
+    assert {dx for kind, dx, hz in cases if kind == "interrupted"} == {0.025, 0.05}
+    assert len(_cases("campaign")) == 6
+
+
+@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
+def test_lane_trace_isolation(tmp_path):
+    jobs = [Scenario(2), Scenario(83)]
+    env = Trials(2, dx=0.1, device="cuda:0", horizon=4)
+    env.reset(jobs, record=True)
+    for a in np.stack([j.commands()[:4] for j in jobs], axis=1):
+        env.step(a)
+    results = env.finish(claimed=[False, True])
+    path = tmp_path / "batch.npz"
+    env.save_inputs(path)
+    assert read_inputs(path)[1] == jobs
+    for i, r in enumerate(results):
+        report = verify(path, lane=i)
+        assert not report["failures"]
+        assert report["result"]["false_finish"] == bool(i)
+        assert report["result"]["target_m3"] == r["target_m3"]
+
+
+def test_resume_requires_unchanged_source_settings_result_and_evidence(trace, tmp_path):
+    from hma.world.qualify import _checkpoint, _receipt_hash
+    from hma.world.recording import provenance
+
+    identity = dict(**provenance("cpu"), seed=83, profile="smoke")
+    path = tmp_path / "interrupted-256-100.npz"
+    path.write_bytes(trace.read_bytes())
+    args = (tmp_path, path.stem, identity, "interrupted", 0.1, 256)
+    with pytest.raises(ValueError, match="Unfinished evidence"):
+        _checkpoint(*args)
+    result = verify(path)
+    saved = dict(identity=identity, result=result, result_sha256=_receipt_hash(result))
+    receipt = path.with_suffix(".json")
+    receipt.write_text(json.dumps(saved))
+    assert _checkpoint(*args)["sha256"] == result["sha256"]
+    with pytest.raises(ValueError, match="different run"):
+        _checkpoint(tmp_path, path.stem, dict(identity, seed=84), *args[3:])
+    result["failures"].append("changed")
+    receipt.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="result changed"):
+        _checkpoint(*args)
+    result["failures"].clear()
+    receipt.write_text(json.dumps(saved))
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="evidence changed"):
+        _checkpoint(*args)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("steps", 2, "Substep count"),
+        ("longest_unsupported_s", 0.125, "Operating limit"),
+        ("residual_j", 1000, "Hydraulic energy"),
+    ],
+)
+def test_corrupt_summary(trace, tmp_path, field, value, expected):
+    with np.load(trace, allow_pickle=False) as archive:
+        data = dict(archive)
+    measurements = json.loads(data["w0_summary"].item())
+    measurements[field] = value
+    data["w0_summary"] = json.dumps(measurements)
+    path = tmp_path / "damaged.npz"
+    np.savez(path, **data)
+    assert any(reason.startswith(expected) for reason in verify(path)["failures"])
+
+
+def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_path):
+    from hma.world.experiment import _compare_trace, run
+
+    config, jobs, actions, claims = read_inputs(trace)
+    env = Trials(**config)
+    try:
+        run(env, jobs, actions, claimed=claims, record=True)
+        assert _compare_trace(trace, env) is None
+        with np.load(trace) as archive:
+            damaged = dict(archive)
+        damaged["w0_frames"][3, 0] += 0.01
+        path = tmp_path / "moved.npz"
+        np.savez(path, **damaged)
+        assert _compare_trace(path, env) == "w0_frames"
+        actions[2, 0, 4] = 0.5
+        run(env, jobs, actions, claimed=claims, record=True)
+        assert _compare_trace(trace, env) == "signals"
+    finally:
+        env.close()
+
+
+def test_contact_missed_by_the_recorded_summary(trace):
+    from hma.world.verify import _events
+
+    world = Dig(replay=trace)
+    original = world.height.copy()
+    world.step(5)
+    geom = world.data.geom("bucket_runner_1")
+    mesh = world.model.mesh(world.model.geom("bucket_runner_1").dataid[0])
+    vertex = world.model.mesh_vert[mesh.vertadr[0]] @ geom.xmat.reshape(3, 3).T + geom.xpos
+    i, j = np.floor((vertex[:2] + 10) / world._dx).astype(int)
+    cell = i * len(original) + j
+    ids = cell + np.arange(5)
+    ground = original.ravel()[ids]
+    rise = vertex[2] + 0.18 - ground[0]
+    for frame in (5, 6):
+        a, b = world._offsets[frame : frame + 2]
+        at = a + np.searchsorted(world._cells[a:b], ids)
+        h = ground + rise * np.array([1, -0.25, -0.25, -0.25, -0.25]) if frame == 5 else ground
+        world._cells = np.insert(world._cells, at, ids)
+        world._values = np.insert(world._values, at, np.column_stack([h, np.zeros(5)]), axis=0)
+        world._offsets[frame + 1 :] += 5
+    world._validate()
+    world.reset()
+    errors = []
+    assert _events(world, errors)["inspect_wall"]
+    assert "Unreported contact in replay" in errors

@@ -135,6 +135,8 @@ class Batch:
                 ],
             )
             wp.copy(self._before, d.qpos)
+            if self.monitor is not None:
+                self.monitor.begin()
             mjw.step2(self.m, d)
             wp.launch(
                 gpu.settle,

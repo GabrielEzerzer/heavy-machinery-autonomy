@@ -1,10 +1,69 @@
 # How to check a simulated excavation
 
-Could the same apparent result come from an impossible motion? Check both the recorded motion and the physical exchanges that produced it. A correct mass total alone cannot tell whether the bucket passed through steel or soil.
+A bucket can release the right mass while dropping it in the wrong place. Track the material through pickup, flight and landing, and challenge the measurements with a known error. Judge the job separately. A driver that stops halfway through a dump can produce a valid physics recording of an unfinished job.
+
+## Choose a check
+
+```mermaid
+flowchart TD
+    Edit[Change to the simulator or a driver] --> Unit[Run affected tests and reproduce the original fault]
+    Unit --> CI[Every push · CPU suite and coarse replay]
+    CI --> Change{What changed?}
+    Change -->|Physics or observations| Candidate[Working grid, finer timestep and affected devices]
+    Candidate --> Spatial{Contact or soil transport?}
+    Spatial -->|Yes| Patch[12.5 mm local reference and shifted catches]
+    Spatial -->|No| Review
+    Patch --> Review[Independent replay and challenge]
+    Change -->|Scenario or driver| Campaign[Matched validation jobs and new seeds]
+    Campaign --> Trace[Record disputed trials and claimed finishes]
+    Trace --> Review
+    Review --> Evidence{All required evidence present?}
+    Evidence -->|No| Missing[Incomplete · run the missing comparison]
+    Evidence -->|Yes| Checks{Do the physical checks agree?}
+    Checks -->|No or uncertain| Repro[Keep the failing input and isolate the first disagreement]
+    Repro --> Unit
+    Checks -->|Yes| Score[Judge the job and any finish claim]
+```
+
+Apply both branches when a change affects both. Before qualifying a simulator for a new driver, repeat the campaign on the selected simulator revision. Hold test sites back until the driver and criteria are fixed. These checks cover measured operating conditions. They cannot establish accuracy on an arbitrary site.
+
+## Run a batch
+
+Start on a clean revision. Use a separate directory outside the checkout for each command. Install the GPU extra for CUDA. Use `--device cpu` for the CPU path.
+
+```sh
+python -m pip install -e ".[dev]"
+python -m hma.world.qualify ../quick --profile smoke
+python -m hma.world.qualify ../candidate --profile candidate --device cuda:0
+python -m hma.world.refinement > ../patch.json
+python -m hma.world.qualify ../movement --profile campaign --device cuda:0
+```
+
+| When | Evidence | What it can decide |
+| --- | --- | --- |
+| Editing or reproducing a defect | Affected tests and the optional 100 mm smoke run | Does a small control still fail for the right reason? |
+| Every push | CPU suite, including a complete 72 s reference at 100 mm and damaged recordings | Have events, invariants or rejection paths regressed? |
+| Simulation PR | Candidate at 25 mm and 256, 512 and 1,024 Hz, plus 50 mm at 256 Hz. Interrupted trial at 25 and 50 mm | Are both passes and a different driver stable under refinement? |
+| Contact or discharge change | Local patches from 100 to 12.5 mm, narrow receivers, rotating pours and camera views | Does the result depend on column boundaries, orientation or outlet sampling? |
+| Before changing the driver, scoring rule or accepted simulation | Six validation sites crossed with six uniform soils at 100 mm. Repeat flagged cases at working resolution | Can a change of site, material or command expose a fault? |
+
+The smoke and candidate runs use two drivers. The reference follows a known schedule. The [second driver](../src/hma/world/challenge.py) pauses a draw, reverses briefly, waits for measured swing position and interrupts its pour using joint readings. It sees only the assignment and instruments. It must leave mass both in the bucket and in flight. Its motion need not visit particular stages. Neither driver learns.
+
+Every reference case includes isolated [exchange checks](../src/hma/world/exchanges.py). They reconstruct pickup, storage, release, side spill, flight and impact separately. A missing recoil, a one-step velocity kick and a spatially collapsed pour must be detected. The 120 kg stationary pour uses a 100 mm catch across an 850 mm opening. A uniform sheet predicts 14.12 kg fully inside and 7.06 kg at the edge. Scan the opening in 0.1 mm increments. The sampling budget is 1.5 kg at 256 and 512 Hz and 0.5 kg at 1,024 Hz, roughly three to six individual packet masses at those rates. This checks quadrature of the stipulated distribution. It does not measure real grain dispersion.
+
+For both drivers the runner collapses the fullest airborne frame in memory while preserving its mass. It requires the replay check to name that frame. The original archive stays unchanged. New recordings identify packets by storage slot. For each packet present at both ends of a 1/32 s interval, require unchanged mass and ballistic position and velocity within 10 micrometres and 10 micrometres/s. These are rounding allowances. The verifier also limits new airborne mass to recorded release. For a disappearing packet, bound the swept path against the higher of the two recorded surfaces with one cell of vertical allowance. Require positive soil gain within 0.85 m of the projected landing points to account for at least 90% of the landed mass, allowing credit for simultaneous cutting up to the loss measured in the same neighbourhood. Allow movement elsewhere only within reach of the tracks, bucket, impact spread or a pre-existing slope that could relax in one frame. For slope movement outside those sources, require the surface to stay within the previous neighbourhood’s height range. Groups of changed patches isolated from all sources must conserve mass separately. Transfers within one connected region or within one frame can still be ambiguous. Recorded hydraulic, work, resistance and tilt extrema must cover the samples retained at decision times. Older recordings lack velocities and retain only a partial three-frame check.
+
+Read the JSON status before using the numbers. `failed` means a check failed, `inspect` withholds acceptance for contact review and `incomplete` means required evidence is missing or inconsistent. All three exit unsuccessfully. A comparison outside tolerance calls for investigation. In the patch report inspect `failures` by case and cell size, including coarse grids. A successful command alone does not qualify every grid. In the campaign inspect each job's `complete`, `timeout` and `false_finish` separately. A valid unfinished job is an ordinary outcome.
+
+### Reproduce a disagreement
+
+Each completed case gets a JSON report beside its compressed archive. Rerun the same command to reuse completed cases. The runner checks revision, code digest, package versions, settings, result digest and file digests. A source change during measurement invalidates the case. An archive without a completed report needs a fresh output directory. Digests detect accidental changes. They cannot authenticate the producer.
+
+Keep the accepted recordings, compact reports and smallest failing inputs. Retain the raw failure until a smaller reproduction gives the same error. Share the same read-only files for review. Keep campaign inputs by default and enable full state recording only for selected cases. After checking reproducibility, remove disposable repeats and rendered views that can be regenerated. Never put run directories in the checkout.
 
 ## Record once, replay independently
 
-The test suite runs a 72 s CPU dig on 100 mm cells, replays both passes and challenges the result with a damaged load trace. It runs on every branch push through the existing CI job. The coarse run checks events and accounting. It cannot establish convergence.
+The test suite runs a 72 s CPU dig on 100 mm cells, replays both passes and checks isolated faults in motion, contact, pickup, delivery and stopping. It runs on every branch push through the existing CI job. The coarse run checks events and accounting. It cannot establish convergence.
 
 ```sh
 python -m pip install -e ".[dev]"
@@ -20,7 +79,7 @@ python -m hma.world.verify ../candidate.npz
 python -m hma.world --scene dig --replay ../candidate.npz
 ```
 
-The report identifies the exact recording by SHA-256. Keep it with the producing revision, device, package versions, settings and commands. The archive stores the model signature, commands, device and versions. The signature identifies the machine geometry and dynamics parameters. It does not identify the contact code. Create a fresh recording after changing that code.
+The report identifies the exact recording by SHA-256. Keep it with the producing revision, device, package versions, settings and commands. The archive stores the model signature, commands, device and versions. The model signature identifies machine geometry and dynamics. The source digest covers Python files in the world and machine packages. Create a fresh recording after changing that code.
 
 Use the same commands and material for the previous accepted case and a finer integration step. For example, on CUDA run the following from the project root.
 
@@ -30,7 +89,7 @@ python -m hma.world.verify ../candidate.npz --reference ../fine.npz
 python -m hma.world.verify ../candidate.npz --reference ../accepted.npz
 ```
 
-The verifier reads every mass update. The following checks apply to this script.
+The verifier reads every recorded mass update. The following checks apply to this script.
 
 - Both tracks must remain loaded after settling. While parked, the base must stay within 50 mm of its start.
 - Compare pose increments with the trapezoidal integral of recorded velocities. Flag a discrepancy over 10 mm or 0.01 rad in one frame, or 50 mm or 0.05 rad accumulated. During the straight drive, each belt must travel within 300 mm of the base.
@@ -39,7 +98,7 @@ The verifier reads every mass update. The following checks apply to this script.
 - The bucket must reach the receiving side. At each release the mass in flight within 600 mm of the lip must cover the amount released in that frame. No airborne packet may lie more than one cell width underground during the dump. Allow flight to finish during retraction. A nonadhesive load must empty. Sticky material can leave residue.
 - The machine must advance 7 m before braking, cover more than 7.5 m in total and stop. Displacement must agree with integrated replay velocity within 50 mm per axis throughout travel.
 
-A nonzero exit indicates a failed check or an invalid input. A change over 10% in either carry or the total cut requires investigation. Compare an intentional change against the finer run before accepting a new baseline. Never overwrite the failing evidence to obtain a pass.
+A nonzero exit indicates a failed check or an invalid input. Investigate changes above 10% in either carry, total cut or positive motor work and above 20% in peak resistance. Older recordings lack the two force and work measurements. The interrupted trial compares released and retained mass separately. Compare an intentional change against the finer run before accepting a new baseline. Never overwrite the failing evidence to obtain a pass.
 
 When `inspect_wall` is true, inspect the reported frames and nearby frames at quarter speed. Compare the nearest-column peak at `nearest_frame` with the interpolated peak at `depth_frame`. The fraction counts mesh vertices at the peak interpolated depth, without weighting by area. At a sharp edge, an isolated vertex can lie below a high neighbour. Check whether a steel face crosses intact material without moving it or meeting resistance. A warning needs a recorded explanation or a fix.
 

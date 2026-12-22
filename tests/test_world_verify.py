@@ -1,72 +1,496 @@
-"""Replay a real CPU excavation in CI and challenge the physical checks with a valid archive."""
+"""Record one coarse CPU dig, then damage one physical exchange at a time in a still-valid archive.
+Each control must trip only the check written for it, so one check cannot hide behind another.
+"""
 
+import re
+import sys
 from copy import deepcopy
+from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from hma.world.dig import FPS, Dig
-from hma.world.verify import _compare, verify
+import hma.world.verify as checks
+from hma.world.articulation import sync
+from hma.world.dig import FPS, Dig, schedule
+from hma.world.drive import RADIUS
+from hma.world.material import SOILS
+from hma.world.verify import _compare, _overlap, _pass, main, verify
+
+_STAGES = schedule()[1]
+_AT = {name: _STAGES.index(name) for name in dict.fromkeys(_STAGES)}
+_SAND = SOILS["sand"]
+_STICKY = replace(_SAND, adhesion=500.0)
+_KG = _SAND.density * 0.1**2
+_SIDE, _FAR_PILE = 0, 199
+_NQ = 21
+_ROLLERS = [(11 + i, 10 + i, 1 / RADIUS) for i in range(10)]
+_ARRAYS = {
+    "frames": "_frames",
+    "oil": "_oil",
+    "offsets": "_offsets",
+    "cells": "_cells",
+    "values": "_values",
+    "particles": "_packets",
+    "packet_offsets": "_packet_offsets",
+    "slots": "_slots",
+    "packet_velocity": "_velocity",
+}
 
 
-def test_two_pass_recording_and_missing_support(tmp_path):
-    path = tmp_path / "coarse.npz"
+@pytest.fixture(scope="module")
+def recording(tmp_path_factory):
+    path = tmp_path_factory.mktemp("dig") / "coarse.npz"
     live = Dig(device="cpu", dx=0.1)
     live.record(path)
-    result = verify(path)
+    with np.load(path, allow_pickle=False) as archive:
+        data = dict(archive)
+    return SimpleNamespace(path=path, data=data, live=live.earthwork(), result=verify(path))
+
+
+@pytest.fixture(scope="module")
+def world(recording):
+    return Dig(replay=recording.path)
+
+
+def test_undamaged_two_pass_recording_passes_every_check(recording):
+    result = recording.result
     assert not result["failures"]
-    assert result["final"] == live.earthwork()
+    assert result["final"] == recording.live
     assert result["final"]["delivered_kg"] > 200
     for event in result["passes"]:
         assert event["carry_kg"] > 50
         assert event["delivery_kg"] == pytest.approx(event["carry_kg"], abs=0.1)
-    candidate = deepcopy(result)
-    candidate["passes"][1]["carry_kg"] *= 0.85
-    _compare(candidate, result)
-    assert candidate["relative_change"]["carry_2"] == pytest.approx(-0.15)
-    assert any("10%" in error for error in candidate["failures"])
-    with np.load(path, allow_pickle=False) as archive:
-        data = dict(archive)
-    frames = data["frames"]
-    swing = live._stages.index("Swing 1")
-    drive = live._stages.index("Drive")
-    nq = live.model.nq
-    valid = frames.copy()
-    frames[FPS:swing, 8] -= 0.14 * np.sin(np.linspace(0, np.pi, swing - FPS))
-    frames[drive:, 11:nq] = frames[drive, 11:nq]
-    frames[drive:, nq + 10 : nq + live.model.nv] = 0
-    frames[live._stages.index("Return 1") + 1 :, -12:-10] += 0.01
-    np.savez(path, **data)
-    errors = verify(path)["failures"]
-    for reason in ("Cut above soil", "Pose disagrees", "Belt travel", "Unexpected cutting"):
-        assert any(reason in error for error in errors), reason
-    frames[:] = valid
-    frames[FPS, -8:-6] = 0
-    frames[swing + 5 : swing + 30, -8:-6] = 0
-    frames[:, -6:] = 0
-    frames[live._stages.index("Stow"), 1] = 4
-    frames[swing : live._stages.index("Retract 1"), 7] = frames[swing, 7]
-    frames[drive:-1, :nq] = frames[drive, :nq]
-    frames[drive:-1, nq : nq + 3] = 0
-    packets = data["particles"]
-    receiving = packets[:, 1] > 2
-    packets[receiving, 2] -= 5
-    packets[receiving, 3] *= 0.1
-    frames[:, -11] += 0.9 * frames[:, -9]
-    frames[:, -9] *= 0.1
-    data["values"][data["cells"] % 200 >= 120, 0] *= 0.1
-    np.savez(path, **data)
-    errors = verify(path)["failures"]
-    for reason in (
-        "Settled loads",
-        "support",
-        "Missing swing",
-        "swing force",
-        "Parked",
-        "Release away",
-        "underground",
-        "empty",
-        "Drive displacement disagrees with recorded velocity",
-        "Insufficient progress before braking",
+
+
+def test_reference_comparison_limits_change_and_needs_a_passing_reference(recording):
+    reference = recording.result
+    for scale, failed in ((0.85, True), (0.91, False), (1.09, False), (1.11, True)):
+        candidate = deepcopy(reference)
+        candidate["passes"][1]["carry_kg"] *= scale
+        _compare(candidate, reference)
+        assert candidate["relative_change"]["carry_2"] == pytest.approx(scale - 1)
+        assert candidate["failures"] == (["Carry or total cut changed by more than 10%"] * failed)
+    candidate = deepcopy(reference)
+    candidate["final"]["cut_kg"] *= 1.11
+    _compare(candidate, reference)
+    assert candidate["failures"]
+    for key, limit in (("positive_work_j", 0.1), ("peak_resistance_n", 0.2)):
+        candidate = deepcopy(reference)
+        candidate["monitor"][key] *= 1 + limit + 0.01
+        _compare(candidate, reference)
+        assert candidate["failures"] == [f"{key} changed by more than {limit:.0%}"]
+    for change in (
+        {"inspect_wall": True},
+        {"failures": ["Backward draw at frame 1"]},
+        {"material": "clay"},
     ):
-        assert any(reason in error for error in errors), reason
+        with pytest.raises(ValueError, match="passing reference"):
+            _compare(deepcopy(reference), reference | change)
+
+
+def test_other_schedules_and_steel_outside_the_bed_are_refused(recording, world, tmp_path):
+    commands = schedule(legacy=True)[0]
+    count = len(commands) + 1
+    data = recording.data
+    legacy = {k: data[k] for k in ("device", "material", "versions", "dx", "hz", "model_sha256")}
+    legacy |= dict(
+        commands=commands,
+        frames=np.repeat(data["frames"][:1], count, axis=0),
+        oil=np.repeat(data["oil"][1:2], count),
+        offsets=np.zeros(count + 1, np.int64),
+        cells=np.zeros(0, np.int32),
+        values=np.zeros((0, 2), np.float32),
+    )
+    path = tmp_path / "legacy.npz"
+    np.savez(path, **legacy)
+    assert Dig(replay=path).commands.shape == commands.shape
+    with pytest.raises(ValueError, match="two-pass schedule"):
+        verify(path)
+    w = _load(world, data)
+    w.data.qpos[0] = 12
+    sync(w.model, w.data)
+    with pytest.raises(ValueError, match="outside the bed"):
+        _overlap(w, "bucket_shell")
+
+
+def test_command_line_exits_on_failed_checks_and_invalid_input(
+    recording, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(checks, "_pass", lambda *_: {"steel": {}})
+    monkeypatch.setattr(sys, "argv", ["verify", str(recording.path)])
+    main()
+    assert '"failures": []' in capsys.readouterr().out
+    data = deepcopy(recording.data)
+    _rolling(data)
+    damaged = tmp_path / "damaged.npz"
+    np.savez(damaged, **data)
+    invalid = tmp_path / "invalid.npz"
+    invalid.write_text("not a recording")
+    for path in (damaged, invalid):
+        monkeypatch.setattr(sys, "argv", ["verify", str(path)])
+        with pytest.raises(SystemExit) as stop:
+            main()
+        assert stop.value.code == 1
+
+
+def _kind(failure):
+    return re.sub(r" at frame \d+$", "", failure)
+
+
+def _bump(n):
+    return np.sin(2 * np.pi * np.linspace(0, 1, n))
+
+
+def _ramp(n):
+    return np.sin(np.pi * np.linspace(0, 1, n)) ** 2
+
+
+def _move(frames, dofs, start, rate, metres):
+    shape = np.r_[0, np.cumsum((rate[1:] + rate[:-1]) / (2 * FPS))]
+    gain = metres / shape.max()
+    end = start + len(rate)
+    for q, v, scale in dofs:
+        frames[start:end, q] += gain * scale * shape
+        frames[end:, q] += gain * scale * shape[-1]
+        frames[start:end, _NQ + v] += gain * scale * rate
+
+
+def _travel(frames, start, rate, metres):
+    _move(frames, [(0, 0, 1), *_ROLLERS], start, rate, metres)
+
+
+def _edit(data, frame, cell, kg, until=None):
+    offsets, cells, values = data["offsets"], data["cells"], data["values"]
+    owner = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
+    for at in (frame, until):
+        if at is None:
+            continue
+        a, b = offsets[at : at + 2]
+        if cell in cells[a:b]:
+            continue
+        earlier = (cells == cell) & (owner < at)
+        row = values[earlier][-1] if earlier.any() else np.zeros(2, np.float32)
+        position = a + np.searchsorted(cells[a:b], cell)
+        cells = np.insert(cells, position, cell)
+        values = np.insert(values, position, row, axis=0)
+        owner = np.insert(owner, position, at)
+        offsets[at + 1 :] += 1
+    span = (cells == cell) & (owner >= frame) & (owner < (until or len(offsets)))
+    values[span, 0] += np.float32(kg / _KG)
+    data["cells"], data["values"] = cells, values
+
+
+def _packet(data, frame, xyz, kg):
+    starts = data["packet_offsets"]
+    data["particles"] = np.insert(data["particles"], starts[frame], [*xyz, kg], axis=0)
+    data["slots"] = np.insert(data["slots"], starts[frame], 0)
+    data["packet_velocity"] = np.insert(data["packet_velocity"], starts[frame], np.zeros(3), axis=0)
+    starts[frame + 1 :] += 1
+
+
+def _packets(data, frame):
+    a, b = data["packet_offsets"][frame : frame + 2]
+    return data["particles"][a:b]
+
+
+def _load(world, data, soil=_SAND):
+    for key, name in _ARRAYS.items():
+        setattr(world, name, data[key])
+    world.soil = soil
+    world._validate()
+    world.reset()
+    return world
+
+
+def _at(world, data, frame):
+    _load(world, data).step(frame)
+    return world
+
+
+def _cell(xy):
+    return int(
+        np.ravel_multi_index(tuple(np.floor((np.asarray(xy) + 10) / 0.1).astype(int)), (200, 200))
+    )
+
+
+def _losses(world, data, frame):
+    w = _at(world, data, frame - 1)
+    tip = w.data.site("bucket_tip").xpos
+    change = slice(data["offsets"][frame], data["offsets"][frame + 1])
+    cells = data["cells"][change]
+    loss = w.height.ravel()[cells] + w.compaction.ravel()[cells] - data["values"][change].sum(1)
+    xy = (np.column_stack(np.unravel_index(cells, w.height.shape)) + 0.5) * 0.1 - 10
+    local = (loss > 0) & (np.linalg.norm(xy - tip[:2], axis=1) < 0.85)
+    return cells[local], loss[local] * _KG
+
+
+def _quiet_flight(data):
+    released = data["frames"][:, -9]
+    for frame in range(_AT["Dump 1"], _AT["Return 1"]):
+        if len(_packets(data, frame)) and released[frame] == released[frame - 1]:
+            return frame
+    raise AssertionError("No flight without release in the first dump")
+
+
+def _pose_step(data):
+    data["frames"][_AT["Stow"] + 56, 7] += 0.02
+
+
+def _pose_drift(data):
+    data["frames"][_AT["Stow"] + 16 : _AT["Stow"] + 96, _NQ + 6] += 0.064
+
+
+def _settled(data):
+    data["frames"][FPS, -8:-6] *= 0.97
+
+
+def _unsupported(data):
+    data["frames"][_AT["Along cut"] + 64, -8] = 0
+
+
+def _rehandled(data):
+    data["frames"][_AT["Return 1"] + 1 :, -12:-10] += 0.01
+
+
+def _crept(data):
+    _move(data["frames"], [(1, 1, 1)], _AT["Stow"], _bump(97), 0.08)
+
+
+def _slipping(data):
+    _move(data["frames"], _ROLLERS, _AT["Drive"], _ramp(len(data["frames"]) - _AT["Drive"]), -0.4)
+
+
+def _drive_drift(data):
+    f = data["frames"]
+    f[_AT["Stow"] + 56 : _AT["Stow"] + 64, _NQ] += 0.16
+    f[_AT["Along cut"] + 48 : _AT["Along cut"] + 64, _NQ] -= 0.16
+
+
+def _late(data):
+    _travel(data["frames"], _AT["Brake"] - 96, _bump(193), -0.35)
+
+
+def _rolling(data):
+    data["frames"][-1, _NQ] = 0.05
+
+
+def _short(data):
+    _travel(data["frames"], _AT["Brake"], _ramp(len(data["frames"]) - _AT["Brake"]), -0.25)
+
+
+_WHOLE_RUN = {
+    _pose_step: "Pose disagrees with velocity",
+    _pose_drift: "Pose disagrees with velocity",
+    _settled: "Settled loads differ from machine weight by more than 1%",
+    _unsupported: "Missing track support after settling",
+    _rehandled: "Unexpected cutting during Return 1",
+    _crept: "Parked machine moved more than 50 mm",
+    _slipping: "Belt travel disagrees with base motion",
+    _drive_drift: "Drive displacement disagrees with recorded velocity",
+    _late: "Insufficient progress before braking",
+    _rolling: "Incomplete drive or failure to stop",
+    _short: "Incomplete drive or failure to stop",
+}
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"), _WHOLE_RUN.items(), ids=[d.__name__ for d in _WHOLE_RUN]
+)
+def test_each_whole_run_check_rejects_only_its_damage(
+    recording, tmp_path, monkeypatch, damage, reason
+):
+    data = deepcopy(recording.data)
+    damage(data)
+    path = tmp_path / "damaged.npz"
+    np.savez(path, **data)
+    monkeypatch.setattr(checks, "_pass", lambda *_: {"steel": {}})
+    assert {_kind(f) for f in verify(path)["failures"]} == {reason}
+
+
+def _hover(world, data):
+    _move(data["frames"], [(2, 2, 1)], _AT["Cut 1"], _bump(89), 0.3)
+
+
+def _cut_away(world, data):
+    frame = _AT["Cut 1"] + 32
+    cells, loss = _losses(world, data, frame)
+    for cell, kg in zip(cells, loss, strict=True):
+        _edit(data, frame, cell, 0.2 * kg)
+    _edit(data, frame, _SIDE, -0.2 * loss.sum())
+
+
+def _backward(world, data):
+    _move(data["frames"], [(9, 8, 1)], _AT["Cut 1"] + 32, _bump(13), -0.06)
+
+
+def _sideways(world, data):
+    f = data["frames"]
+    entry = int(np.argmax(f[:, -12] > f[_AT["Enter 1"], -12]))
+    _move(f, [(7, 6, 1)], entry - 8, _bump(33), 0.02)
+
+
+def _sunk(world, data):
+    _move(data["frames"], [(2, 2, 1)], _AT["Curl 1"], _bump(41), -0.12)
+
+
+def _heavy(world, data):
+    data["frames"][_AT["Swing 1"] + 1 : _AT["Tip 1"] + 1, -1] *= 1.1
+
+
+def _early_release(world, data):
+    frame = _AT["Swing 1"] + 4
+    tip = _at(world, data, frame).data.site("bucket_tip").xpos.copy()
+    data["frames"][frame:, [-12, -9]] += 0.05
+    _edit(data, frame, _SIDE, -0.05)
+    _packet(data, frame, tip, 0.05)
+    _edit(data, frame + 1, _cell(tip[:2]), 0.05)
+
+
+def _detached(world, data):
+    frame = _AT["Tip 1"] + 60
+    _packets(data, frame)[:, 2] += 2
+
+
+def _gained(world, data):
+    frame = _AT["Swing 1"] + 40
+    data["frames"][frame:, -12:-10] += 0.2
+    _edit(data, frame, _SIDE, -0.2)
+
+
+def _buried(world, data):
+    _packets(data, _quiet_flight(data))[:, 2] -= 1
+
+
+def _hidden_landing(world, data):
+    frame = _quiet_flight(data)
+    _edit(data, frame, _SIDE, 1, until=frame + 1)
+    _edit(data, frame, _FAR_PILE, -1, until=frame + 1)
+
+
+def _retained(world, data):
+    frame = _AT["Curl 1"] + 16
+    cells, loss = _losses(world, data, frame)
+    for cell, kg in zip(cells, loss, strict=True):
+        _edit(data, frame, cell, -kg / loss.sum())
+    data["frames"][frame:, -12:-10] += 1
+
+
+def _misplaced(world, data):
+    frame = _AT["Return 1"]
+    i, j = np.unravel_index(np.argmax(_at(world, data, frame).height[:, 120:]), (200, 80))
+    _edit(data, frame, int(i * 200 + j + 120), -1)
+    _edit(data, frame, _SIDE, 1)
+
+
+def _still_flying(world, data):
+    frame = _AT["Return 1"]
+    _edit(data, frame, _SIDE, -0.2, until=frame + 1)
+    _packet(data, frame, (-9.95, -9.95, 1), 0.2)
+
+
+_PASS = [
+    (_hover, _SAND, {"Cut above soil"}),
+    (_cut_away, _SAND, {"Cut away from bucket"}),
+    (_backward, _SAND, {"Backward draw"}),
+    (_sideways, _SAND, {"Pass 1 missing or misaligned entry"}),
+    (_sunk, _SAND, {"Pass 1 underside exceeds 50 mm"}),
+    (_heavy, _SAND, {"Pass 1 swing force disagrees with carried weight"}),
+    (_early_release, _SAND, {"Missing swing to receiving area"}),
+    (_detached, _SAND, {"Release away from bucket"}),
+    (_gained, _SAND, {"Load changed in swing"}),
+    (_buried, _SAND, {"Airborne material underground"}),
+    (_hidden_landing, _SAND, {"Delivery and flight disagree"}),
+    (_retained, _SAND, {"Pass 1 did not empty into the receiving area"}),
+    (_retained, _STICKY, set()),
+    (_misplaced, _STICKY, {"Pass 1 release did not reach the receiving area"}),
+    (_still_flying, _SAND, {"Pass 1 missing pickup, flight or landing"}),
+]
+
+
+@pytest.mark.parametrize(
+    ("damage", "soil", "expected"),
+    _PASS,
+    ids=[d.__name__ + ("_sticky" if soil is _STICKY else "") for d, soil, _ in _PASS],
+)
+def test_each_pass_check_rejects_only_its_damage(world, recording, damage, soil, expected):
+    data = deepcopy(recording.data)
+    damage(world, data)
+    failures = []
+    _pass(_load(world, data, soil), 1, failures)
+    assert {_kind(f) for f in failures} == expected
+
+
+def test_packet_above_bed_cannot_vanish(recording):
+
+    world = Dig(replay=recording.path)
+    start, end = world._packet_offsets[_AT["Tip 1"] : _AT["Return 1"] + 1][[0, -1]]
+    slot = world._slots[start]
+    affected = world._slots[start:end] == slot
+    world._packets[start:end, 2][affected] += 0.4
+    last = start + np.flatnonzero(affected)[-1]
+    arrival = np.searchsorted(world._packet_offsets, last, side="right")
+    failures = []
+    checks._terrain_events(world, failures)
+    assert failures == [f"Packet disappeared above ground at frame {arrival}"]
+
+
+def test_remote_mass_transfer_cannot_cancel_by_next_tick(recording, world):
+
+    data = deepcopy(recording.data)
+    _edit(data, 40, _SIDE, 1, until=41)
+    _edit(data, 40, 39999, -1, until=41)
+    w = _load(world, data)
+    failures = []
+    checks._terrain_events(w, failures)
+    assert failures == ["Unexplained terrain change at frame 40"]
+
+
+def test_pile_must_form_near_landing(recording, world):
+    data = deepcopy(recording.data)
+    cells = data["cells"]
+    cells[cells % 200 >= 120] += 40 * 200
+    for a, b in zip(data["offsets"][:-1], data["offsets"][1:], strict=True):
+        order = np.argsort(cells[a:b])
+        cells[a:b] = cells[a:b][order]
+        data["values"][a:b] = data["values"][a:b][order]
+    failures = []
+    checks._terrain_events(_load(world, data), failures)
+    assert [_kind(f) for f in failures] == ["Landing away from deposit"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "shaft_j",
+        "positive_work_j",
+        "peak_resistance_n",
+        "peak_tilt_rad",
+        "max_pressure_pa",
+        "max_power_w",
+    ],
+)
+def test_summary_cannot_undercut_recorded_samples(world, recording, monkeypatch, key):
+    w = _load(world, recording.data)
+    monkeypatch.setitem(w.summary, key, 0)
+    if key == "shaft_j":
+        monkeypatch.setitem(w.summary, "residual_j", 0.0)
+    errors = []
+    checks._measurements(w, errors)
+    assert errors == [f"Recorded {key} below observed samples"]
+
+
+def test_independent_slopes_cannot_trade_material():
+    x = np.array([8, 10, 90, 91, 92])
+    y = np.array([7, 9, 3, 5, 6])
+    free = np.zeros(5, bool)
+    change = np.array([0.02, -0.02, -0.05, 0.03, 0.02])
+    assert checks._balanced_slopes(x, y, 2, free, change)
+    change[0] += 0.001
+    change[-1] -= 0.001
+    assert not checks._balanced_slopes(x, y, 2, free, change)
+    free[0] = True
+    assert not checks._balanced_slopes(x, y, 2, free, change)
+    free[2] = True
+    assert checks._balanced_slopes(x, y, 2, free, change)
