@@ -9,7 +9,10 @@ from pathlib import Path
 
 import numpy as np
 
+from hma.machine.model import ASSETS
+from hma.world.articulation import articulated_model
 from hma.world.challenge import interrupted
+from hma.world.cycle import _signature
 from hma.world.dig import Dig
 from hma.world.exchanges import exchanges
 from hma.world.experiment import run
@@ -17,7 +20,7 @@ from hma.world.material import SOILS
 from hma.world.monitor import Audit
 from hma.world.recording import provenance
 from hma.world.scenario import Scenario
-from hma.world.trials import Trials
+from hma.world.trials import Trials, read_inputs
 from hma.world.verify import _compare, _flight, verify
 
 
@@ -138,30 +141,61 @@ def _receipt_hash(result):
     return hashlib.sha256(json.dumps(result, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def _asset_hash():
+    digest = hashlib.sha256()
+    for path in sorted(ASSETS.iterdir()):
+        if path.suffix in (".obj", ".xml"):
+            digest.update(path.name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _check_evidence(path, result, kind, device, dx, hz):
+    if kind in SOILS:
+        files = result["inputs"]
+        width = 1 if device == "cpu" else 6
+        expected = {f"{path.stem}-{i}.npz" for i in range(0, 6, width)}
+        if set(files) != expected or len(result["results"]) != 6:
+            raise ValueError(f"{path.stem} incomplete batch")
+    else:
+        files = {path.name: result["sha256"]}
+    if any(_digest(path.with_name(key)) != value for key, value in files.items()):
+        raise ValueError(f"{path.stem} evidence changed")
+    model = articulated_model(tracks=True, soil_dx=dx)
+    model.opt.timestep = 1 / hz
+    signature = _signature(model)
+    if kind in SOILS:
+        for key in files:
+            config, *_ = read_inputs(path.with_name(key))
+            if config["expected_model"] != signature:
+                raise ValueError(f"{key} uses a different machine model")
+    elif result["model_sha256"] != signature:
+        raise ValueError(f"{path.stem} uses a different machine model")
+
+
 def _checkpoint(folder, name, identity, kind, dx, hz):
     path = folder / f"{name}.npz"
     receipt = path.with_suffix(".json")
-    if receipt.exists():
+    if _asset_hash() != identity.get("assets_sha256"):
+        raise ValueError(f"{name} machine assets changed")
+    resume = receipt.exists()
+    if resume:
         saved = json.loads(receipt.read_text(encoding="utf-8"))
         if saved["identity"] != identity:
             raise ValueError(f"{name} belongs to a different run")
         result = saved["result"]
         if _receipt_hash(result) != saved["result_sha256"]:
             raise ValueError(f"{name} result changed")
-        files = result.get("inputs") if kind in SOILS else {path.name: result["sha256"]}
-        if kind in SOILS:
-            width = 1 if identity["device"] == "cpu" else 6
-            expected = {f"{path.stem}-{i}.npz" for i in range(0, 6, width)}
-            if set(files) != expected or len(result["results"]) != 6:
-                raise ValueError(f"{name} incomplete batch")
-        if not files or any(_digest(folder / key) != value for key, value in files.items()):
-            raise ValueError(f"{name} evidence changed")
+    else:
+        if path.exists() or (kind in SOILS and any(folder.glob(f"{name}-*.npz"))):
+            raise ValueError("Unfinished evidence exists, preserve it and use a new directory")
+        result = _measure(path, kind, identity["device"], dx, hz, identity["seed"])
+        if provenance(identity["device"])["source_sha256"] != identity["source_sha256"]:
+            raise ValueError("Source changed during run")
+        if _asset_hash() != identity["assets_sha256"]:
+            raise ValueError(f"{name} machine assets changed")
+    _check_evidence(path, result, kind, identity["device"], dx, hz)
+    if resume:
         return result
-    if path.exists() or (kind in SOILS and any(folder.glob(f"{name}-*.npz"))):
-        raise ValueError("Unfinished evidence exists, preserve it and use a new directory")
-    result = _measure(path, kind, identity["device"], dx, hz, identity["seed"])
-    if provenance(identity["device"])["source_sha256"] != identity["source_sha256"]:
-        raise ValueError("Source changed during run")
     with receipt.open("x", encoding="utf-8") as f:
         json.dump(
             dict(identity=identity, result=result, result_sha256=_receipt_hash(result)),
@@ -173,7 +207,7 @@ def _checkpoint(folder, name, identity, kind, dx, hz):
 
 def qualify(folder, profile, device, seed):
     folder.mkdir(parents=True, exist_ok=True)
-    identity = dict(**provenance(device), seed=seed, profile=profile)
+    identity = dict(**provenance(device), assets_sha256=_asset_hash(), seed=seed, profile=profile)
     reports = {}
     failures = []
     inspect = []

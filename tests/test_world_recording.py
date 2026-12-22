@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -258,10 +259,10 @@ def test_lane_trace_isolation(tmp_path):
 
 
 def test_resume_requires_unchanged_source_settings_result_and_evidence(trace, tmp_path):
-    from hma.world.qualify import _checkpoint, _receipt_hash
+    from hma.world.qualify import _asset_hash, _checkpoint, _receipt_hash
     from hma.world.recording import provenance
 
-    identity = dict(**provenance("cpu"), seed=83, profile="smoke")
+    identity = dict(**provenance("cpu"), assets_sha256=_asset_hash(), seed=83, profile="smoke")
     path = tmp_path / "interrupted-256-100.npz"
     path.write_bytes(trace.read_bytes())
     args = (tmp_path, path.stem, identity, "interrupted", 0.1, 256)
@@ -283,6 +284,80 @@ def test_resume_requires_unchanged_source_settings_result_and_evidence(trace, tm
     path.write_bytes(path.read_bytes()[:-1])
     with pytest.raises(ValueError, match="evidence changed"):
         _checkpoint(*args)
+
+
+def test_qualification_rejects_shifted_arm(trace, tmp_path, monkeypatch):
+    from hma.world import qualify
+
+    read = Path.read_bytes
+
+    def shifted_arm(path):
+        data = read(path)
+        if path.name != "arm.obj":
+            return data
+        lines = data.splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            if line.startswith(b"v "):
+                x, y, z = map(float, line.split()[1:])
+                lines[i] = f"v {x + 0.001} {y} {z}\n".encode()
+        return b"".join(lines)
+
+    def measure(path, *args):
+        path.write_bytes(trace.read_bytes())
+        return verify(path)
+
+    monkeypatch.setattr(qualify, "_cases", lambda profile: [("interrupted", 0.1, 256)])
+    monkeypatch.setattr(qualify, "_measure", measure)
+    args = (tmp_path, "smoke", "cpu", 83)
+    original = qualify.qualify(*args)
+    assert original["status"] == "passed"
+    assert qualify.qualify(*args) == original
+    monkeypatch.setattr(Path, "read_bytes", shifted_arm)
+    with pytest.raises(ValueError, match="Invalid excavation recording"):
+        verify(trace)
+    changed = qualify.qualify(*args)
+    assert changed["source_sha256"] == original["source_sha256"]
+    assert changed["assets_sha256"] != original["assets_sha256"]
+    assert changed["status"] == "incomplete" and not changed["cases"]
+    monkeypatch.setattr(qualify, "_asset_hash", lambda: original["assets_sha256"])
+    assert "different machine model" in qualify.qualify(*args)["missing"][0]
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_campaign_checks_every_machine(trace, tmp_path, monkeypatch, mismatch):
+    from hma.world import qualify
+    from hma.world.trials import _binding
+
+    with np.load(trace) as archive:
+        inputs = {k: archive[k] for k in ("config", "actions", "claims", "issued")}
+    config = json.loads(inputs["config"].item())
+    del config["input_sha256"]
+    config["expected_model"] = "0" * 64
+    config["input_sha256"] = _binding(config, inputs["actions"], inputs["claims"])
+
+    def measure(path, *args):
+        files = {}
+        for i in range(6):
+            batch = path.with_name(f"{path.stem}-{i}.npz")
+            if mismatch and i == 5:
+                inputs["config"] = json.dumps(config)
+            np.savez(batch, **inputs)
+            files[batch.name] = qualify._digest(batch)
+        return dict(inputs=files, results=[{}] * 6, failures=[], inspect_wall=False)
+
+    monkeypatch.setattr(qualify, "_cases", lambda profile: [("sand", 0.1, 256)])
+    monkeypatch.setattr(qualify, "_measure", measure)
+    report = qualify.qualify(tmp_path, "campaign", "cpu", 83)
+    if mismatch:
+        assert report["status"] == "incomplete"
+        assert "5.npz uses a different machine" in report["missing"][0]
+        assert not list(tmp_path.glob("*.json"))
+    else:
+        assert report["status"] == "passed"
+        assert qualify.qualify(tmp_path, "campaign", "cpu", 83) == report
+        monkeypatch.setattr(qualify, "_signature", lambda model: "0" * 64)
+        assert qualify.qualify(tmp_path, "campaign", "cpu", 83)["status"] == "incomplete"
+    assert len(list(tmp_path.glob("*.npz"))) == 6
 
 
 @pytest.mark.parametrize(
