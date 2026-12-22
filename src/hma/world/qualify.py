@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import sys
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
 import numpy as np
@@ -172,36 +172,68 @@ def _check_evidence(path, result, kind, device, dx, hz):
         raise ValueError(f"{path.stem} uses a different machine model")
 
 
+def _unfinished(attempt, identity):
+    try:
+        with attempt.open(encoding="utf-8") as f:
+            if json.loads(f.readline()) != identity:
+                raise ValueError(f"{attempt.stem} belongs to a different run")
+            error = json.load(f)
+    except json.JSONDecodeError as e:
+        raise ValueError(
+            "Attempt interrupted or still running, no cause recorded. Use a new directory"
+        ) from e
+    if error["failed"]:
+        raise RuntimeError(error["reason"])
+    raise ValueError(error["reason"])
+
+
+@contextmanager
+def _record_attempt(attempt, identity):
+    with attempt.open("x", encoding="utf-8") as f:
+        print(json.dumps(identity), file=f, flush=True)
+        try:
+            yield
+        except (Exception, KeyboardInterrupt, SystemExit) as e:
+            reason = str(e)
+            if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                reason = f"Interrupted by {type(e).__name__} {reason}".rstrip()
+            json.dump(dict(failed=isinstance(e, RuntimeError), reason=reason), f)
+            raise
+    attempt.unlink()
+
+
 def _checkpoint(folder, name, identity, kind, dx, hz):
     path = folder / f"{name}.npz"
     receipt = path.with_suffix(".json")
+    attempt = path.with_suffix(".attempt")
     if _asset_hash() != identity.get("assets_sha256"):
         raise ValueError(f"{name} machine assets changed")
-    resume = receipt.exists()
-    if resume:
+    if attempt.exists():
+        _unfinished(attempt, identity)
+    if receipt.exists():
         saved = json.loads(receipt.read_text(encoding="utf-8"))
         if saved["identity"] != identity:
             raise ValueError(f"{name} belongs to a different run")
         result = saved["result"]
         if _receipt_hash(result) != saved["result_sha256"]:
             raise ValueError(f"{name} result changed")
-    else:
-        if path.exists() or (kind in SOILS and any(folder.glob(f"{name}-*.npz"))):
-            raise ValueError("Unfinished evidence exists, preserve it and use a new directory")
+        _check_evidence(path, result, kind, identity["device"], dx, hz)
+        return result
+    if path.exists() or (kind in SOILS and any(folder.glob(f"{name}-*.npz"))):
+        raise ValueError("Unfinished evidence exists, preserve it and use a new directory")
+    with _record_attempt(attempt, identity):
         result = _measure(path, kind, identity["device"], dx, hz, identity["seed"])
         if provenance(identity["device"])["source_sha256"] != identity["source_sha256"]:
             raise ValueError("Source changed during run")
         if _asset_hash() != identity["assets_sha256"]:
             raise ValueError(f"{name} machine assets changed")
-    _check_evidence(path, result, kind, identity["device"], dx, hz)
-    if resume:
-        return result
-    with receipt.open("x", encoding="utf-8") as f:
-        json.dump(
-            dict(identity=identity, result=result, result_sha256=_receipt_hash(result)),
-            f,
-            allow_nan=False,
-        )
+        _check_evidence(path, result, kind, identity["device"], dx, hz)
+        with receipt.open("x", encoding="utf-8") as f:
+            json.dump(
+                dict(identity=identity, result=result, result_sha256=_receipt_hash(result)),
+                f,
+                allow_nan=False,
+            )
     return result
 
 
