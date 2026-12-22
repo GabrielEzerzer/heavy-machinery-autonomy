@@ -35,32 +35,67 @@ def provenance(device):
 
 class Trace:
     def __init__(self, initial):
-        self.previous = np.stack((initial.ravel(), np.zeros(initial.size, np.float32)))
+        self._prev_h = np.array(initial.ravel(), dtype=np.float32, copy=True)
+        self._prev_c = np.zeros(self._prev_h.size, np.float32)
         self.frames, self.samples, self.cells, self.values = [], [], [], []
         self.cut_offsets, self.cut_cells, self.cut_kg = [0], [], []
         self.packets, self.slots, self.velocities = [], [], []
         self.offsets, self.starts = [0], [0]
 
     def append(
-        self, q, v, ctrl, oil, inventory, loads, wrench, height, compaction, packets, vel, cut_kg
+        self,
+        q,
+        v,
+        ctrl,
+        oil,
+        inventory,
+        loads,
+        wrench,
+        height,
+        compaction,
+        packets,
+        vel,
+        cut_kg=None,
     ):
         self.frames.append(np.concatenate((q, v, ctrl, inventory, loads, wrench)).astype(float))
         self.samples.append(oil.copy())
-        ids = np.flatnonzero(packets[:, 3] > 0).astype(np.int32)
-        self.slots.append(ids)
-        self.packets.append(packets[ids])
-        self.velocities.append(vel[ids])
+        if packets is None:
+            ids = np.empty(0, np.int32)
+            self.slots.append(ids)
+            self.packets.append(np.empty((0, 4), np.float64))
+            self.velocities.append(np.empty((0, 3), np.float64))
+        else:
+            ids = np.flatnonzero(packets[:, 3] > 0).astype(np.int32)
+            self.slots.append(ids)
+            if ids.size:
+                self.packets.append(packets[ids])
+                self.velocities.append(vel[ids])
+            else:
+                self.packets.append(np.empty((0, 4), np.float64))
+                self.velocities.append(np.empty((0, 3), np.float64))
         self.starts.append(self.starts[-1] + len(ids))
-        surface = np.stack((height.ravel(), compaction.ravel()))
-        changed = np.flatnonzero(np.any(self.previous != surface, axis=0)).astype(np.int32)
+        h = height.ravel()
+        c = compaction.ravel()
+        changed = np.flatnonzero((h != self._prev_h) | (c != self._prev_c)).astype(np.int32)
         self.cells.append(changed)
-        self.values.append(surface[:, changed].T)
+        if changed.size:
+            hv = h[changed]
+            cv = c[changed]
+            self.values.append(np.column_stack((hv, cv)))
+            self._prev_h[changed] = hv
+            self._prev_c[changed] = cv
+        else:
+            self.values.append(np.empty((0, 2), np.float32))
         self.offsets.append(self.offsets[-1] + len(changed))
-        self.previous = surface
-        cut = np.flatnonzero(cut_kg).astype(np.int32)
-        self.cut_cells.append(cut)
-        self.cut_kg.append(cut_kg.ravel()[cut])
-        self.cut_offsets.append(self.cut_offsets[-1] + len(cut))
+        if cut_kg is None:
+            self.cut_cells.append(np.empty(0, np.int32))
+            self.cut_kg.append(np.empty(0, np.float64))
+            self.cut_offsets.append(self.cut_offsets[-1])
+        else:
+            cut = np.flatnonzero(cut_kg).astype(np.int32)
+            self.cut_cells.append(cut)
+            self.cut_kg.append(cut_kg.ravel()[cut])
+            self.cut_offsets.append(self.cut_offsets[-1] + len(cut))
 
     def arrays(self, summary):
         return dict(

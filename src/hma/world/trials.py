@@ -179,6 +179,7 @@ class Trials:
         self._peak_ticks = np.zeros((self.count, 2), dtype=int)
         initial = np.stack([j.bed(self.dx) for j in jobs])
         self._traces = [Trace(h) for h in initial] if record else []
+        self._prev_cut = np.zeros(self.count, dtype=np.float64)
         if record:
             self._engine.record_cuts(True)
         self._terrain.height.assign(initial)
@@ -220,25 +221,41 @@ class Trials:
             if self.device == "cpu":
                 ctrl, oil = self.data.ctrl[None], self._cpu.circuit.sample.reshape(1)
             t = self._terrain
-            raw = [
-                a.numpy()
-                for a in (
-                    t.tool.inventory,
-                    t.tracks.loads,
-                    t.wrench,
-                    t.height,
-                    t.compaction,
-                    t.tool.particles,
-                    t.tool._flight.velocity,
-                    t.tool.cut_kg,
-                )
-            ]
+            inv = t.tool.inventory.numpy()
+            loads = t.tracks.loads.numpy()
+            wrench = t.wrench.numpy()
+            h_all = t.height.numpy()
+            c_all = t.compaction.numpy()
+            live = t.tool._flight.live.numpy()
+            if live.any():
+                air_all = t.tool.particles.numpy()
+                vel_all = t.tool._flight.velocity.numpy()
+            else:
+                air_all = vel_all = None
+            has_cut = inv[:, 0] != self._prev_cut
+            any_cut = bool(has_cut.any())
+            cut_all = t.tool.cut_kg.numpy() if any_cut else None
             for i, trace in enumerate(self._traces):
-                inv, loads, wrench, h, c, air, vel, cut = (a[i] for a in raw)
+                air = air_all[i] if (air_all is not None and live[i]) else None
+                vel = vel_all[i] if air is not None else None
+                cut = cut_all[i] if (cut_all is not None and has_cut[i]) else None
                 trace.append(
-                    q[i], v[i], ctrl[i], oil[i], inv, loads, wrench[1], h, c, air, vel, cut
+                    q[i],
+                    v[i],
+                    ctrl[i],
+                    oil[i],
+                    inv[i],
+                    loads[i],
+                    wrench[i, 1],
+                    h_all[i],
+                    c_all[i],
+                    air,
+                    vel,
+                    cut,
                 )
-            t.tool.cut_kg.zero_()
+            if any_cut:
+                t.tool.cut_kg.zero_()
+                self._prev_cut[:] = inv[:, 0]
             self._signals.append(np.stack([np.r_[p["timestamp"], vector(p)] for p in packets]))
         return packets
 

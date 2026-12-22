@@ -181,8 +181,15 @@ class Dig:
         self.height[:] = terrain.height.numpy()[0]
         self.compaction[:] = terrain.compaction.numpy()[0]
         self.inventory[:] = terrain.tool.inventory.numpy()[0]
-        packets = terrain.tool.particles.numpy()[0]
-        self.particles = packets[packets[:, 3] > 0]
+        if terrain.tool._flight.live.numpy()[0]:
+            packets = terrain.tool.particles.numpy()[0]
+            self._all_particles = packets
+            self.particles = packets[packets[:, 3] > 0]
+            if not np.isfinite(packets).all():
+                raise RuntimeError("Invalid excavation dynamics")
+        else:
+            self._all_particles = None
+            self.particles = np.empty((0, 4))
         if not np.isclose(self.airborne, terrain.tool.airborne.numpy()[0], atol=1e-6, rtol=0):
             raise RuntimeError("Airborne soil inventory mismatch")
         if self.index:
@@ -193,7 +200,6 @@ class Dig:
             or not np.isfinite(self.data.qvel).all()
             or not np.isfinite(self.data.ctrl).all()
             or not np.isfinite(self.inventory).all()
-            or not np.isfinite(packets).all()
             or not np.isfinite(self.loads).all()
             or not np.isfinite(self.wrench).all()
             or not np.isfinite(self.height).all()
@@ -249,7 +255,7 @@ class Dig:
                 raise RuntimeError("Invalid excavation dynamics")
             self.monitor.observe()
 
-    def step(self, count=1):
+    def step(self, count=1, *, visual=True):
         if type(count) is not int or count < 1:
             raise ValueError("Expected a positive number of frames")
         before = self.index
@@ -265,11 +271,15 @@ class Dig:
             else:
                 self.batch.run(commands[:, None, :])
             self._sample()
-        sync(self.model, self.data)
+        if visual:
+            sync(self.model, self.data)
+        elif self._frames is None and self.batch is None:
+            mj.mj_kinematics(self.model, self.data)
         if self._frames is None and self.batch is None:
             self._clearance.check(self.data)
             self.terrain.check_end(self.data)
-        update_surface(self.model, self.height)
+        if visual:
+            update_surface(self.model, self.height)
 
     def record_cuts(self, enabled):
         if self.batch is None:
@@ -285,8 +295,13 @@ class Dig:
         d = self.data
         t = self.terrain.tool
         self.record_cuts(True)
+        prev_cut = self.inventory[0]
         try:
             while True:
+                packets = self._all_particles
+                vel = t._flight.velocity.numpy()[0] if packets is not None else None
+                has_cut = self.inventory[0] != prev_cut
+                cut = t.cut_kg.numpy()[0] if has_cut else None
                 trace.append(
                     d.qpos,
                     d.qvel,
@@ -297,16 +312,20 @@ class Dig:
                     self.wrench,
                     self.height,
                     self.compaction,
-                    t.particles.numpy()[0],
-                    t._flight.velocity.numpy()[0],
-                    t.cut_kg.numpy()[0],
+                    packets,
+                    vel,
+                    cut,
                 )
-                t.cut_kg.zero_()
+                if has_cut:
+                    t.cut_kg.zero_()
+                    prev_cut = self.inventory[0]
                 if self.finished:
                     break
-                self.step()
+                self.step(visual=False)
         finally:
             self.record_cuts(False)
+        sync(self.model, self.data)
+        update_surface(self.model, self.height)
         summary = {k: v[0].item() for k, v in self.monitor.read().items()}
         runner, steel = self.terrain.screen.peak.numpy()[0]
         summary.update(runner_nearest_m=float(runner), steel_depth_m=float(steel))
