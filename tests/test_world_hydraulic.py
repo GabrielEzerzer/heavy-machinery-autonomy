@@ -394,3 +394,33 @@ def test_pressure_display_and_replay_checks(reference, monkeypatch, tmp_path):
     np.savez(invalid, **fields)
     with pytest.raises(ValueError, match="hydraulic recording"):
         Cycle(hydraulic=True, replay=invalid)
+
+
+def test_replay_checks_hydraulic_balance(reference, tmp_path):
+    with np.load(reference[1]) as archive:
+        fields = dict(archive)
+    path = tmp_path / "edited.npz"
+    for name, tick, delta in (
+        ("work", 256, 1000),
+        ("stored", 256, 1000),
+        ("residual", 256, 1000),
+        ("stored", 0, 1000),
+        ("work", 0, 1000),
+        ("volume_error", 256, -1e-7),
+        ("volume_error", slice(256, 258), 6e-7),
+        ("makeup", (256, 0, 0), 2e-6 * fields["hz"]),
+    ):
+        oil = fields["oil"].copy()
+        oil[name][tick] += delta
+        np.savez(path, **dict(fields, oil=oil))
+        with pytest.raises(ValueError, match="hydraulic recording"):
+            Cycle(hydraulic=True, replay=path)
+
+    oil = fields["oil"]
+    extra_loss = 0.05 * oil["shaft"]
+    oil["loss"] += extra_loss
+    oil["residual"] -= extra_loss / fields["hz"]
+    np.savez(path, **fields)
+    with pytest.warns(RuntimeWarning, match="exceeds 2%.*at tick"):
+        replay = Cycle(hydraulic=True, replay=path)
+    np.testing.assert_array_equal(replay.oil_trace, oil)
