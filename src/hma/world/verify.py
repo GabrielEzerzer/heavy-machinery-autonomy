@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import mujoco as mj
@@ -10,6 +11,7 @@ import numpy as np
 
 from hma.world.dig import FPS, Dig, schedule
 from hma.world.drive import RADIUS
+from hma.world.recording import read_provenance
 
 _RUNNERS = ("bucket_runner_1", "bucket_runner_2", "bucket_runner_3")
 
@@ -438,6 +440,21 @@ def _flight(w, failures):
     )
 
 
+def _finite_number(value):
+    return type(value) in (int, float) and abs(value) <= sys.float_info.max
+
+
+def _matches_result(key, expected, recorded):
+    if isinstance(expected, bool):
+        if isinstance(recorded, bool):
+            return recorded == expected
+    elif _finite_number(recorded):
+        if key in ("time_s", "steps"):
+            return recorded == expected
+        return np.isclose(expected, float(recorded), rtol=1e-7, atol=1e-6)
+    raise ValueError(f"Invalid recorded result for {key}")
+
+
 def _events(w, failures):
     from hma.world.scoring import score
     from hma.world.sensors import Sensors, vector
@@ -525,10 +542,11 @@ def _events(w, failures):
         claimed=w.claim,
         false_finish=w.claim and not result["complete"],
         timeout=not w.claim and not result["complete"] and w.index == w.horizon,
+        time_s=len(w.commands) / FPS,
         steps=w.index * w.hz // FPS,
     )
     for key, value in result.items():
-        if not np.isclose(value, w.summary[key], rtol=1e-7, atol=1e-6):
+        if not _matches_result(key, value, w.summary.get(key)):
             failures.append(f"Recorded result disagrees with {key}")
     if failures and result["complete"]:
         result.update(complete=False, false_finish=w.claim, timeout=False)
@@ -550,16 +568,20 @@ def _measurements(w, failures):
         "peak_tilt_rad",
         "steps",
     }
+    if w.job is not None:
+        required.add("max_step_residual_fraction")
     if (
         not isinstance(m, dict)
-        or not required.issubset(m)
-        or "residual_j" not in m
-        or not all(
-            type(m[k]) in (int, float) and np.isfinite(m[k]) for k in required | {"residual_j"}
-        )
-        or any(m[k] < 0 for k in required)
+        or not _finite_number(m.get("residual_j"))
+        or any(not _finite_number(m.get(k)) or m[k] < 0 for k in required)
     ):
         raise ValueError("Invalid recorded measurements")
+    if w.job is not None:
+        if type(m["steps"]) is not int:
+            raise ValueError("Invalid recorded steps")
+        for key in ("runner_tick", "steel_tick"):
+            if type(m.get(key)) is not int or not 0 <= m[key] <= len(w.commands):
+                raise ValueError(f"Invalid recorded {key}")
     if m["steps"] != len(w.commands) * w.hz // FPS:
         failures.append("Substep count disagrees with duration")
     if abs(m["residual_j"]) > 0.02 * m["shaft_j"] + 1e-6:
@@ -603,19 +625,8 @@ def verify(path, *, lane=0):
     with Path(path).open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     with np.load(path, allow_pickle=False) as archive:
-        device = archive["device"].item() if "device" in archive else "unknown"
-        versions = archive["versions"].tolist() if "versions" in archive else []
-        revision = archive["revision"].item() if "revision" in archive else None
-        source = archive["source_sha256"].item() if "source_sha256" in archive else None
+        device, versions, revision, source = read_provenance(archive, required=w._slots is not None)
     if w._slots is not None:
-        if (
-            not isinstance(source, str)
-            or len(source) != 64
-            or not revision
-            or not versions
-            or device == "unknown"
-        ):
-            raise ValueError("Missing recording provenance")
         _measurements(w, failures)
         _terrain_events(w, failures)
     flight = _flight(w, failures)

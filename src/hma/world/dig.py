@@ -334,7 +334,7 @@ class Dig:
 
                     config, jobs, actions, claims = read_inputs(path)
                     prefix = f"w{lane}_"
-                    if not 0 <= lane < len(jobs) or prefix + "frames" not in a or not len(actions):
+                    if not 0 <= lane < len(jobs) or prefix + "frames" not in a:
                         raise ValueError("Missing state trace for this lane")
                     self.job = jobs[lane]
                     self.claim = bool(claims[lane])
@@ -342,7 +342,7 @@ class Dig:
                     self.material = self.job.material
                     self._identity = config["expected_model"]
                     self.commands = actions[:, lane]
-                    self._stages = ["Trial"] * len(actions)
+                    self._stages = ["Trial"] * max(1, len(actions))
                     self.signals = a["signals"][:, lane]
                     self.ideal, self.horizon = config["ideal"], config["horizon"]
                 else:
@@ -364,7 +364,10 @@ class Dig:
                 if self.job is not None or prefix + "slots" in a or "source_sha256" in a:
                     self._slots = a[prefix + "slots"]
                     self._velocity = a[prefix + "packet_velocity"]
-                    self.summary = json.loads(a[prefix + "summary"].item())
+                    summary = a[prefix + "summary"]
+                    if summary.shape != () or summary.dtype.kind not in "SU":
+                        raise ValueError("Invalid recorded summary")
+                    self.summary = json.loads(summary.item())
                 self._frames, self._oil = a[prefix + "frames"], a[prefix + "oil"]
                 self._offsets, self._cells, self._values = (
                     a[prefix + k] for k in ("offsets", "cells", "values")

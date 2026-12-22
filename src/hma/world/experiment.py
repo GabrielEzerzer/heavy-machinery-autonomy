@@ -13,7 +13,7 @@ from hma.world.dig import FPS, schedule
 from hma.world.material import SOILS
 from hma.world.scenario import Scenario
 from hma.world.sensors import vector
-from hma.world.trials import Trials, read_inputs
+from hma.world.trials import Trials, _read_inputs
 
 
 class _Forecast:
@@ -128,9 +128,11 @@ def main():
             )
         ):
             parser.error("Replay takes the configuration and commands from the archive")
-        config, jobs, actions, claimed = read_inputs(args.inputs)
-        with np.load(args.inputs, allow_pickle=False) as source:
-            compare = "signals" in source and source["device"].item() == args.device
+        try:
+            (config, jobs, actions, claimed), trace_device = _read_inputs(args.inputs)
+        except ValueError as error:
+            parser.exit(1, f"{error}\n")
+        compare = trace_device == args.device
     else:
         if args.inputs.exists():
             parser.error("Choose an unused archive path")
@@ -157,6 +159,8 @@ def main():
             report = run(
                 env, jobs, actions, claimed=claimed, learn=args.learn, record=args.record or compare
             )
+            if args.replay:
+                report["trace_compared"] = compare
             if compare:
                 report["first_different_channel"] = _compare_trace(args.inputs, env)
         finally:
