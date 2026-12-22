@@ -59,7 +59,9 @@ Allow movement only within reach of the tracks, bucket, impact spread or a pre-e
 
 The bucket can push soil across the receiving boundary without lifting it, so net delivery can exceed cumulative pickup. A gain near the tracks and an equal loss several metres away near the bucket need evidence of a transfer between them.
 
-For trials, add back pickup at its recorded columns and subtract landings at the projected packet positions. Assign releases that land between samples to the lip, and use the lip for pickup if the recording lacks pickup columns. Sum these contributions per column.
+For both reference and trial recordings with packet slots, check the change in each frame before advancing to the next. A missing deposit can disappear from the final error when a later update restores the column. The [missing-deposit test](../tests/test_world_verify.py) requires a failure at both the omission and the restoration.
+
+Add back pickup at its recorded columns and subtract landings at the projected packet positions. Assign releases that land between samples to the lip, and use the lip for pickup if the recording lacks pickup columns. Sum these contributions per column.
 
 Group the changes into square blocks rounded up to cover the longest sideways push (300 mm plus a quarter of the 850 mm opening). Join blocks that share a side or corner. Each group must balance within 0.00001 m of summed column height, the same allowance as for isolated slopes.
 

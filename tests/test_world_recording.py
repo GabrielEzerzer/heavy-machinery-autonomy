@@ -8,7 +8,7 @@ import pytest
 
 from hma.world.dig import Dig
 from hma.world.scenario import Scenario
-from hma.world.verify import _flight, verify
+from hma.world.verify import _balanced_transfers, _flight, _impacts, verify
 
 pytest.importorskip("warp")
 
@@ -45,10 +45,7 @@ def test_unscheduled_driver_preserves_false_finish(trace):
 
 @pytest.mark.parametrize("landing", ["single", "rounded", "spread", "moving", "spill"])
 def test_accounted_landing_cannot_connect_disconnected_transfers(trace, landing):
-    from hma.world.verify import _balanced_transfers
-
     w = Dig(replay=trace)
-    w.index = 1
     n = len(w.height)
     tip = np.array([0.05, -0.15, 0.0])
     mass = 0.3 if landing == "rounded" else 0.5
@@ -73,28 +70,27 @@ def test_accounted_landing_cannot_connect_disconnected_transfers(trace, landing)
     after = (float(before) + mass * weights / weights.sum() / unit).astype(np.float32)
     cells = np.r_[deposit, 100 * n + 90, 100 * n + 106]
     net = np.r_[(after.astype(float) - before) * unit, -2.0, 2.0]
-    gross = np.zeros_like(net)
-    assert not _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
+    exchange = cells, net, np.zeros_like(net)
+    impacts = _impacts(w, 1)
+    assert not _balanced_transfers(w, tip, exchange, impacts, 0, mass)
     cells[-1] = 100 * n + 95
-    assert _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
+    assert _balanced_transfers(w, tip, exchange, impacts, 0, mass)
     net[-2:] = 0
-    assert _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
+    assert _balanced_transfers(w, tip, exchange, impacts, 0, mass)
 
 
 def test_balanced_push_cannot_bridge_a_larger_transfer(trace):
-    from hma.world.verify import _balanced_transfers
-
     w = Dig(replay=trace)
-    w.index = 1
+    impacts = _impacts(w, 1)
     tip = w.data.site("bucket_tip").xpos
     cells = 100 * len(w.height) + np.array([90, 98, 99, 106])
     net = np.array([0.0, -0.5, 0.5, 0.0])
     exchange = cells, net, np.zeros_like(net)
-    assert _balanced_transfers(w, tip, exchange, 0, 0)
+    assert _balanced_transfers(w, tip, exchange, impacts, 0, 0)
     net[[0, 3]] = [-2.0, 2.0]
-    assert not _balanced_transfers(w, tip, exchange, 0, 0)
+    assert not _balanced_transfers(w, tip, exchange, impacts, 0, 0)
     cells[-1] = cells[0] + 5
-    assert _balanced_transfers(w, tip, exchange, 0, 0)
+    assert _balanced_transfers(w, tip, exchange, impacts, 0, 0)
 
 
 @pytest.mark.parametrize(
@@ -141,7 +137,7 @@ def test_finish_requires_local_transfer_even_within_machine_reach(
     w.reset()
     errors = []
     _terrain_events(w, errors)
-    assert not errors
+    assert errors == ([error] if source == 84 else [])
     replay = _events(w, errors)["result"]
     assert errors == ([error] if error else [])
     assert replay["complete"] is (error is None)
