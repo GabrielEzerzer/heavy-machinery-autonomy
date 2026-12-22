@@ -71,7 +71,7 @@ def test_accounted_landing_cannot_connect_disconnected_transfers(trace, landing)
     unit = w.soil.density * w._dx**2
     before = np.float32(0.0 if landing == "single" else 0.1)
     after = (float(before) + mass * weights / weights.sum() / unit).astype(np.float32)
-    cells = np.r_[deposit, 100 * n + 90, 100 * n + 107]
+    cells = np.r_[deposit, 100 * n + 90, 100 * n + 106]
     net = np.r_[(after.astype(float) - before) * unit, -2.0, 2.0]
     gross = np.zeros_like(net)
     assert not _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
@@ -79,6 +79,22 @@ def test_accounted_landing_cannot_connect_disconnected_transfers(trace, landing)
     assert _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
     net[-2:] = 0
     assert _balanced_transfers(w, tip, (cells, net, gross), 0, mass)
+
+
+def test_balanced_push_cannot_bridge_a_larger_transfer(trace):
+    from hma.world.verify import _balanced_transfers
+
+    w = Dig(replay=trace)
+    w.index = 1
+    tip = w.data.site("bucket_tip").xpos
+    cells = 100 * len(w.height) + np.array([90, 98, 99, 106])
+    net = np.array([0.0, -0.5, 0.5, 0.0])
+    exchange = cells, net, np.zeros_like(net)
+    assert _balanced_transfers(w, tip, exchange, 0, 0)
+    net[[0, 3]] = [-2.0, 2.0]
+    assert not _balanced_transfers(w, tip, exchange, 0, 0)
+    cells[-1] = cells[0] + 5
+    assert _balanced_transfers(w, tip, exchange, 0, 0)
 
 
 @pytest.mark.parametrize(

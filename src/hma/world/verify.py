@@ -249,6 +249,48 @@ def _balanced_patches(x, y, width, change, nearby=None):
     )
 
 
+def _local_balance(w, tip, ids, net, impacts, lip):
+    """Bound each touching group's imbalance by the movement within one push of its bounds."""
+    n = len(w.height)
+    x, y = np.divmod(ids, n)
+    changed = np.abs(net) > 1e-8 / max(1, len(net))
+    if not changed.any():
+        return True
+    height = net / (w.soil.density * w._dx**2)
+    max_push_m = 0.30 + 0.85 / 4
+    width = int(np.ceil(max_push_m / w._dx))
+    if not _balanced_patches(x[changed], y[changed], width, height[changed]):
+        return False
+    active = np.flatnonzero(changed)
+    isolated = np.zeros_like(changed)
+    residual = 0.0
+    if lip is not None:
+        reach = _near(_centres(w, ids), tip[None, :2])
+    for group in _components(x[active] * (n + 2) + y[active], n + 2):
+        cells = active[group]
+        error = abs(height[cells].sum())
+        if error <= 1e-5:
+            if impacts.isdisjoint(cells):
+                isolated[cells] = True
+                residual += error
+            else:
+                changed[cells] = False
+            continue
+        nearby = (x >= x[cells].min() - width) & (x <= x[cells].max() + width)
+        nearby &= (y >= y[cells].min() - width) & (y <= y[cells].max() + width)
+        if lip is not None:
+            if lip in cells:
+                nearby |= reach
+            elif reach[cells].any():
+                nearby[lip] = True
+        nearby[cells] = False
+        if error > 1e-5 + np.abs(height[nearby]).sum():
+            return False
+    if residual <= 1e-5:
+        changed[isolated] = False
+    return not changed.any() or _balanced_patches(x[changed], y[changed], width, height[changed])
+
+
 def _balanced_transfers(w, tip, exchange, cut, land):
     """Balance each trial patch after local pickup and landing, including same-frame spills."""
     ids, net, gross = exchange
@@ -262,44 +304,17 @@ def _balanced_transfers(w, tip, exchange, cut, land):
         end = np.vstack((end, tip))
         landed = np.append(landed, direct)
     n = len(w.height)
+    impacts = set()
+    lip = None
     if len(end):
         ij = np.floor((end[:, :2] + 10) / w._dx).astype(int).clip(0, n - 1)
         columns = np.concatenate((ids, ij[:, 0] * n + ij[:, 1]))
         ids, index = np.unique(columns, return_inverse=True)
         net = np.bincount(index, weights=np.concatenate((net, -landed)))
-    changed = np.abs(net) > 1e-8 / max(1, len(net))
-    if not changed.any():
-        return True
-    x, y = np.divmod(ids, n)
-    height = net / (w.soil.density * w._dx**2)
-    max_push_m = 0.30 + 0.85 / 4
-    width = int(np.ceil(max_push_m / w._dx))
-    if not _balanced_patches(x[changed], y[changed], width, height[changed]):
-        return False
-    if not len(end):
-        return True
-    active = np.flatnonzero(changed)
-    impacts = set(index[-len(end) :])
-    isolated = np.zeros_like(changed)
-    residual = 0.0
-    for group in _components(x[active] * (n + 2) + y[active], n + 2):
-        cells = active[group]
-        error = abs(height[cells].sum())
-        if error > 1e-5:
-            continue
-        if impacts.isdisjoint(cells):
-            isolated[cells] = True
-            residual += error
-        else:
-            changed[cells] = False
-    if residual <= 1e-5:
-        changed[isolated] = False
-    if direct > 1e-8 and changed[index[-1]]:
-        spill = changed & (net > 0) & _near(_centres(w, ids), tip[None, :2])
-        spill[index[-1]] = True
-        if abs(height[spill].sum()) <= 1e-5:
-            changed[spill] = False
-    return not changed.any() or _balanced_patches(x[changed], y[changed], width, height[changed])
+        impacts.update(index[-len(end) :])
+        if abs(direct) > 1e-8:
+            lip = index[-1]
+    return _local_balance(w, tip, ids, net, impacts, lip)
 
 
 def _terrain_events(w, failures):

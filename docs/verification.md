@@ -63,9 +63,11 @@ For trials, add back pickup at its recorded columns and subtract landings at the
 
 Group the changes into square blocks rounded up to cover the longest sideways push (300 mm plus a quarter of the 850 mm opening). Join blocks that share a side or corner. Each group must balance within 0.00001 m of summed column height, the same allowance as for isolated slopes.
 
-A landing can spread over many columns. In a frame with landings, check the blocks again without deposits that already balance. First join individual changed columns that share a side or corner. Set aside each group containing a projected landing if it balances within the same allowance. Set aside the other balanced groups only if their absolute errors together fit that allowance. For a spill between samples also set aside the lip adjustment and remaining gains within 0.85 m when they balance together.
+Even a small spill can link two blocks. In every frame, join individual changed columns that share a side or corner. For each group, expand its bounding rectangle by one push in each direction. The group's imbalance cannot exceed the sum of absolute changes in other columns inside this rectangle, plus the same rounding allowance. A lip adjustment can also exchange mass with columns within 0.85 m of the lip.
 
-A change touching the deposit can still be indistinguishable from local redistribution. The trace cannot resolve individual movements within a connected group or between samples. If a check fails, replay withholds completion and reports the original flag as `monitor.recorded_complete`.
+Check the blocks again without groups that already balance. Set aside each balanced group containing a projected landing or lip adjustment. Set aside the other balanced groups only if their absolute errors together fit the allowance.
+
+These checks do not identify individual transfers. Changes inside a connected group, near simultaneous movements of comparable mass or between samples can be indistinguishable from local redistribution. If a check fails, replay withholds completion and reports the original flag as `monitor.recorded_complete`.
 
 Recorded hydraulic, work, resistance and tilt extrema must cover the samples retained at decision times. Older recordings lack velocities and retain only a partial three-frame check.
 
