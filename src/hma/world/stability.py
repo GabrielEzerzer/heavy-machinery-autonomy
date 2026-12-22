@@ -11,6 +11,7 @@ import numpy as np
 
 from hma.machine import kinematics as kin
 from hma.machine import mass
+from hma.machine.statics import MAX_REACH
 from hma.world.balance import PAYLOAD_CENTRE, _bodies, _mesh_mass, _triangles, locked_mass
 from hma.world.excavator import POSES, Excavator
 from hma.world.physics import _STATE, _Cuda
@@ -210,8 +211,6 @@ class ChartRow:
 
 def chart(*, side_line=mass.GAUGE / 2):
     """KA-EN200ID p. 7, 2.52 m arm, maximum reach. Omit starred hydraulic limits."""
-    from hma.task.body import MAX_REACH
-
     rig = Excavator()
     arm = kin.JOINT_LIMITS["arm"][0]
     dx = kin.BOOM_LENGTH + kin.ARM_LENGTH * np.cos(arm)

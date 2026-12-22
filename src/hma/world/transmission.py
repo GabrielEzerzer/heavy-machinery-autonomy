@@ -4,8 +4,14 @@ Port A expands with positive motor rotation or cylinder extension. Port B contra
 
 import numpy as np
 
-from hma.hydraulics.circuit import SWING_RELIEF, SWING_TORQUE
-from hma.machine.cylinders import CYLINDER_JOINTS, MAIN_RELIEF, areas, cylinder_length
+from hma.machine.cylinders import (
+    CYLINDER_JOINTS,
+    MAIN_RELIEF,
+    SWING_RELIEF,
+    SWING_TORQUE,
+    areas,
+    cylinder_length,
+)
 from hma.world.drive import RADIUS, ROLLERS, TRACTION
 
 LIMIT = np.array([SWING_RELIEF] + [MAIN_RELIEF] * 5)[:, None]
