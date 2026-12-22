@@ -28,18 +28,13 @@ from hma.task.spec import Status, TaskSpec, TaskType, printable, spec_model
 
 Point = tuple[float, float, float]
 
-USES = {
-    TaskType.carry: ("load_id", "marker_id", "stand_marker_id"),
-    TaskType.prop: ("hold_s",),
-    TaskType.turn: ("marker_id",),
-    TaskType.travel: ("marker_id",),
-}
 NEEDS = {
     TaskType.carry: ("load_id", "marker_id"),
     TaskType.prop: ("hold_s",),
     TaskType.turn: ("marker_id",),
     TaskType.travel: ("marker_id",),
 }
+USES = {**NEEDS, TaskType.carry: ("load_id", "marker_id", "stand_marker_id")}
 OPTIONAL = ("load_id", "marker_id", "stand_marker_id", "hold_s")
 
 
