@@ -21,6 +21,7 @@ _UNITS = 2.0**23
 _FLUX = 2.0**36
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _CHUNK = 256
+_HTILE = 4
 
 
 @wp.struct
@@ -37,6 +38,7 @@ class _Bed:
     out: wp.array3d(dtype=int)
     gain: wp.array3d(dtype=int)
     hmax: wp.array3d(dtype=float)
+    tile_hmax: wp.array3d(dtype=float)
     resistance: wp.array2d(dtype=wp.spatial_vector)
     rise: wp.array2d(dtype=float)
     upper: wp.array(dtype=float)
@@ -108,7 +110,18 @@ def _samples(model, spacing):
     weight = np.where((s == 0) | (s == 1), 0.5, 1.0) / u[face]
     h = 1.0 / v[face]
     weight *= h * np.where(t == 0, 1 - h / 3, np.where(t == 1, h / 3, 2 * (1 - t)))
-    return points, area[face] * weight[:, None]
+    areas = area[face] * weight[:, None]
+    norms = np.linalg.norm(areas, axis=1, keepdims=True)
+    unit = areas / np.maximum(norms, 1e-30)
+    key = np.hstack((points.astype(np.float32), unit.astype(np.float32)))
+    _, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    c_points = points[first]
+    c_areas = np.zeros((len(first), 3), dtype=areas.dtype)
+    np.add.at(c_areas, inv, areas)
+    outer = np.einsum("ij,ij->i", c_areas, c_points - np.array(PAYLOAD_CENTRE)) > 0.0
+    grid = np.floor((c_points - c_points.min(axis=0)) / 0.04).astype(np.int32)
+    order = np.lexsort((c_points[:, 2], grid[:, 0], grid[:, 1], grid[:, 2], outer.astype(np.int8)))
+    return c_points[order], c_areas[order]
 
 
 @wp.kernel
@@ -183,10 +196,29 @@ def _build_hmax(
 
 
 @wp.kernel
+def _build_tile_hmax(bed: _Bed):
+    w, tu, tv = wp.tid()
+    if bed.active[w] != 1:
+        return
+    side = bed.flow.shape[1]
+    u0 = tu * _HTILE
+    u1 = wp.min(u0 + _HTILE, side)
+    v0 = tv * _HTILE
+    v1 = wp.min(v0 + _HTILE, side)
+    top = wp.float32(-_DEPTH)
+    for u in range(u0, u1):
+        for v in range(v0, v1):
+            top = wp.max(top, bed.hmax[w, u, v])
+    bed.tile_hmax[w, tu, tv] = top
+
+
+@wp.kernel
 def _filter_chunks(
     pose: wp.array2d(dtype=wp.transform),
     chunk_lo: wp.array(dtype=wp.vec3),
     chunk_hi: wp.array(dtype=wp.vec3),
+    dx: float,
+    n: int,
     bed: _Bed,
 ):
     w = wp.tid()
@@ -204,24 +236,69 @@ def _filter_chunks(
         bed.active_count[w] = cnt
         return
     bucket = pose[w, 1]
-    oz = wp.transform_get_translation(bucket)[2]
-    rz = wp.quat_rotate_inv(wp.transform_get_rotation(bucket), wp.vec3(0.0, 0.0, 1.0))
+    org = wp.transform_get_translation(bucket)
+    q = wp.transform_get_rotation(bucket)
+    rx = wp.quat_rotate_inv(q, wp.vec3(1.0, 0.0, 0.0))
+    ry = wp.quat_rotate_inv(q, wp.vec3(0.0, 1.0, 0.0))
+    rz = wp.quat_rotate_inv(q, wp.vec3(0.0, 0.0, 1.0))
     upper = bed.upper[w]
     had_stored = bed.has_stored[w] != 0
+    side = bed.flow.shape[1]
+    tside = bed.tile_hmax.shape[1]
+    start = _start(bucket, dx, n, side)
+    half = 0.5 * float(n - 1)
+    pad = 1.5
     for c in range(nchunks):
         old_s = bed.chunk_stored[w, c] if had_stored else 0
         if old_s != 0:
             bed.chunk_stored[w, c] = 0
         lo = chunk_lo[c]
         hi = chunk_hi[c]
-        cz = oz + (
+        cz = org[2] + (
             rz[0] * (lo[0] if rz[0] >= 0.0 else hi[0])
             + rz[1] * (lo[1] if rz[1] >= 0.0 else hi[1])
             + rz[2] * (lo[2] if rz[2] >= 0.0 else hi[2])
         )
-        if cz - 1.0e-4 < upper or old_s != 0:
-            bed.active_chunks[w, cnt] = c
-            cnt += 1
+        if cz - 1.0e-4 >= upper and old_s == 0:
+            continue
+        if old_s == 0:
+            xlo = org[0] + (
+                rx[0] * (lo[0] if rx[0] >= 0.0 else hi[0])
+                + rx[1] * (lo[1] if rx[1] >= 0.0 else hi[1])
+                + rx[2] * (lo[2] if rx[2] >= 0.0 else hi[2])
+            )
+            xhi = org[0] + (
+                rx[0] * (hi[0] if rx[0] >= 0.0 else lo[0])
+                + rx[1] * (hi[1] if rx[1] >= 0.0 else lo[1])
+                + rx[2] * (hi[2] if rx[2] >= 0.0 else lo[2])
+            )
+            ylo = org[1] + (
+                ry[0] * (lo[0] if ry[0] >= 0.0 else hi[0])
+                + ry[1] * (lo[1] if ry[1] >= 0.0 else hi[1])
+                + ry[2] * (lo[2] if ry[2] >= 0.0 else hi[2])
+            )
+            yhi = org[1] + (
+                ry[0] * (hi[0] if ry[0] >= 0.0 else lo[0])
+                + ry[1] * (hi[1] if ry[1] >= 0.0 else lo[1])
+                + ry[2] * (hi[2] if ry[2] >= 0.0 else lo[2])
+            )
+            u0 = int(wp.floor(xlo / dx + half - pad)) - start[0]
+            u1 = int(wp.ceil(xhi / dx + half + pad)) - start[0]
+            v0 = int(wp.floor(ylo / dx + half - pad)) - start[1]
+            v1 = int(wp.ceil(yhi / dx + half + pad)) - start[1]
+            if u0 >= 0 and u1 < side and v0 >= 0 and v1 < side:
+                tu0 = wp.clamp(u0 // _HTILE, 0, tside - 1)
+                tu1 = wp.clamp(u1 // _HTILE, 0, tside - 1)
+                tv0 = wp.clamp(v0 // _HTILE, 0, tside - 1)
+                tv1 = wp.clamp(v1 // _HTILE, 0, tside - 1)
+                local_top = wp.float32(-_DEPTH)
+                for tu in range(tu0, tu1 + 1):
+                    for tv in range(tv0, tv1 + 1):
+                        local_top = wp.max(local_top, bed.tile_hmax[w, tu, tv])
+                if cz - 1.0e-4 >= local_top:
+                    continue
+        bed.active_chunks[w, cnt] = c
+        cnt += 1
     bed.active_count[w] = cnt
 
 
@@ -425,9 +502,12 @@ def _contact_cuda(
         return
     npts = points.shape[0]
     cnt = bed.active_count[w]
+    groups = partial.shape[1] // _CHUNK
+    group = lane // _CHUNK
+    sub = lane % _CHUNK
     if act == 2:
-        for idx in range(cnt):
-            k = bed.active_chunks[w, idx] * _CHUNK + lane
+        for idx in range(group, cnt, groups):
+            k = bed.active_chunks[w, idx] * _CHUNK + sub
             if k < npts and stored[w, k] != 0.0:
                 stored[w, k] = 0.0
         partial[w, lane] = wp.spatial_vector()
@@ -452,9 +532,9 @@ def _contact_cuda(
     size = int(wp.ceil(width)) + 1
     any_moved = wp.int32(0)
     any_stored = wp.int32(0)
-    for idx in range(cnt):
+    for idx in range(group, cnt, groups):
         c = bed.active_chunks[w, idx]
-        k = c * _CHUNK + lane
+        k = c * _CHUNK + sub
         if k >= npts:
             continue
         dm, ds, df, dr = _point_contact(
@@ -729,7 +809,12 @@ class Shell:
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
         self._is_cuda = wp.get_device(device).is_cuda
-        self.partial = wp.empty((count, _CHUNK), dtype=wp.spatial_vector, device=device)
+        if self._is_cuda:
+            groups = min(16, max(1, 32 // count))
+            lanes = _CHUNK * groups
+        else:
+            lanes = _CHUNK
+        self.partial = wp.empty((count, lanes), dtype=wp.spatial_vector, device=device)
         self.stored = wp.zeros((count, len(points)), dtype=float, device=device)
         lo = np.minimum(points.min(axis=0), 0.0)
         hi = np.maximum(points.max(axis=0), 0.0)
@@ -750,6 +835,7 @@ class Shell:
         self.dx, self.dt = dx, dt
         reach = np.linalg.norm(points, axis=1).max() + _RUNOUT + 0.25 * _WIDTH + _YIELD_DEPTH
         side = 2 * int(np.ceil(reach / dx)) + 5
+        tside = (side + _HTILE - 1) // _HTILE
         shape = count, side, side
         self.bed = bed = _Bed()
         bed.stiffness = soil.stiffness
@@ -764,6 +850,7 @@ class Shell:
         bed.out = wp.zeros(shape, dtype=int, device=device)
         bed.gain = wp.zeros(shape, dtype=int, device=device)
         bed.hmax = wp.empty(shape, dtype=float, device=device)
+        bed.tile_hmax = wp.empty((count, tside, tside), dtype=float, device=device)
         bed.resistance = wp.empty_like(self.partial)
         bed.rise = wp.zeros(self.partial.shape, dtype=float, device=device)
         bed.upper = wp.empty(count, dtype=float, device=device)
@@ -783,10 +870,11 @@ class Shell:
         wp.launch(_upper, self.partial.shape, [height, pose, self.dx, bed], device=device)
         wp.launch(_classify, count, [pose, self._lo, self._hi, bed], device=device)
         wp.launch(_build_hmax, bed.hmax.shape, [height, pose, self.dx, bed], device=device)
+        wp.launch(_build_tile_hmax, bed.tile_hmax.shape, [bed], device=device)
         wp.launch(
             _filter_chunks,
             count,
-            [pose, self._chunk_lo, self._chunk_hi, bed],
+            [pose, self._chunk_lo, self._chunk_hi, self.dx, height.shape[1], bed],
             device=device,
         )
         args = [height, bed, pose, velocity, self.points, self.areas, self.dx, self.dt]
