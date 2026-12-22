@@ -8,8 +8,54 @@ from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
 from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
 from hma.world.clearance import CLEARANCE_BIT, Clearance
-from hma.world.monitor import Monitor, check_balance
-from hma.world.terrain import Terrain
+from hma.world.monitor import Monitor, _Totals, check_balance
+from hma.world.terrain import Terrain, _bounds
+
+wp.set_module_options({"enable_backward": False})
+
+_JOINT_LO, _JOINT_HI = np.array(list(JOINT_LIMITS.values())).T
+_BLOCK_SIZES = (1, 8, 16, 32)
+
+
+@wp.kernel
+def _pack_end_terrain(
+    overflow: wp.array[int],
+    invalid: wp.array[wp.bool],
+    guard: wp.array[int],
+    flight_error: wp.array[int],
+    q: wp.array2d[float],
+    v: wp.array2d[float],
+    oil: wp.array[gpu.Sample],
+    peak: wp.array2d[float],
+    totals: wp.array[_Totals],
+    status: wp.array2d[int],
+    packed: wp.array2d[wp.float64],
+):
+    w = wp.tid()
+    s0 = overflow[w]
+    s1 = 1 if invalid[w] else 0
+    s2 = guard[w]
+    s3 = flight_error[w]
+    status[w, 0] = s0
+    status[w, 1] = s1
+    status[w, 2] = s2
+    status[w, 3] = s3
+    packed[w, 0] = wp.float64(s0)
+    packed[w, 1] = wp.float64(s1)
+    packed[w, 2] = wp.float64(s2)
+    packed[w, 3] = wp.float64(s3)
+    for j in range(21):
+        packed[w, 4 + j] = wp.float64(q[w, j])
+    for j in range(20):
+        packed[w, 25 + j] = wp.float64(v[w, j])
+    sample = oil[w]
+    for j in range(12):
+        packed[w, 45 + j] = sample.pressure[j]
+    packed[w, 57] = wp.float64(peak[w, 0])
+    packed[w, 58] = wp.float64(peak[w, 1])
+    t = totals[w]
+    packed[w, 59] = t.sin_half_tilt_sq
+    packed[w, 60] = wp.float64(t.longest)
 
 
 class Batch:
@@ -61,7 +107,14 @@ class Batch:
             packed = wp.types.vector(hydraulic.SAMPLE.itemsize // 8, wp.float64)
             self.oil = self._samples.view(packed).view(wp.float64)
             self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
+            self._status = wp.empty((count, 4), dtype=int)
+            self._packed = wp.empty((count, 61), dtype=wp.float64)
             self._commands = None
+            self._graph = None
+            self._end_graph = None
+            self._block_graphs = {}
+            self._audit_id = None
+            self._cut_id = None
             self.reset()
 
     def reset(self, mask=None):
@@ -91,77 +144,181 @@ class Batch:
 
     def record_cuts(self, enabled):
         if enabled != (self.terrain.tool.cut_kg is not None):
-            self._graph = self._commands = None
+            self._graph = self._end_graph = self._commands = None
+            self._block_graphs = {}
             self.terrain.tool.record_cuts(enabled)
 
-    def _capture(self, commands):
+    def _emit_step(self, commands):
         d = self.d
         observe = self.terrain is not None and commands.shape[2] == 6
-        with wp.ScopedCapture() as capture:
-            mjw.step1(self.m, d)
-            self._clearance(d)
-            if self.terrain is not None:
-                d.qfrc_applied.zero_()
-                d.xfrc_applied.zero_()
-                self.terrain.apply(d)
-            if observe:
-                wp.launch(
-                    gpu.rate_change,
-                    (self.count, 4),
-                    [self.dt, d.qvel, self._history, self._acc],
-                )
-                mjw.mul_m(self.m, d, self._measured_inertia, self._acc)
-            if commands.shape[2] == 6:
-                wp.launch(
-                    gpu.acceleration,
-                    (self.count, 4),
-                    [self._cursor, commands, d.qpos, d.qvel, self._acc],
-                )
-                mjw.mul_m(self.m, d, self._inertia, self._acc)
+        mjw.step1(self.m, d)
+        self._clearance(d)
+        if self.terrain is not None:
+            d.qfrc_applied.zero_()
+            d.xfrc_applied.zero_()
+            self.terrain.apply(d)
+        if observe:
             wp.launch(
-                gpu.apply,
-                self.count,
-                [
-                    self.dt,
-                    self._power,
-                    self._priority,
-                    self._cursor,
-                    commands,
-                    d.qpos,
-                    d.qvel,
-                    d.qfrc_bias,
-                    observe,
-                    self._history,
-                    self._measured_inertia,
-                    self._inertia,
-                    self._samples,
-                    self._position,
-                    d.ctrl,
-                ],
+                gpu.rate_change,
+                (self.count, 4),
+                [self.dt, d.qvel, self._history, self._acc],
             )
-            wp.copy(self._before, d.qpos)
-            if self.monitor is not None:
-                self.monitor.begin()
-            mjw.step2(self.m, d)
+            mjw.mul_m(self.m, d, self._measured_inertia, self._acc)
+        if commands.shape[2] == 6:
             wp.launch(
-                gpu.settle,
+                gpu.acceleration,
+                (self.count, 4),
+                [self._cursor, commands, d.qpos, d.qvel, self._acc],
+            )
+            mjw.mul_m(self.m, d, self._inertia, self._acc)
+        wp.launch(
+            gpu.apply,
+            self.count,
+            [
+                self.dt,
+                self._power,
+                self._priority,
+                self._cursor,
+                commands,
+                d.qpos,
+                d.qvel,
+                d.qfrc_bias,
+                observe,
+                self._history,
+                self._measured_inertia,
+                self._inertia,
+                self._samples,
+                self._position,
+                d.ctrl,
+            ],
+        )
+        wp.copy(self._before, d.qpos)
+        if self.monitor is not None:
+            self.monitor.begin()
+        mjw.step2(self.m, d)
+        wp.launch(
+            gpu.settle,
+            self.count,
+            [
+                self.dt,
+                self._position,
+                self._before,
+                d.qpos,
+                d.qvel,
+                d.ctrl,
+                self._samples,
+                d.overflow,
+            ],
+        )
+        if self.monitor is not None:
+            self.monitor.observe()
+
+    def _emit_end(self):
+        d = self.d
+        mjw.kinematics(self.m, d)
+        self._clearance(d)
+        if isinstance(self.terrain, Terrain):
+            t = self.terrain
+            t._motion(d)
+            wp.launch(
+                _bounds,
+                t.count,
+                [t.pose, t.height, t.dx, *t.bounds, t.invalid],
+                device=self.device,
+            )
+            t.screen.observe()
+            wp.launch(
+                _pack_end_terrain,
                 self.count,
                 [
-                    self.dt,
-                    self._position,
-                    self._before,
-                    d.qpos,
-                    d.qvel,
-                    d.ctrl,
-                    self._samples,
                     d.overflow,
+                    t.invalid,
+                    t.screen.guard,
+                    t.tool._flight.error,
+                    d.qpos,
+                    d.qvel,
+                    self._samples,
+                    t.screen.peak,
+                    self.monitor.totals,
+                    self._status,
+                    self._packed,
                 ],
             )
-            if self.monitor is not None:
-                self.monitor.observe()
+
+    def _capture(self, commands):
+        with wp.ScopedCapture() as capture:
+            self._emit_step(commands)
         return capture.graph
 
-    def run(self, commands, *, valves=False):
+    def _capture_end(self):
+        with wp.ScopedCapture() as capture:
+            self._emit_end()
+        return capture.graph
+
+    def _capture_block(self, commands, steps):
+        with wp.ScopedCapture() as capture:
+            self._cursor.zero_()
+            for _ in range(steps):
+                self._emit_step(commands)
+            self._emit_end()
+        return capture.graph
+
+    def _raise_terrain_status(self, status):
+        flags = status[:, 0]
+        if (flags & CLEARANCE_BIT).any():
+            raise RuntimeError("Insufficient machine clearance. Discard run.")
+        invalid = np.flatnonzero(status[:, 1])
+        if invalid.size:
+            raise RuntimeError(
+                f"Outside the soil bed, overturned or grounded in worlds {invalid}. Discard run."
+            )
+        guard = status[:, 2]
+        if guard.any():
+            for i, part in enumerate(("arm", "boom", "upper")):
+                worlds = np.flatnonzero(guard & (1 << i))
+                if worlds.size:
+                    raise RuntimeError(
+                        f"Invalid unsupported soil contact on {part} in worlds {worlds}. Discard run."
+                    )
+        errors = status[:, 3]
+        if errors.any():
+            reasons = (
+                "",
+                "invalid soil state",
+                "soil packet overflow",
+                "soil outside bed",
+                "insufficient soil impact energy",
+            )
+            w = int(np.argmax(errors))
+            raise RuntimeError(f"World {w}: {reasons[errors[w]]}. Discard this run.")
+        if flags.any():
+            check_balance(flags)
+            raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
+
+    def _check_status(self, *, observe=False):
+        if isinstance(self.terrain, Terrain):
+            if observe:
+                packed = self._packed.numpy()
+                self._raise_terrain_status(packed[:, :4].astype(np.int32))
+                return (
+                    packed[:, 4:25],
+                    packed[:, 25:45],
+                    packed[:, 45:57].reshape(self.count, 6, 2),
+                    packed[:, 57:59].astype(np.float32),
+                    packed[:, 59],
+                    packed[:, 60],
+                )
+            self._raise_terrain_status(self._status.numpy())
+            return None
+        flags = self.d.overflow.numpy()
+        if (flags & CLEARANCE_BIT).any():
+            raise RuntimeError("Insufficient machine clearance. Discard run.")
+        if flags.any():
+            check_balance(flags)
+            raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
+        return None
+
+    def run(self, commands, *, valves=False, observe=False):
         """Upload one [steps, worlds, 6] target or [steps, worlds, 6, 2] valve block."""
         data = np.asarray(commands, dtype=np.float64, order="C")
         shape = (self.count, 6, 2) if valves else (self.count, 6)
@@ -171,31 +328,45 @@ class Batch:
             if (data < 0).any() or (data > transmission.LIMIT).any():
                 raise ValueError("Expected valve pressures within port limits")
         else:
-            lo, hi = np.array(list(JOINT_LIMITS.values())).T
             angles = data[:, :, 1:4]
-            if (angles < lo - LIMIT_TOLERANCE).any() or (angles > hi + LIMIT_TOLERANCE).any():
+            if (angles < _JOINT_LO - LIMIT_TOLERANCE).any() or (
+                angles > _JOINT_HI + LIMIT_TOLERANCE
+            ).any():
                 raise ValueError("Expected joint targets within travel")
         data = data.reshape(len(data), self.count, -1)
+        steps = len(data)
+        audit_id = id(self.monitor.audit) if self.monitor is not None else None
+        cut_id = id(self.terrain.tool.cut_kg) if isinstance(self.terrain, Terrain) else None
         with wp.ScopedDevice(self.device):
             buffer = self._commands
-            if buffer is None or buffer.shape[2] != data.shape[2] or buffer.shape[0] < len(data):
+            if (
+                buffer is None
+                or buffer.shape[2] != data.shape[2]
+                or buffer.shape[0] < steps
+                or audit_id != self._audit_id
+                or cut_id != self._cut_id
+            ):
                 buffer = wp.empty(data.shape, dtype=wp.float64)
-                self._graph = self._capture(buffer)
                 self._commands = buffer
-            buffer[: len(data)].assign(data)
-            self._cursor.zero_()
-            for _ in range(len(data)):
-                wp.capture_launch(self._graph)
-            mjw.kinematics(self.m, self.d)
-            self._clearance(self.d)
-            flags = self.d.overflow.numpy()
-            if (flags & CLEARANCE_BIT).any():
-                raise RuntimeError("Insufficient machine clearance. Discard run.")
-            if isinstance(self.terrain, Terrain):
-                self.terrain.check_end(self.d)
-            if flags.any():
-                check_balance(flags)
-                raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
+                self._audit_id = audit_id
+                self._cut_id = cut_id
+                self._graph = self._capture(buffer)
+                self._end_graph = self._capture_end()
+                self._block_graphs = {}
+            buffer[:steps].assign(data)
+            if steps in _BLOCK_SIZES:
+                key = (data.shape[2], steps)
+                block = self._block_graphs.get(key)
+                if block is None:
+                    block = self._capture_block(buffer, steps)
+                    self._block_graphs[key] = block
+                wp.capture_launch(block)
+            else:
+                self._cursor.zero_()
+                for _ in range(steps):
+                    wp.capture_launch(self._graph)
+                wp.capture_launch(self._end_graph)
+            return self._check_status(observe=observe)
 
     def snapshot(self):
         """Copy the current poses, velocities, actuator torques and oil samples to the host."""

@@ -193,11 +193,13 @@ class Trials:
         self._active = True
         return obs
 
-    def _observe(self):
+    def _observe(self, state=None):
         if self.device == "cpu":
             q = self.data.qpos[None]
             v = self.data.qvel[None]
             pressure = self._cpu.circuit.sample["pressure"][None]
+        elif state is not None and not self._traces:
+            q, v, pressure = state
         else:
             q, v, ctrl, oil = self._engine.snapshot()
             pressure = oil["pressure"]
@@ -258,19 +260,30 @@ class Trials:
         self._issued.append(a.copy())
         self._actions.append(np.clip(a, _MIN, _MAX))
         commands = np.repeat(self._actions[-1][None], self.hz // FPS, axis=0)
+        state = None
         if self.device == "cpu":
             self._cpu._cpu(commands[:, 0])
             sync(self.model, self.data)
             self._cpu._clearance.check(self.data)
             self._terrain.check_end(self.data)
+            self.tick += 1
+            peaks = self._screen.peak.numpy()
+            self._peak_ticks[peaks > self._peaks] = self.tick
+            self._peaks[:] = peaks
+            _check(self._engine.monitor.read())
         else:
-            self._engine.run(commands)
-        self.tick += 1
-        peaks = self._screen.peak.numpy()
-        self._peak_ticks[peaks > self._peaks] = self.tick
-        self._peaks[:] = peaks
-        _check(self._engine.monitor.read())
-        packets = self._observe()
+            q, v, pressure, peaks, sin_sq, longest = self._engine.run(commands, observe=True)
+            self.tick += 1
+            self._peak_ticks[peaks > self._peaks] = self.tick
+            self._peaks[:] = peaks
+            _check(
+                {
+                    "peak_tilt_rad": 2 * np.arcsin(np.sqrt(np.minimum(sin_sq, 1.0))),
+                    "longest_unsupported_s": longest * self._engine.dt,
+                }
+            )
+            state = (q, v, pressure)
+        packets = self._observe(state)
         self._active = True
         return packets
 
