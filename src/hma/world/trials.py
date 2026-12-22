@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -15,7 +16,7 @@ from hma.world.dig import FPS, Dig
 from hma.world.drive import SPEED
 from hma.world.material import SOILS
 from hma.world.monitor import Audit
-from hma.world.recording import Trace, provenance
+from hma.world.recording import Trace, provenance, read_provenance
 from hma.world.scenario import Scenario
 from hma.world.scoring import score
 from hma.world.sensors import Sensors, vector
@@ -45,21 +46,64 @@ def _binding(config, actions, claims):
     return digest.hexdigest()
 
 
-def read_inputs(path):
-    """Load model inputs only. Recompute the score by running the actions again."""
+def _has_trace(data, count, steps):
+    channels = {key for key in data.files if re.match(r"w\d+_", key)}
+    if not channels and "signals" not in data:
+        return False
+    fields = {
+        "frames",
+        "oil",
+        "cells",
+        "values",
+        "offsets",
+        "particles",
+        "packet_offsets",
+        "slots",
+        "packet_velocity",
+        "summary",
+    }
+    if any("_cut_" in key for key in channels):
+        fields.update(("cut_offsets", "cut_cells", "cut_kg"))
+    expected = {f"w{i}_{field}" for i in range(count) for field in fields}
+    missing = (expected | {"signals"}).difference(data.files)
+    if missing:
+        raise ValueError(f"Missing state evidence: {', '.join(sorted(missing))}")
+    if channels - expected:
+        raise ValueError("Unexpected trial state channels")
+    if data["signals"].shape != (steps + 1, count, 31):
+        raise ValueError("Invalid trial signals")
+    return True
+
+
+def _read_inputs(path):
     try:
         with np.load(path, allow_pickle=False) as data:
+            if len(set(data.files)) != len(data.files):
+                raise ValueError("Duplicate trial archive entries")
             config = json.loads(data["config"].item())
             if config["schema"] == 2:
                 signature = config.pop("input_sha256")
                 if signature != _binding(config, data["actions"], data["claims"]):
                     raise ValueError("Invalid trial inputs or changed site")
-            if config.pop("schema") not in (1, 2):
+            schema = config.pop("schema")
+            if schema not in (1, 2):
                 raise ValueError("Unknown input format")
             jobs = [Scenario(**params) for params in config.pop("jobs")]
             digest = config.pop("site_sha256")
             actions, claims = data["actions"], data["claims"]
-            if "issued" in data or "source_sha256" in data:
+            has_trace = _has_trace(data, len(jobs), len(actions))
+            device, *_ = read_provenance(data, required=schema == 2 or has_trace)
+            if "soil" in data:
+                soil = json.loads(data["soil"].item())
+                if (
+                    not jobs
+                    or soil != vars(SOILS[jobs[0].material])
+                    or any(isinstance(value, bool) for value in soil.values())
+                ):
+                    raise ValueError("Invalid recorded soil or changed site")
+            elif schema == 2 or has_trace:
+                raise ValueError("Missing recorded soil")
+            if schema == 2 or has_trace or "issued" in data:
                 raw = data["issued"]
                 if (
                     raw.shape != actions.shape
@@ -91,7 +135,14 @@ def read_inputs(path):
         or claims.dtype != bool
     ):
         raise ValueError("Invalid trial inputs or changed site")
-    return dict(config, count=len(jobs), material=jobs[0].material), jobs, actions, claims
+    config.update(count=len(jobs), material=jobs[0].material)
+    return (config, jobs, actions, claims), device if has_trace else None
+
+
+def read_inputs(path):
+    """Load model inputs only. Recompute the score by running the actions again."""
+    inputs, _ = _read_inputs(path)
+    return inputs
 
 
 def _check(reading):

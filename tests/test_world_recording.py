@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from hma.world.dig import Dig
+from hma.world.dig import FPS, Dig
 from hma.world.scenario import Scenario
 from hma.world.verify import _balanced_transfers, _flight, _impacts, verify
 
@@ -34,6 +34,7 @@ def trace(tmp_path_factory):
 def test_unscheduled_driver_preserves_false_finish(trace):
     report = verify(trace)
     assert report["result"]["false_finish"] and not report["result"]["timeout"]
+    assert report["result"]["time_s"] == 10 / FPS
     assert report["failures"] == [] and not report["events"]
     assert len(report["source_sha256"]) == 64 and report["versions"]
     w = Dig(replay=trace)
@@ -42,6 +43,32 @@ def test_unscheduled_driver_preserves_false_finish(trace):
     assert w.finished
     w.reset()
     np.testing.assert_array_equal(start, w.height)
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_finish_at_reset_replays_initial_frame(tmp_path, claimed):
+    from hma.world.experiment import _compare_trace, run
+
+    path = tmp_path / "initial.npz"
+    env = Trials(dx=0.1)
+    env.reset([Scenario(19, "validation")], record=True)
+    (original,) = env.finish(claimed=[claimed])
+    env.save_inputs(path)
+    w = Dig(replay=path)
+    assert w.finished and w.stage == "Trial" and len(w.commands) == 0
+    w.step()
+    assert w.index == w.data.time == 0
+    report = verify(path)
+    assert report["failures"] == report["events"] == []
+    result = report["result"]
+    assert result["steps"] == result["time_s"] == 0
+    assert result["claimed"] is result["false_finish"] is claimed
+    assert not result["complete"] and not result["timeout"]
+    assert result["missing_m3"] == result["target_m3"] > 0
+    assert report["monitor"] == original
+    _, jobs, actions, claims = read_inputs(path)
+    rerun = run(env, jobs, actions, claimed=claims, record=True)
+    assert rerun["decisions"] == 0 and _compare_trace(path, env) is None
 
 
 @pytest.mark.parametrize("landing", ["single", "rounded", "spread", "moving", "spill"])
@@ -159,7 +186,8 @@ def test_finish_requires_local_transfer_even_within_machine_reach(
 
 
 @pytest.mark.parametrize(
-    "channel", ["issued", "retargeted", "signals", "summary", "missing", "no-source"]
+    "channel",
+    ["issued", "retargeted", "signals", "summary", "missing", "no-source", "no-summary", "scalar"],
 )
 def test_damaged_trace(trace, tmp_path, channel):
     with np.load(trace, allow_pickle=False) as archive:
@@ -175,6 +203,10 @@ def test_damaged_trace(trace, tmp_path, channel):
         del data["source_sha256"]
     elif channel == "missing":
         del data["w0_frames"]
+    elif channel == "no-summary":
+        del data["w0_summary"]
+    elif channel == "scalar":
+        data["w0_summary"] = 0
     else:
         d = json.loads(data["w0_summary"].item())
         d["complete"] = True
@@ -184,7 +216,10 @@ def test_damaged_trace(trace, tmp_path, channel):
     if channel == "no-source":
         with pytest.raises(ValueError, match="Missing recording provenance"):
             verify(path)
-    elif channel in ("issued", "retargeted", "missing"):
+    elif channel == "scalar":
+        with pytest.raises(ValueError, match="Invalid recorded summary"):
+            verify(path)
+    elif channel in ("issued", "retargeted", "missing", "no-summary"):
         with pytest.raises(ValueError, match="Issued|Invalid trial inputs|Missing state"):
             verify(path)
     else:
@@ -329,7 +364,9 @@ def test_campaign_checks_every_machine(trace, tmp_path, monkeypatch, mismatch):
     from hma.world.trials import _binding
 
     with np.load(trace) as archive:
-        inputs = {k: archive[k] for k in ("config", "actions", "claims", "issued")}
+        inputs = {
+            k: archive[k] for k in archive.files if not k.startswith("w0_") and k != "signals"
+        }
     config = json.loads(inputs["config"].item())
     del config["input_sha256"]
     config["expected_model"] = "0" * 64
@@ -364,6 +401,8 @@ def test_campaign_checks_every_machine(trace, tmp_path, monkeypatch, mismatch):
     ("field", "value", "expected"),
     [
         ("steps", 2, "Substep count"),
+        ("time_s", 11111, "Recorded result disagrees with time_s"),
+        ("time_s", 10 / FPS + 1e-8, "Recorded result disagrees with time_s"),
         ("longest_unsupported_s", 0.125, "Operating limit"),
         ("residual_j", 1000, "Hydraulic energy"),
     ],
@@ -376,7 +415,41 @@ def test_corrupt_summary(trace, tmp_path, field, value, expected):
     data["w0_summary"] = json.dumps(measurements)
     path = tmp_path / "damaged.npz"
     np.savez(path, **data)
-    assert any(reason.startswith(expected) for reason in verify(path)["failures"])
+    report = verify(path)
+    assert any(reason.startswith(expected) for reason in report["failures"])
+    assert report["result"]["time_s"] == 10 / FPS
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("time_s", None),
+        ("time_s", float("nan")),
+        ("time_s", [10 / FPS]),
+        ("time_s", False),
+        ("complete", 0),
+        ("false_finish", 1),
+        ("delivered_kg", None),
+        ("cut_kg", False),
+        ("steps", 80.0),
+        ("runner_tick", -1),
+        ("steel_tick", 11),
+        ("max_step_residual_fraction", None),
+    ],
+)
+def test_missing_or_malformed_summary_field(trace, tmp_path, field, value):
+    with np.load(trace, allow_pickle=False) as archive:
+        data = dict(archive)
+    summary = json.loads(data["w0_summary"].item())
+    if value is None:
+        del summary[field]
+    else:
+        summary[field] = value
+    data["w0_summary"] = json.dumps(summary)
+    path = tmp_path / "damaged.npz"
+    np.savez(path, **data)
+    with pytest.raises(ValueError, match="Invalid recorded"):
+        verify(path)
 
 
 def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_path):

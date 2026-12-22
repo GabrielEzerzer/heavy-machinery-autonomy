@@ -33,6 +33,24 @@ def provenance(device):
     )
 
 
+def read_provenance(data, *, required):
+    device = data["device"].item() if "device" in data else "unknown"
+    versions = data["versions"].tolist() if "versions" in data else []
+    revision = data["revision"].item() if "revision" in data else None
+    source = data["source_sha256"].item() if "source_sha256" in data else None
+    if required and (
+        not isinstance(source, str)
+        or len(source) != 64
+        or not revision
+        or not versions
+        or not isinstance(device, str)
+        or not device.strip()
+        or device == "unknown"
+    ):
+        raise ValueError("Missing recording provenance")
+    return device, versions, revision, source
+
+
 class Trace:
     def __init__(self, initial):
         self.previous = np.stack((initial.ravel(), np.zeros(initial.size, np.float32)))

@@ -1,4 +1,6 @@
+import json
 import os
+import sys
 
 import numpy as np
 import pytest
@@ -8,8 +10,140 @@ from hma.world.sensors import vector
 
 pytest.importorskip("warp")
 
-from hma.world.experiment import run
-from hma.world.trials import Trials, _check, read_inputs
+from hma.world.experiment import main, run
+from hma.world.trials import Trials, _binding, _check, _identity, read_inputs
+
+
+@pytest.fixture(scope="module")
+def recorded_trial(tmp_path_factory):
+    path = tmp_path_factory.mktemp("replay") / "trace.npz"
+    job = Scenario(19, "validation")
+    env = Trials(dx=0.1)
+    run(env, [job], job.commands()[:1, None], record=True)
+    env.save_inputs(path)
+    with np.load(path) as data:
+        return dict(data)
+
+
+def test_replay_reports_whether_states_were_compared(recorded_trial, tmp_path, monkeypatch, capsys):
+    path = tmp_path / "trial.npz"
+    monkeypatch.setattr(sys, "argv", ["experiment", str(path), "--replay"])
+    job = Scenario(19, "validation")
+    env = Trials(dx=0.1)
+    run(env, [job], job.commands()[:1, None])
+    env.save_inputs(path)
+    capsys.readouterr()
+
+    def replay(compared):
+        main()
+        report = json.loads(capsys.readouterr().out)
+        assert report["decisions"] == 1
+        assert report["trace_compared"] is compared
+        if compared:
+            assert report["first_different_channel"] is None
+        else:
+            assert "first_different_channel" not in report
+
+    replay(False)
+    np.savez(path, **recorded_trial)
+    replay(True)
+    np.savez(path, **{k: v for k, v in recorded_trial.items() if "_cut_" not in k})
+    replay(True)
+    np.savez(path, **dict(recorded_trial, device="cuda:0"))
+    replay(False)
+    np.savez(path, **{k: v for k, v in recorded_trial.items() if k != "signals"})
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+    assert "signals" in capsys.readouterr().err
+
+
+def test_reader_requires_complete_trial_evidence(recorded_trial, tmp_path):
+    path = tmp_path / "partial.npz"
+    for key in ("signals", "w0_frames", "w0_summary", "w0_cut_cells", "soil"):
+        np.savez(path, **{k: v for k, v in recorded_trial.items() if k != key})
+        with pytest.raises(ValueError, match=key):
+            read_inputs(path)
+    for key in ("source_sha256", "versions", "revision", "device"):
+        np.savez(path, **{k: v for k, v in recorded_trial.items() if k != key})
+        with pytest.raises(ValueError, match="provenance"):
+            read_inputs(path)
+    soil = json.loads(recorded_trial["soil"].item())
+    soil["density"] += 1
+    np.savez(path, **dict(recorded_trial, soil=json.dumps(soil)))
+    with pytest.raises(ValueError, match="soil"):
+        read_inputs(path)
+
+
+def test_reader_checks_soil_on_command_archives(recorded_trial, tmp_path):
+    path = tmp_path / "commands.npz"
+    commands = {
+        k: v for k, v in recorded_trial.items() if not k.startswith("w0_") and k != "signals"
+    }
+    del commands["soil"]
+    np.savez(path, **commands)
+    with pytest.raises(ValueError, match="soil"):
+        read_inputs(path)
+    config = json.loads(commands["config"].item())
+    config["schema"] = 1
+    del config["input_sha256"]
+    legacy = dict(config=json.dumps(config), actions=commands["actions"], claims=commands["claims"])
+    np.savez(path, **legacy)
+    assert read_inputs(path)[1] == [Scenario(19, "validation")]
+    np.savez(path, **legacy, soil="{}")
+    with pytest.raises(ValueError, match="soil"):
+        read_inputs(path)
+
+
+def test_reader_checks_every_lane(recorded_trial, tmp_path):
+    data = recorded_trial.copy()
+    config = json.loads(data.pop("config").item())
+    config["jobs"] *= 2
+    config["site_sha256"] = _identity([Scenario(**j) for j in config["jobs"]], config["dx"])
+    for key in ("actions", "issued", "signals"):
+        data[key] = data[key].repeat(2, axis=1)
+    data["claims"] = data["claims"].repeat(2)
+    del config["input_sha256"]
+    config["input_sha256"] = _binding(config, data["actions"], data["claims"])
+    data["config"] = json.dumps(config)
+    data.update({"w1_" + k[3:]: v for k, v in recorded_trial.items() if k.startswith("w0_")})
+    path = tmp_path / "batch.npz"
+    np.savez(path, **data)
+    assert read_inputs(path)[0]["count"] == 2
+    for key in ("w1_packet_velocity", "signals"):
+        damaged = data.copy()
+        if key == "signals":
+            damaged[key] = recorded_trial[key]
+        else:
+            del damaged[key]
+        np.savez(path, **damaged)
+        with pytest.raises(ValueError, match=key):
+            read_inputs(path)
+
+
+def test_replay_initial_state_and_failure_inputs(tmp_path, monkeypatch, capsys):
+    job = Scenario(19, "validation")
+    env = Trials(dx=0.1)
+    path = tmp_path / "initial.npz"
+    env.reset([job], record=True)
+    env.finish()
+    env.save_inputs(path)
+    monkeypatch.setattr(sys, "argv", ["experiment", str(path), "--replay"])
+    capsys.readouterr()
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["decisions"] == 0 and report["trace_compared"]
+    assert report["first_different_channel"] is None
+
+    env.reset([job], record=True)
+    monkeypatch.setattr(env._engine.monitor, "read", lambda: {"peak_tilt_rad": np.array([0.36])})
+    actions = job.commands()[:1]
+    with pytest.raises(RuntimeError, match="tilt"):
+        env.step(actions)
+    env.close()
+    failed = tmp_path / "failure.npz"
+    env.save_inputs(failed)
+    np.testing.assert_array_equal(read_inputs(failed)[2], actions[None])
 
 
 def test_actual_command_archive_and_learning_use_only_train_sites(tmp_path, monkeypatch):
