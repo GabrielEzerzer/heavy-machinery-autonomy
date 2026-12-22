@@ -119,8 +119,7 @@ def _worker(pipe, args) -> None:
         elif command == "snapshot":
             pipe.send(env.snapshot())
         elif command == "restore":
-            env.restore(payload)
-            pipe.send(env.observations())
+            pipe.send(env.restore(payload))
         elif command == "close":
             pipe.send(None)
             pipe.close()
