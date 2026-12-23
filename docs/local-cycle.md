@@ -20,6 +20,8 @@ The outcome is the smaller supported volume divided by the original requested vo
 
 ## Reproduce the controls
 
+The `utf8-lf-v2` controller digest covers package-relative paths and Python text in the local cycle and extraction packages. It normalizes line endings for equivalent checkouts. Each attempt also records a raw byte digest for diagnosis. Earlier receipt formats cannot enter a fresh series.
+
 Install the development and training extras. Each invocation needs a fresh output location outside the checkout. The first command requires an OpenGL context. The other commands use recorded data.
 
 ```sh

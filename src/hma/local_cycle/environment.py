@@ -25,18 +25,22 @@ from hma.world.recording import provenance
 from hma.world.scenario import Scenario
 from hma.world.trials import Trials
 
+CONTROLLER_SCHEMA = "utf8-lf-v2"
+
 
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def controller_digest():
+def controller_digest(*, raw=False):
     code = hashlib.sha256()
     package = Path(__file__).parent
     for folder in (package, package.parent / "extraction"):
         for path in sorted(folder.glob("*.py")):
-            code.update(path.name.encode() + b"\0" + path.read_bytes())
+            name = path.relative_to(package.parent).as_posix()
+            content = path.read_bytes() if raw else path.read_text(encoding="utf-8").encode()
+            code.update(name.encode() + b"\0" + content)
     return code.hexdigest()
 
 
@@ -138,7 +142,8 @@ class Cycle(gym.Env):
             case=case, patch=asdict(patch), zone=asdict(zone), dx=self.world.dx, hz=self.world.hz,
             calibration_ticks=CALIBRATION, decisions=DECISIONS, fps=FPS, ideal=False,
             camera=True, depth=True, reference=provenance(self.world.device),
-            controller=controller_digest(),
+            controller=controller_digest(), controller_schema=CONTROLLER_SCHEMA,
+            controller_raw_sha256=controller_digest(raw=True),
             reward=dict(approach=APPROACH, retained=RETAINED, loss=LOSS, limit=LIMIT,
                         coverage=COVERAGE, gamma=1),
         )

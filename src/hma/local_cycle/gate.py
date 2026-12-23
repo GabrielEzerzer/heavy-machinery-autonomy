@@ -6,19 +6,27 @@ from importlib.metadata import version
 from pathlib import Path
 
 from hma.local_cycle.controls import CASES, CONTROLS
-from hma.local_cycle.environment import controller_digest, digest, write
+from hma.local_cycle.environment import CONTROLLER_SCHEMA, controller_digest, digest, write
 from hma.world.recording import provenance
 
 
 def identity():
     return dict(
-        controller=controller_digest(), reference=provenance("cpu"),
+        controller=controller_digest(), controller_schema=CONTROLLER_SCHEMA,
+        reference=provenance("cpu"),
         packages={name: version(name) for name in ("torch", "stable_baselines3", "gymnasium")},
     )
 
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def same_controller(row, config):
+    return (
+        row.get("controller_schema") == config["controller_schema"] == CONTROLLER_SCHEMA
+        and row["controller"] == config["controller"]
+    )
 
 
 def check_control(name, onboard, truth):
@@ -59,7 +67,7 @@ def verify_controls(root):
             key = digest(path / "result.json")
             if (
                 row["status"] != "terminated" or row["case"] != dict(case, id=name)
-                or row["controller"] != config["controller"]
+                or not same_controller(row, config)
                 or row["reference"] != config["reference"] or row["dx"] != 0.1
                 or row["hz"] != 256 or row["ideal"] or not audit["valid"]
                 or audit["receipt_sha256"] != key
