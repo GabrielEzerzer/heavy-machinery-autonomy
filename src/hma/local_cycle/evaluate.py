@@ -98,7 +98,8 @@ def local(world, patch, zone, assigned):
     supported = max(0, min(pickup, cut, lift, carry, released, landed - ambiguous, gain))
     return dict(
         pickup_kg=pickup, outside_pickup_kg=outside, profile_kg=cut,
-        raised_kg=float(lift), carried_to_zone_kg=float(carry), released_over_zone_kg=float(released),
+        raised_kg=float(lift), carried_to_zone_kg=float(carry),
+        released_over_zone_kg=float(released),
         flight_into_zone_kg=landed, net_gain_kg=gain, linked_kg=float(supported),
         ambiguous_flight_kg=float(ambiguous),
         peak_outside_change_m=damage, peak_overdig_m=overdig, parked_motion_m=displaced,
