@@ -25,7 +25,7 @@ def demonstration(patch, name):
     if name == "noop":
         return np.tile(source, (DECISIONS, 1))
     dump = {"early_spill": swing, "wrong_pile": 25}.get(name, DUMP_DEG)
-    height = {"empty": 0.35, "overcut": -0.32}.get(name, -min(0.10, patch.depth_m * 0.65))
+    height = 0.35 if name == "empty" else -min(0.10, patch.depth_m * 0.65)
     start = patch.far_m - 0.2
     end = patch.near_m + 0.2
     tip = _target(dump, 5, 1.6, 90)
@@ -40,7 +40,11 @@ def demonstration(patch, name):
     move(_target(swing, 6.6, 0.42, 105), 3.5)
     move(_target(swing, start, height, 124), 2.25)
     for r in np.linspace(start, end, round(2.75 * FPS) + 1)[1:]:
-        move(_target(swing, r, height, 124), 1 / FPS)
+        z = height
+        if name == "overcut":
+            fraction = np.clip((start - r - 0.4) / 0.55, 0, 1)
+            z -= fraction * (height + patch.depth_m + patch.overdig_m + 0.12)
+        move(_target(swing, r, z, 124), 1 / FPS)
     move(_target(swing, end, 0.65 if name == "empty" else 0.4, 155), 1.25)
     move(source, 2)
     if name != "lift":

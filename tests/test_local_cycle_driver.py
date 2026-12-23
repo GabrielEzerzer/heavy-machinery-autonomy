@@ -147,6 +147,19 @@ def test_development_controls_share_setup_and_action_space(case):
 
 
 @pytest.mark.parametrize("case", CASES)
+def test_overcut_follows_the_normal_entry_before_descending_inside(case):
+    patch, _ = task(Scenario(case["site"]).specification(), case["practice"])
+    rows = demonstration(patch, "overcut")
+    normal = demonstration(patch, "demonstrator")
+    first = np.flatnonzero(np.any(rows != normal, axis=1))[0]
+    assert first > round(5.75 * FPS)
+    lip, _ = forward_kinematics(rows[first : round(8.5 * FPS)])
+    r = lip[:, 0] * np.cos(patch.swing_rad) + lip[:, 1] * np.sin(patch.swing_rad)
+    assert r.max() < patch.far_m - 0.59
+    assert lip[:, 2].min() < -patch.depth_m - patch.overdig_m
+
+
+@pytest.mark.parametrize("case", CASES)
 def test_withdrawal_lifts_at_end_of_draw_before_retracting(case):
     patch, _ = task(Scenario(case["site"]).specification(), case["practice"])
     rows = demonstration(patch, "demonstrator")
