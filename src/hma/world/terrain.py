@@ -274,12 +274,15 @@ class Terrain:
             ],
         )
 
-    def check_end(self, d):
+    def pose_end(self, d):
         if self.device.is_cpu:
             self._pose_cpu(d)
         else:
             self._motion(d)
         self._check_pose()
+
+    def check_end(self, d):
+        self.pose_end(d)
         if self.device.is_cuda:
             self.check()
 
