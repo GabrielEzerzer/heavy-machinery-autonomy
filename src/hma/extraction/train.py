@@ -118,7 +118,12 @@ def train(
         )
 
         def publish():
-            run.update(wall_s=monotonic() - start, new_steps=model.num_timesteps - first)
+            run.update(
+                wall_s=monotonic() - start,
+                new_steps=model.num_timesteps - first,
+                world_and_camera_s=env.trial_s,
+                mapping_and_observation_s=env.map_s,
+            )
             tmp = path / "run.tmp"
             tmp.write_text(json.dumps(run, indent=2, allow_nan=False))
             tmp.replace(path / "run.json")

@@ -23,6 +23,7 @@ class Reach(gym.Env):
     def __init__(self, path, deadline=np.inf, *, dx=0.1, hz=256, record=False, stage="reach"):
         self.path, self.deadline, self.record = path, deadline, record
         self.stage = stage
+        self.trial_s = self.map_s = 0.0
         depth = stage == "extract"
         self.world = Trials(
             dx=dx, hz=hz, horizon=20 * FPS if depth else SETUP + FPS, camera=depth, depth=depth
@@ -75,9 +76,16 @@ class Reach(gym.Env):
     def advance(self, command, identifier):
         if monotonic() >= self.deadline:
             raise TimeoutError("Wall budget")
-        (packet,) = self.world.step([command])
+        (packet,) = self.execute(command)
         self.tick += 1
         self.control.receive(packet, command, identifier, self.tick)
+
+    def execute(self, command):
+        start = monotonic()
+        try:
+            return self.world.step([command])
+        finally:
+            self.trial_s += monotonic() - start
 
     def distance(self):
         return float(np.linalg.norm(self.goal.joint - self.control.joint))

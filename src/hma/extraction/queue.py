@@ -100,7 +100,11 @@ def queue(path, reference, cases, candidates, stage="reach", comparison=None):
         for attempt in range(1 + len(list(root.glob("evaluation-*")))):
             folder = root / f"evaluation-{attempt}"
             if not folder.exists():
-                compare(folder, reference, policy, cases, stage=stage)
+                try:
+                    compare(folder, reference, policy, cases, stage=stage)
+                except Exception as error:
+                    item["detail"] = f"{type(error).__name__} {error}"
+                    break
             if (folder / "comparison.json").exists():
                 result = read(folder / "comparison.json")
                 if result.get("decision") != "incomplete":

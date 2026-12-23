@@ -149,7 +149,8 @@ def compare(path, incumbent, candidate, cases, dx=0.1, hz=256, rejected=None, st
                 report[role]["cut"] = evaluate_cut(model, env, max(cases) + 1, 19)
         report["decision"], report["reason"] = decide(report, stage)
     except BaseException as error:
-        env.stop(f"{type(error).__name__} {error}")
+        report["reason"] = f"{type(error).__name__} {error}"
+        env.stop(report["reason"])
         raise
     finally:
         env.close()

@@ -42,7 +42,7 @@ def setup(swing, rng):
 
 
 def reward(result):
-    if result["status"] == "limit":
+    if result["status"] in ("limit", "machine_clearance"):
         return -1.0
     if result["status"] != "measurable":
         return 0.0
@@ -79,14 +79,22 @@ class Exercises(Reach):
         ):
             raise RuntimeError("No quiet empty calibration")
         self.log("assigned", case=self.case, tick=self.tick, reference=self.driver.goal.joint)
-        return self.driver.observe(), {}
+        return self.observe(), {}
+
+    def observe(self):
+        start = monotonic()
+        obs = self.driver.observe()
+        self.map_s += monotonic() - start
+        return obs
 
     def advance_cut(self, command):
         if monotonic() >= self.deadline:
             raise TimeoutError("Wall budget")
-        (packet,) = self.world.step([command])
+        (packet,) = self.execute(command)
         self.tick += 1
+        start = monotonic()
         self.driver.receive(packet)
+        self.map_s += monotonic() - start
 
     def step(self, action):
         if not self.extracting:
@@ -101,6 +109,7 @@ class Exercises(Reach):
             source_s=self.driver.control.time,
             command=command.tolist(),
             joint=self.driver.control.joint.tolist(),
+            blocked=self.driver.blocked,
         )
         done = self.moves == DECISIONS
         value = 0.0
@@ -117,5 +126,5 @@ class Exercises(Reach):
             self.world.save_inputs(self.path / f"case-{self.case}.npz")
             self.log("end", case=self.case, **self.result, total=value)
             self.active = False
-        obs = np.zeros(self.observation_space.shape, np.float32) if done else self.driver.observe()
+        obs = np.zeros(self.observation_space.shape, np.float32) if done else self.observe()
         return obs, value, done, False, {}

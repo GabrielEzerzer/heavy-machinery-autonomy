@@ -167,3 +167,15 @@ def test_history_balance_and_opposite_commands():
     assert np.array_equal(obs, control.observe(goal))
     obs[0] = -1.4
     assert len(opposite_goals(None, obs, control)) == 6
+
+
+def test_inward_target_brakes_before_the_house():
+    driver = Attempt()
+    packet = packets()[0]
+    packet["joint"][:] = [-0.185, -0.488, 2.376, 1.557]
+    driver.receive(dict(packet, depth_time_s=0.0))
+    driver.assign(115, replace(PATCH, swing_rad=-0.18565))
+    command = driver.act(115, np.array([0.353, 0.537, -0.246]))
+    assert driver.blocked == "machine_clearance"
+    np.testing.assert_array_equal(command[:4], packet["joint"])
+    np.testing.assert_array_equal(driver.act(115, np.ones(3)), command)

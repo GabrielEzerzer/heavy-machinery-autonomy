@@ -7,7 +7,9 @@ import numpy as np
 
 from hma.extraction.control import HIGH, LOW, PATCH, Controller, Goal
 from hma.extraction.feedback import WINDOW, measure, weigh
+from hma.world.clearance import Clearance
 from hma.world.dig import FPS
+from hma.world.excavator import Excavator
 from hma.world.memory import CELL, CURRENT, HALF, Memory
 from hma.world.onboard import Onboard
 
@@ -48,6 +50,9 @@ class Attempt:
     def __init__(self):
         self.control = Controller()
         self.onboard, self.memory = Onboard(), Memory()
+        self.nominal = Excavator()
+        self.clearance = Clearance(self.nominal.model)
+        self.clearance.limit += 0.05
         self.samples = deque(maxlen=WINDOW)
         self.tick = -1
         self.goal = None
@@ -93,6 +98,7 @@ class Attempt:
             np.nan,
         )
         self.blocked = None
+        self.brake = None
         self.patch = patch
         self.start = self.tick
         self.last_low = self.tick / FPS
@@ -112,8 +118,16 @@ class Attempt:
             raise ValueError("Inactive goal")
         if not self.blocked:
             self.command = self.control.command(action, self.goal)
-        else:
-            self.command = self.hold()
+            self.nominal._place(self.command[:4])
+            try:
+                self.clearance.check(self.nominal.data)
+            except RuntimeError:
+                self.blocked = "machine_clearance"
+        if self.blocked:
+            if self.brake is None:
+                self.brake = self.hold()
+                self.events.append(dict(tick=self.tick, goal=identifier, reason=self.blocked))
+            self.command = self.brake
         self.issued_for = identifier
         self.events.append(dict(tick=self.tick, goal=identifier, command=self.command.tolist()))
         return self.command.copy()
