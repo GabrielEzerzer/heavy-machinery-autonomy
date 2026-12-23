@@ -13,7 +13,7 @@ from stable_baselines3.common.logger import Logger
 from stable_baselines3.common.utils import set_random_seed
 
 from hma.local_cycle.driver import DECISIONS
-from hma.local_cycle.environment import Cycle, digest, write
+from hma.local_cycle.environment import PHYSICS_DEVICES, Cycle, digest, write
 from hma.local_cycle.gate import identity, read, verify_controls
 
 MAX_SECONDS = 1800
@@ -88,15 +88,15 @@ def checkpoint(model, path, block):
     return dict(file=file.name, sha256=digest(file), block=block, decisions=model.num_timesteps)
 
 
-def train(path, controls, seconds, blocks, seed=17, resume=None):
+def train(path, controls, seconds, blocks, seed=17, resume=None, *, physics_device="cpu"):
     if not 1 <= seconds <= MAX_SECONDS or blocks < 1:
         raise ValueError("Expected a bounded pilot")
     start = monotonic()
     torch.set_num_threads(1)
     gate = read(controls / "controls.json")
-    if gate != verify_controls(controls):
+    if gate != verify_controls(controls, physics_device=physics_device):
         raise ValueError("Changed development controls")
-    config = dict(identity=identity(), controls=digest(controls / "controls.json"),
+    config = dict(identity=identity(physics_device), controls=digest(controls / "controls.json"),
                   seed=seed, ppo=PPO_SETTINGS, matched=MATCHED, learner="cpu")
     parent, block, used = None, 0, 0
     if resume:
@@ -123,7 +123,7 @@ def train(path, controls, seconds, blocks, seed=17, resume=None):
     publish()
     env = None
     try:
-        env = Cycle(deadline=start + seconds)
+        env = Cycle(deadline=start + seconds, physics_device=physics_device)
         model = PPO.load(resume, env=env, device="cpu") if resume else policy(env, seed)
         record["checkpoints"].append(checkpoint(model, path, block))
         publish()
@@ -163,16 +163,16 @@ def train(path, controls, seconds, blocks, seed=17, resume=None):
         publish()
 
 
-def compare(path, run, index, seconds):
+def compare(path, run, index, seconds, *, physics_device="cpu"):
     start = monotonic()
     torch.set_num_threads(1)
     report = read(run / "run.json")
-    if (report["status"] != "complete" or report["config"]["identity"] != identity()
+    if (report["status"] != "complete" or report["config"]["identity"] != identity(physics_device)
             or report["parent"] is not None or not 0 <= index < len(MATCHED)):
         raise ValueError("Expected completed fresh run and a fixed development case")
     path.mkdir(parents=True)
     case = MATCHED[index]
-    env = Cycle(deadline=start + seconds)
+    env = Cycle(deadline=start + seconds, physics_device=physics_device)
     try:
         for label, item in zip(("initial", "candidate"), (
             report["checkpoints"][0], report["checkpoints"][-1],
@@ -206,6 +206,7 @@ def main():
     pair.add_argument("--index", type=int, required=True)
     pair.set_defaults(fn=compare)
     for mode in (fit, pair):
+        mode.add_argument("--physics-device", choices=PHYSICS_DEVICES, default="cpu")
         mode.add_argument("path", type=Path)
         mode.add_argument("--seconds", required=True, type=int)
     args = vars(parser.parse_args())

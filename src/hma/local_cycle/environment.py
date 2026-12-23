@@ -26,6 +26,21 @@ from hma.world.trials import Trials
 
 CONTROLLER_SCHEMA = "utf8-lf-v2"
 SITES = (7, 19, 42)
+PHYSICS_DEVICES = ("cpu", "cuda:0")
+
+
+def check_device(physics_device):
+    if physics_device not in PHYSICS_DEVICES:
+        raise ValueError("Unsupported physics device")
+    return physics_device
+
+
+def matches_trace(reference, replay, physics_device):
+    return (
+        reference.get("device") == check_device(physics_device)
+        and all(reference.get(key) and reference[key] == replay.get(key)
+                for key in ("device", "revision", "versions", "source_sha256"))
+    )
 
 
 def digest(path):
@@ -74,7 +89,8 @@ class Cycle(gym.Env):
         self.active = False
         self.trial_s = self.map_s = 0.0
         self.world = Trials(
-            count=1, device=physics_device, dx=dx, hz=hz, horizon=CALIBRATION + DECISIONS,
+            count=1, device=check_device(physics_device), dx=dx, hz=hz,
+            horizon=CALIBRATION + DECISIONS,
             camera=True, depth=True, ideal=False,
         )
 
