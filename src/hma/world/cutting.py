@@ -582,6 +582,26 @@ def _reset(
         advance[w] = _Advance()
 
 
+@wp.kernel
+def _count_packets(particles: wp.array3d(dtype=wp.float64), count: wp.array(dtype=int)):
+    w, k = wp.tid()
+    for axis in range(4):
+        if particles[w, k, axis] != wp.float64(0.0):
+            wp.atomic_add(count, w, 1)
+            return
+
+
+@wp.kernel
+def _count_cut(cut_kg: wp.array3d(dtype=wp.float64), count: wp.array(dtype=int)):
+    w, i = wp.tid()
+    cells = wp.int32(0)
+    for j in range(cut_kg.shape[2]):
+        if cut_kg[w, i, j] != wp.float64(0.0):
+            cells += 1
+    if cells > 0:
+        wp.atomic_add(count, w, cells)
+
+
 class Cutting:
     """Inventory in kg stores cumulative cut, live load, cumulative spill and cumulative dump."""
 
@@ -664,6 +684,29 @@ class Cutting:
         )
         if self.device.is_cpu:
             self.check()
+
+    def _filled(self, kernel, array, dim):
+        count = wp.zeros(self.count, dtype=int, device=self.device)
+        wp.launch(kernel, dim, [array, count], device=self.device)
+        return count.numpy()
+
+    def packets(self):
+        """Copy the slots and velocities of each world whose packet array holds any value."""
+        filled = self._filled(_count_packets, self.particles, self.particles.shape[:2])
+        empty = np.empty((0, 4)), np.empty((0, 3))
+        return [
+            (self.particles[w].numpy(), self._flight.velocity[w].numpy()) if filled[w] else empty
+            for w in range(self.count)
+        ]
+
+    def take_cuts(self):
+        """Copy the recorded cut of each world whose cells hold any value, then clear them."""
+        filled = self._filled(_count_cut, self.cut_kg, self.cut_kg.shape[:2])
+        cuts = [
+            self.cut_kg[w].numpy().copy() if filled[w] else np.empty(0) for w in range(self.count)
+        ]
+        self.cut_kg.zero_()
+        return cuts
 
     def check(self):
         """Check sticky packet faults at the host synchronization after CUDA graph replay."""
