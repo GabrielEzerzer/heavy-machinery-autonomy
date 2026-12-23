@@ -21,7 +21,7 @@ The first command records three cases on a training site with the same timing an
 | `trial.npz` | Commands to replay the true ground. Only the evaluator opens it |
 | `map.png` | Before, away and after as camera view, estimate and truth, then the estimated and true change |
 
-`report.json` holds every score. Unknown columns stay in the denominator as `compared_share`. Three checks reuse the cut with a spoiled log. `hidden` withholds images from the start of the cut to the end of the dump. `early` stamps each exposure one frame too early. `tilted` reports the camera 0.5° nose down.
+`report.json` holds every score. `undetected_change_share` counts changed ground the map missed or could not see, and `compared_share` counts unknown columns. Three checks reuse the cut with a spoiled log. `hidden` withholds images from the start of the cut to the end of the dump. `early` stamps each exposure one frame too early. `tilted` reports the camera 0.5° nose down.
 
 ## What the camera delivers
 
@@ -93,4 +93,4 @@ Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old heig
 
 ## Why a small map
 
-The same delivered images, masks and poses went through Open3D 0.20, nvblox 0.0.10 and this map at 50 mm on one training site. Both libraries average new depth into old, so ground that drops keeps part of its former surface. A change of at least 50 mm was missed in 65% of columns with Open3D, 28% with nvblox and 4% here. After erasing the cells the bucket touched, those shares were 8%, 3% and 3%, and nvblox had the lowest height error. Contact cannot explain a bank that slumps by itself. This map also reports age and uncertainty and runs without a GPU. nvblox is the first candidate for a larger map on a GPU, with the erasing step kept.
+The same delivered images, masks and corrected poses went through Open3D 0.20, nvblox 0.0.10 and this map at 50 mm. This was a one-off run on a 100 mm recording of site 19, scored on the same patch with the 50 mm rule alone. The scripts are not in the repository. Both libraries average new depth into old, so ground that drops keeps part of its former surface. A change of at least 50 mm was missed in 65% of columns with Open3D, 28% with nvblox and 4% here. After erasing the cells the bucket touched, those shares were 8%, 3% and 3%, and nvblox had the lowest height error. Contact cannot explain a bank that slumps by itself. This map also reports age and uncertainty and runs without a GPU. nvblox is the first candidate for a larger map on a GPU, with the erasing step kept.

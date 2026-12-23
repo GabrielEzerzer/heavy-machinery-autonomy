@@ -229,6 +229,7 @@ def test_scoring_counts_unknown_missed_and_false_change():
     assert row["compared_share"] == 14 / 16
     assert row["unknown_among_changed_share"] == 1 / 4
     assert row["missed_change_share"] == pytest.approx(1 / 3)
+    assert row["undetected_change_share"] == 2 / 4
     assert row["false_change_share"] == pytest.approx(1 / 11)
     assert report["after"]["wrong_by_50mm_share"] == pytest.approx(2 / 14)
     assert report["goals"]["missed_change_share"] is False
@@ -260,7 +261,8 @@ def test_cases_share_the_timing_and_only_the_cut_reaches_the_ground(case):
     rows = survey.commands(job, case)
     cut = survey.commands(job, "cut")
     assert rows.shape == cut.shape == (survey.checkpoints()["after"], 6)
-    lowest = min(survey.forward_kinematics(np.r_[0, row[1:4]])[0][2] for row in rows)
+    onboard = Onboard()
+    lowest = min(onboard.bucket(row[:4])[:, 2].min() for row in rows[::4])
     assert (lowest < 0) == (case == "cut")
     if case == "raised":
         assert lowest >= survey.CLEAR_M - 1e-6

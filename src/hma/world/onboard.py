@@ -86,6 +86,12 @@ class Onboard:
         self.now_s = 0.0
         self.refused = Counter()
 
+    def bucket(self, joint):
+        """Bucket surface points in the base frame for these joint angles."""
+        self._rig._place(joint)
+        body = self._rig.data.body("bucket")
+        return self._bucket @ body.xmat.reshape(3, 3).T + body.xpos
+
     def _start(self, time_s, packet):
         gyro, force = packet["gyro"], packet["specific_force"]
         self._window.append((gyro, force))
@@ -122,10 +128,7 @@ class Onboard:
         level = _tilt(*self._angles)
         joint = packet["joint"].copy()
         self._history.append((time_s, joint, level, moved or np.abs(self._angles).max() > MAX_TILT))
-        self._rig._place(joint)
-        body = self._rig.data.body("bucket")
-        points = self._bucket @ body.xmat.reshape(3, 3).T + body.xpos
-        return Tool(time_s, points @ level.T, float(joint[1:].sum()))
+        return Tool(time_s, self.bucket(joint) @ level.T, float(joint[1:].sum()))
 
     def _masked(self, points, joint):
         self._rig._place(joint)

@@ -24,7 +24,7 @@ from hma.world.trials import Trials
 CASES = ("cut", "raised", "parked")
 CHECKS = ("hidden", "early", "tilted")
 EARLY_S, TILTED_RAD = 1 / 16, np.radians(0.5)
-CLEAR_M = 0.45
+CLEAR_M = 0.4
 PATCH_MARGIN_M = 0.5
 CHANGED_M, SAME_M = 0.05, 0.02
 FLAG_SIGMAS = 2
@@ -34,6 +34,7 @@ GOALS = {
     "height_within_2_sigma": (">=", 0.9),
     "false_change_share": ("<=", 0.02),
     "missed_change_share": ("<=", 0.1),
+    "undetected_change_share": ("<=", 0.1),
 }
 _SIGNALS = ("joint", "track", "velocity", "pressure", "gyro", "specific_force", "timestamp")
 _CAMERA = ("camera_matrix", "camera_pose")
@@ -54,10 +55,13 @@ def commands(job, case):
     if case == "parked":
         rows[:] = rows[0]
     if case == "raised":
+        onboard = Onboard()
         for row in rows:
-            (reach, _, height), _ = forward_kinematics(np.r_[0, row[1:4]])
-            if height < CLEAR_M:
-                row[:4] = _target(np.degrees(row[0]), reach, CLEAR_M, np.degrees(row[1:4].sum()))
+            short = CLEAR_M - onboard.bucket(row[:4])[:, 2].min()
+            if short > 0:
+                (reach, _, height), _ = forward_kinematics(np.r_[0, row[1:4]])
+                pitch = np.degrees(row[1:4].sum())
+                row[:4] = _target(np.degrees(row[0]), reach, height + short, pitch)
     return rows
 
 
@@ -263,6 +267,7 @@ def evaluate(truth, views, area):
         "unchanged_columns": int(same.sum()),
         "unknown_among_changed_share": share(changed & ~compared, changed),
         "missed_change_share": share(changed & compared & ~flagged, changed & compared),
+        "undetected_change_share": share(changed & ~flagged, changed),
         "false_change_share": share(same & flagged, same & compared),
         **_errors((delta - actual)[compared], sigma[compared]),
         "volume_estimated_m3": float(np.nansum(delta) * CELL**2),
@@ -276,6 +281,7 @@ def evaluate(truth, views, area):
         "height_within_2_sigma": after.get("within_2_sigma"),
         "false_change_share": row["false_change_share"],
         "missed_change_share": row["missed_change_share"],
+        "undetected_change_share": row["undetected_change_share"],
     }
     report["goals"] = {
         name: None
