@@ -10,24 +10,31 @@ import torch
 from stable_baselines3 import PPO
 
 from hma.extraction.control import REACH_RANGE, READY, ROW
+from hma.extraction.evaluation import audit
+from hma.extraction.exercise import DECISIONS, Exercises
 from hma.extraction.reach import FPS, Reach
 from hma.extraction.train import digest
 
 
 @torch.no_grad()
 def mean(model, obs):
+    if model is None:
+        return obs[:3].copy()
     tensor = model.policy.obs_to_tensor(obs)[0]
     return model.policy.get_distribution(tensor).distribution.mean[0].numpy()
 
 
 def opposite_goals(model, obs, control):
     checks = []
-    for sign in (-1, 1):
+    for axis, sign in ((i, s) for i in range(3) for s in (-1, 1)):
         test = obs.copy()
-        test[:3] = sign * 0.5
+        test[axis] = sign * 0.5
         raw = mean(model, test)
         checks.append(
             dict(
+                axis=axis,
+                sign=sign,
+                joint=control.joint.tolist(),
                 error_rad=(test[:3] * REACH_RANGE).tolist(),
                 mean=raw.tolist(),
                 command=control.command(raw.clip(-1, 1))[1:4].tolist(),
@@ -73,31 +80,74 @@ def evaluate(model, env, case):
     )
 
 
-def compare(path, incumbent, candidate, cases, dx=0.1, hz=256):
+def evaluate_cut(model, env, case, site):
+    env.cases = iter([(case, site)])
+    obs, _ = env.reset()
+    for _ in range(DECISIONS):
+        obs, _, _, _, _ = env.step(mean(model, obs).clip(-1, 1))
+    archive = env.path / f"case-{case}.npz"
+    return dict(
+        site=site, case=case, sha256=digest(archive), observed=env.result, audit=audit(archive)
+    )
+
+
+def decide(report, stage):
+    reference, candidate = report["incumbent"], report["candidate"]
+    pairs = list(zip(reference["trials"], candidate["trials"], strict=True))
+    for a, b in pairs:
+        if a["inspect"] or b["inspect"] or a["cut_kg"] or b["cut_kg"]:
+            return "inspect", f"unexpected contact on {a['case']}"
+    if stage == "extract":
+        for policy in (reference, candidate):
+            audit_row = policy["cut"]["audit"]
+            if (
+                audit_row["inspect_contact"]
+                or max(audit_row["overdig_m"], audit_row["outside_m"]) > 0.05
+            ):
+                return "inspect", "extraction limit"
+    better = False
+    for a, b in pairs:
+        delta = b["final_rad"] - a["final_rad"]
+        if delta > 0.003:
+            return "retain", f"regressed on {a['case']}"
+        if max(b["lower"] + b["upper"]) >= FPS // 2:
+            return "retain", f"persistent clamping on {a['case']}"
+        better |= delta < -0.003
+    if stage == "extract":
+        a, b = reference["cut"], candidate["cut"]
+        better = (
+            b["observed"]["status"] == "measurable"
+            and b["audit"]["carried_kg"] > 0
+            and b["audit"]["residual_m3"] < a["audit"]["residual_m3"]
+        )
+    if better:
+        return "advance", "improved without a measured regression"
+    return "retain", "no eligible gain"
+
+
+def compare(path, incumbent, candidate, cases, dx=0.1, hz=256, rejected=None, stage="reach"):
+    if not cases or len(set(cases)) != len(cases):
+        raise ValueError("Expected distinct development cases")
     path.mkdir(parents=True)
     torch.set_num_threads(1)
     report = dict(dx=dx, hz=hz, cases=cases, decision="incomplete")
-    env = Reach(path, monotonic() + 600, dx=dx, hz=hz, record=True)
+    cls = Exercises if stage == "extract" else Reach
+    env = cls(path, monotonic() + 900, dx=dx, hz=hz, record=True, stage=stage)
     try:
-        for role, policy in (("incumbent", incumbent), ("candidate", candidate)):
-            model = PPO.load(policy, device="cpu")
+        policies = {"incumbent": incumbent, "candidate": candidate, "proportional": None}
+        if rejected:
+            policies["rejected"] = rejected
+        for role, policy in policies.items():
+            model = PPO.load(policy, device="cpu") if policy else None
             env.path = path / role
             env.path.mkdir()
             rows = []
-            report[role] = dict(sha256=digest(policy), trials=rows)
+            report[role] = dict(sha256=digest(policy) if policy else None, trials=rows)
             for case in cases:
                 rows.append(evaluate(model, env, case))
-        better = False
-        for a, b in zip(report["incumbent"]["trials"], report["candidate"]["trials"], strict=True):
-            if a["inspect"] or b["inspect"] or a["cut_kg"] or b["cut_kg"]:
-                report["decision"] = "inspect"
-                return
-            delta = b["final_rad"] - a["final_rad"]
-            if delta > 0.003:
-                report["decision"] = "retain"
-                return
-            better |= delta < -0.003
-        report["decision"] = "advance" if better else "retain"
+            if stage == "extract" and model is not None:
+                report[role]["cut"] = evaluate_cut(model, env, max(cases) + 1, 19)
+        report["decision"], report["reason"] = decide(report, stage)
     except BaseException as error:
         env.stop(f"{type(error).__name__} {error}")
         raise
@@ -112,6 +162,8 @@ def main():
     parser.add_argument("path", type=Path)
     parser.add_argument("incumbent", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--rejected", type=Path)
+    parser.add_argument("--stage", choices=("reach", "mixed", "extract"), default="reach")
     parser.add_argument("--cases", type=int, nargs="+", default=[23, 37, 41, 53, 71, 79])
     parser.add_argument("--dx", type=float, default=0.1)
     parser.add_argument("--hz", type=int, default=256)

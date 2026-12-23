@@ -127,3 +127,41 @@ def test_supersede_cancel_and_reset():
         driver.observe()
     fresh = Attempt()
     assert not fresh.control.history and fresh.goal is None
+
+
+def test_held_or_cancelled_evidence_cannot_pay():
+    pytest.importorskip("gymnasium")
+    from hma.extraction.exercise import reward
+
+    result = dict(status="measurable", requested_m3=0.8, relative_progress=0.25, uncertainty_m3=0.1)
+    assert reward(result) == pytest.approx(0.125)
+    for reason in ("insufficient_view", "not_clear", "load_unconfirmed", "unresolved", "cancelled"):
+        assert reward(dict(result, status=reason)) == 0
+    assert reward(dict(result, status="limit")) < 0
+    assert reward(dict(result, elapsed_s=30)) == reward(dict(result, elapsed_s=15))
+
+
+def test_history_balance_and_opposite_commands():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("stable_baselines3")
+    from hma.extraction.compare import opposite_goals
+    from hma.extraction.control import READY
+    from hma.extraction.features import Balanced
+    from hma.extraction.reach import Reach
+
+    control = Controller()
+    for i, packet in enumerate(packets(FPS)):
+        packet["joint"][1:] = READY
+        control.receive(packet, np.zeros(6), 0, i)
+    goal = Goal(0, tuple(READY))
+    obs = control.observe(goal)
+    checks = opposite_goals(None, obs, control)
+    for check in checks:
+        axis = check["axis"]
+        delta = np.array(check["command"]) - READY
+        assert np.sign(delta[axis]) == check["sign"]
+        assert not np.delete(delta, axis).any()
+    balanced = Balanced(Reach.observation_space)
+    data = balanced(torch.from_numpy(obs)[None])
+    assert data.norm().item() == pytest.approx(0.5)
+    assert np.array_equal(obs, control.observe(goal))

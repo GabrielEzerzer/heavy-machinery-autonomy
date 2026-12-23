@@ -12,8 +12,8 @@ from hma.world.memory import CELL, CURRENT, HALF, Memory
 from hma.world.onboard import Onboard
 
 
-def crop(view, patch, now_s):
-    """Sample a regular grid in the requested region, with no heights for stale cells."""
+def crop(view, patch, now_s, before=None):
+    """Measure live height relative to the original surface wherever both are trusted."""
     u, v = [(np.arange(n) + 0.5) / n for n in PATCH[:2]]
     along = patch.near_m + u[:, None] * (patch.far_m - patch.near_m)
     across = patch.side_m + (v[None, :] - 0.5) * patch.width_m
@@ -25,10 +25,18 @@ def crop(view, patch, now_s):
     state = view["state"][indices]
     age = now_s - view["seen_s"][indices]
     current = (state == CURRENT) & (age >= 0)
+    height = view["height"][indices]
+    sigma = view["sigma"][indices]
+    if before is not None:
+        known = before["state"][indices] == CURRENT
+        state = np.where(known, state, 0)
+        current &= known
+        height = height - before["height"][indices]
+        sigma = np.hypot(sigma, before["sigma"][indices])
     return np.stack(
         (
-            np.where(current, view["height"][indices], 0),
-            np.where(current, view["sigma"][indices], 0),
+            np.where(current, height, 0),
+            np.where(current, sigma, 0),
             np.nan_to_num(age, nan=-1),
             state,
         ),
@@ -59,11 +67,32 @@ class Attempt:
         self.tool = tool
         if self.goal and tool is not None and tool.points[:, 2].min() + self.memory.lift_m < 0.3:
             self.last_low = self.tick / FPS
+            self.check_clearance(tool.points)
+
+    def check_clearance(self, points):
+        indices = np.floor((points[:, :2] + HALF) / CELL).astype(int)
+        if (indices < 0).any() or (indices >= len(self.floor)).any():
+            self.blocked = "outside_map"
+            return
+        x, y = indices.T
+        low = points[:, 2] + self.memory.lift_m
+        if (low < self.floor[x, y]).any():
+            self.blocked = "limit"
+        elif self.blocked is None and (np.isnan(self.floor[x, y]) & (low < 0.1)).any():
+            self.blocked = "unknown_ground"
 
     def assign(self, identifier, patch):
         if self.goal is not None:
             self.stop("replaced")
         self.before = self.memory.terrain()
+        depth = patch.depth()
+        margin = np.where(depth > 0, patch.overdig_m, patch.outside_m)
+        self.floor = np.where(
+            self.before["state"] == CURRENT,
+            self.before["height"] - np.maximum(depth, 0) - margin,
+            np.nan,
+        )
+        self.blocked = None
         self.patch = patch
         self.start = self.tick
         self.last_low = self.tick / FPS
@@ -75,13 +104,16 @@ class Attempt:
     def observe(self):
         if self.goal is None:
             raise RuntimeError("No active goal")
-        self.control.patch = crop(self.memory.terrain(), self.patch, self.tick / FPS)
+        self.control.patch = crop(self.memory.terrain(), self.patch, self.tick / FPS, self.before)
         return self.control.observe(self.goal)
 
     def act(self, identifier, action):
         if self.goal is None or identifier != self.goal.identifier:
             raise ValueError("Inactive goal")
-        self.command = self.control.command(action, self.goal)
+        if not self.blocked:
+            self.command = self.control.command(action, self.goal)
+        else:
+            self.command = self.hold()
         self.issued_for = identifier
         self.events.append(dict(tick=self.tick, goal=identifier, command=self.command.tolist()))
         return self.command.copy()
@@ -98,10 +130,13 @@ class Attempt:
             )
         )
         self.goal = None
-        joint = self.samples[-1]["joint"]
-        self.command = np.r_[np.clip(joint[0], -np.pi, np.pi), np.clip(joint[1:], LOW, HIGH), 0, 0]
+        self.command = self.hold()
         self.issued_for = None
         return self.command.copy()
+
+    def hold(self):
+        joint = self.samples[-1]["joint"]
+        return np.r_[np.clip(joint[0], -np.pi, np.pi), np.clip(joint[1:], LOW, HIGH), 0, 0]
 
     def evidence(self, empty):
         if self.goal is None:
@@ -109,12 +144,14 @@ class Attempt:
         now = self.tick / FPS
         result = measure(self.patch, self.before, self.memory.terrain(), self.last_low, now)
         load = weigh(self.samples, empty, now)
-        if result["status"] == "limit":
-            pass
-        elif self.tool is None or self.tool.points[:, 2].min() + self.memory.lift_m < 0.4:
-            result["status"] = "not_clear"
-        elif not load or not load.retained:
-            result["status"] = "load_unconfirmed"
+        result["ground_status"] = result["status"]
+        if self.blocked:
+            result["status"] = self.blocked
+        elif result["status"] != "limit":
+            if self.tool is None or self.tool.points[:, 2].min() + self.memory.lift_m < 0.4:
+                result["status"] = "not_clear"
+            elif not load or not load.retained:
+                result["status"] = "load_unconfirmed"
         result.update(
             load_kg=load.estimate_kg if load else None,
             load_uncertainty_kg=load.uncertainty_kg if load else None,
