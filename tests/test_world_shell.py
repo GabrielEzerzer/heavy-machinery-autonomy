@@ -471,6 +471,64 @@ def test_parallel_contact_repeats_the_serial_sums_bit_for_bit(grid, name, device
     )
 
 
+def _read(bed, world):
+    shell = bed.shell
+    arrays = bed.f, bed.h, bed.c, shell.stored, shell.bed.has_stored, shell.bed.chunk_stored
+    return [a.numpy()[world].tobytes() for a in arrays]
+
+
+@pytest.mark.parametrize("device", ["cpu", CUDA])
+def test_parallel_contact_repeats_after_reset_and_empties_a_lifted_bucket(grid, device):
+    pose = np.zeros((4, 2, 7))
+    pose[:, :, 6] = 1
+    pose[:, 1, 2] = [0.75, 0.75, 0.75, 2.5]
+    pose[:, 1, 3:] = [0, -np.sqrt(0.5), 0, np.sqrt(0.5)]
+    lifted = pose.copy()
+    lifted[2, 1, 2] += 2
+    twist = np.zeros((4, 2, 6))
+    twist[:, 1, 5] = -0.5
+    runs = []
+    for parallel in (False, True):
+        bed = Bed(grid, 4, device, parallel=parallel)
+        shell, state = bed.shell, bed.shell.bed
+        memory = shell.stored, state.has_stored, state.chunk_stored
+        bed.v.assign(twist)
+        bed.pose.assign(pose)
+        bed.apply()
+        assert state.active.numpy().tolist() == [1, 1, 1, 0]
+        assert shell.stored.numpy().any(axis=1).tolist() == [True, True, True, False]
+        first = [_read(bed, w) for w in range(4)]
+
+        shell.reset(np.arange(4) == 0)
+        assert not any(a.numpy()[0].any() for a in memory)
+        assert [_read(bed, w) for w in (1, 2, 3)] == first[1:]
+
+        ground = bed.h.numpy().copy()
+        ground[0] = 0
+        bed.h.assign(ground)
+        bed.pose.assign(lifted)
+        bed.apply()
+        assert state.active.numpy().tolist() == [1, 1, 2, 0]
+        assert _read(bed, 0) == first[0]
+        assert not bed.f.numpy()[2:].any()
+        assert not any(a.numpy()[2:].any() for a in memory)
+        second = [_read(bed, w) for w in range(4)]
+        bed.apply()
+        assert state.active.numpy().tolist() == [1, 1, 0, 0]
+        third = [_read(bed, w) for w in range(4)]
+
+        shell.reset()
+        assert not any(a.numpy().any() for a in memory)
+        bed.h.zero_()
+        bed.pose.assign(pose)
+        bed.apply()
+        assert [_read(bed, w) for w in range(4)] == first
+        runs.append((first, second, third))
+        if parallel:
+            assert not shell.work.hits.numpy().any()
+    assert runs[0] == runs[1]
+
+
 @pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
 def test_cuda_graph_matches_cpu(grid):
     cpu = Bed(grid, 3)
