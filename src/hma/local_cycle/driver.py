@@ -114,6 +114,7 @@ class MarginReference:
         self.pending = np.isfinite(self.prior)
         self.first = np.full(self.prior.shape, -np.inf)
         self.height = np.zeros_like(self.prior)
+        self.raw = np.zeros_like(self.prior)
         self.closed = False
 
     def observe(self, view, floor, now, low, contact):
@@ -150,16 +151,19 @@ class MarginReference:
         new = usable & ~fresh_pair
         self.first[new] = times[new]
         self.height[new] = aligned[new]
+        self.raw[new] = height[new]
         acquired = []
         for i in np.flatnonzero(fresh_pair):
             self.pending[i] = False
             if abs(self.height[i] - aligned[i]) > self.allowance:
                 continue
             ij = tuple(int(axis[i]) for axis in self.cells)
-            z = max(self.prior[i], self.height[i], aligned[i], height[i])
+            z = max(self.prior[i], self.height[i], self.raw[i], aligned[i], height[i])
             floor[ij] = z - self.allowance
             acquired.append(dict(cell=ij, first_s=float(self.first[i]), seen_s=float(times[i]),
-                                 offset_m=offset, floor_m=float(floor[ij])))
+                                 raw_m=[float(self.raw[i]), float(height[i])],
+                                 offsets_m=[float(self.raw[i] - self.height[i]), offset],
+                                 floor_m=float(floor[ij])))
         return acquired
 
 

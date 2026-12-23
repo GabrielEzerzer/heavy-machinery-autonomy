@@ -32,6 +32,30 @@ from hma.world.scenario import Scenario
 pytestmark = pytest.mark.train_extra
 
 
+def test_border_floor_is_independent_of_registration_order():
+    shape = (16, 16)
+    cell = (8, 8)
+    prior = {k: np.full(shape, x) for k, x in (
+        ("height", 0.02), ("sigma", 0.025), ("seen_s", 13.75), ("state", CURRENT),
+    )}
+    prior["seen_s"][cell] = 12.25
+    border = np.zeros(shape, bool)
+    border[cell] = True
+
+    def acquired(offsets):
+        guard = MarginReference(prior, border, ~border, 14, 0.05)
+        floor = np.full(shape, np.nan)
+        for t, offset in zip((14.25, 14.5), offsets, strict=True):
+            view = dict(prior, seen_s=np.full(shape, t), height=prior["height"] + offset)
+            guard.observe(view, floor, t, 1, False)
+        return floor[cell]
+
+    early = acquired([0.02, 0.0])
+    late = acquired([0.0, 0.02])
+    assert early == pytest.approx(late)
+    assert early == pytest.approx(-0.01)
+
+
 @pytest.mark.parametrize("condition", [
     "fresh", "held", "late", "lowered", "disturbed", "unknown", "stale", "misaligned",
     "withheld", "uncertain", "changed", "outside_border", "poor_ring",
