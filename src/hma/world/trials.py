@@ -128,6 +128,7 @@ def _read_inputs(path):
             del config["schema"]
             jobs = [Scenario(**params) for params in config.pop("jobs")]
             digest = config.pop("site_sha256")
+            depth = config.pop("depth", False)
             actions, claims = data["actions"], data["claims"]
             has_trace = _has_trace(data, len(jobs), len(actions), declared)
             attempt = _read_attempt(config, schema, has_trace)
@@ -161,6 +162,8 @@ def _read_inputs(path):
         or type(config["horizon"]) is not int
         or type(config["camera"]) is not bool
         or type(config["ideal"]) is not bool
+        or type(depth) is not bool
+        or (depth and not config["camera"])
         or not isinstance(config["expected_model"], str)
         or digest != _identity(jobs, config["dx"])
         or actions.ndim != 3
@@ -175,6 +178,8 @@ def _read_inputs(path):
     ):
         raise ValueError("Invalid trial inputs or changed site")
     config.update(count=len(jobs), material=jobs[0].material)
+    if depth:
+        config["depth"] = True
     return _Archive(
         (config, jobs, actions, claims), device if has_trace else None, recorded_rule, attempt
     )
@@ -209,6 +214,7 @@ class Trials:
         material="sand",
         ideal=False,
         camera=False,
+        depth=False,
         horizon=72 * FPS,
         expected_model=None,
     ):
@@ -218,9 +224,11 @@ class Trials:
             raise ValueError("Unsupported physics rate or grid spacing")
         if material not in SOILS or (count != 1 and (camera or device == "cpu")):
             raise ValueError("Expected known soil and one world for CPU or RGB")
+        if depth and not camera:
+            raise ValueError("Depth requires the RGB camera")
         self.count, self.device, self.material = count, device, material
         self.dx, self.hz, self.horizon = dx, hz, horizon
-        self.ideal, self.camera = ideal, camera
+        self.ideal, self.camera, self.depth = ideal, camera, depth
         self.scene, self.soil = "dig", SOILS[material]
         self._camera = None
         self._active = False
@@ -297,7 +305,12 @@ class Trials:
         if self.camera:
             from hma.world.camera import Camera
 
-            self._camera = Camera(self, jobs[0].rng(11), ideal=self.ideal)
+            self._camera = Camera(
+                self,
+                jobs[0].rng(11),
+                ideal=self.ideal,
+                depth_rng=jobs[0].rng(12) if self.depth else None,
+            )
         obs = self._observe()
         self._active = True
         return obs
@@ -456,6 +469,8 @@ class Trials:
             ideal=self.ideal,
             site_sha256=_identity(self._jobs, self.dx),
         )
+        if self.depth:
+            config["depth"] = True
         actions = np.asarray(self._actions, dtype=float).reshape(-1, self.count, 6)
         config["input_sha256"] = _binding(config, actions, self._claims)
         evidence = {}

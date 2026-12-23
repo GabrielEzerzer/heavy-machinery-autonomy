@@ -45,6 +45,7 @@ python -m hma.world.qualify ../movement --profile campaign --device cuda:0
 | Every push | CPU suite, including a complete 72 s reference at 100 mm and damaged recordings | Have events, invariants or rejection paths regressed? |
 | Simulation PR | Candidate at 25 mm and 256, 512 and 1,024 Hz, plus 50 mm at 256 Hz. Interrupted trial at 25 and 50 mm | Are both passes and a different driver stable under refinement? |
 | Contact or discharge change | Local patches from 100 to 12.5 mm, narrow receivers, rotating pours and camera views | Does the result depend on column boundaries, orientation or outlet sampling? |
+| Camera, depth or map change | [Cut, raised and parked surveys](vision.md#run-the-comparison) on training sites, with the OpenGL tests enabled | Does the map follow real change, ignore no change and admit what it cannot see? |
 | Before changing the driver, scoring rule or accepted simulation | Six validation sites crossed with six uniform soils at 100 mm. Repeat flagged cases at working resolution | Can a change of site, material or command expose a fault? |
 
 The smoke and candidate runs use two drivers. The reference follows a known schedule. The [second driver](../src/hma/world/challenge.py) pauses a draw, reverses briefly, waits for measured swing position and interrupts its pour using joint readings. It sees only the assignment and instruments. It must leave mass both in the bucket and in flight. Its motion need not visit particular stages. Neither driver learns.

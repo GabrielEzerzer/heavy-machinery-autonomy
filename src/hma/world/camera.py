@@ -1,10 +1,13 @@
-"""Monocular view from the front of the cab. Mount, optics and sensor errors are assumed."""
+"""RGB view from the front of the cab, with optional depth of the same exposure.
+Mount, optics and sensor errors are assumed.
+"""
 
 from collections import deque
 
 import mujoco as mj
 import numpy as np
 
+from hma.world.depth import DepthSensor
 from hma.world.dig import FPS
 from hma.world.surface import _GROUND
 from hma.world.viewer import _material, _scene
@@ -44,29 +47,49 @@ def _update_scene(world, scene):
     _material(world, scene)
 
 
+def intrinsics():
+    """Pinhole matrix in pixels, with x right, y down and pixel centres at half integers."""
+    focal = HEIGHT / 2 / np.tan(np.radians(FOV_Y_DEG / 2))
+    return np.array([[focal, 0, WIDTH / 2], [0, focal, HEIGHT / 2], [0, 0, 1]])
+
+
+def mount():
+    """Optical axes (right, down, forward) and position in the upper structure, shaped (3, 4)."""
+    return np.column_stack([np.cross(_FORWARD, _UP), -_UP, _FORWARD, MOUNT_M])
+
+
 class _CabView:
-    def __init__(self, world):
+    def __init__(self, world, *, samples=None):
         self.world = world
         self.scene = _scene(world)
         self.viewport = mj.MjrRect(0, 0, WIDTH, HEIGHT)
         self.gl = mj.GLContext(WIDTH, HEIGHT)
         self.context = None
+        quality = world.model.vis.quality
+        kept = quality.offsamples
         try:
+            if samples is not None:
+                quality.offsamples = samples
             with self.gl.as_current():
                 self.context = mj.MjrContext(world.model, mj.mjtFontScale.mjFONTSCALE_100)
                 mj.mjr_setBuffer(mj.mjtFramebuffer.mjFB_OFFSCREEN, self.context)
         except Exception:
             self.close()
             raise
+        finally:
+            quality.offsamples = kept
 
-    def frame(self):
+    def _render(self, rgb, depth):
         model = self.world.model
         _update_scene(self.world, self.scene)
-        rgb = np.empty((HEIGHT, WIDTH, 3), np.uint8)
         with self.gl.as_current():
             mj.mjr_uploadHField(model, self.context, model.hfield("soil").id)
             mj.mjr_render(self.viewport, self.scene, self.context)
-            mj.mjr_readPixels(rgb, None, self.viewport, self.context)
+            mj.mjr_readPixels(rgb, depth, self.viewport, self.context)
+
+    def frame(self):
+        rgb = np.empty((HEIGHT, WIDTH, 3), np.uint8)
+        self._render(rgb, None)
         return rgb[::-1]
 
     def close(self):
@@ -77,15 +100,48 @@ class _CabView:
         self.gl.free()
 
 
-class Camera:
-    """Sample at 16 Hz with one frame of delay. Ideal mode samples every tick without delay."""
+class _DepthView(_CabView):
+    """A separate buffer with one central sample per pixel.
 
-    def __init__(self, world, rng, *, ideal=False):
+    The colour buffer averages several samples and its resolved depth comes from one off centre.
+    Sharing its OpenGL state would change the colour image.
+    """
+
+    def __init__(self, world):
+        super().__init__(world, samples=0)
+        self.context.readDepthMap = mj.mjtDepthMap.mjDEPTH_ZEROFAR
+        self.scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 0
+
+    def range(self):
+        """Metres along the optical axis at pixel centres."""
+        buffer = np.empty((HEIGHT, WIDTH), np.float32)
+        self._render(None, buffer)
+        eye = self.scene.camera[0]
+        near, far = float(eye.frustum_near), float(eye.frustum_far)
+        return near * far / (near + buffer[::-1].astype(float) * (far - near))
+
+
+class Camera:
+    """Sample at 16 Hz with one frame of delay. Ideal mode samples every tick without delay.
+
+    A depth generator adds a depth image of each exposure. A dropped depth frame repeats the last
+    one with its own source time while colour continues.
+    """
+
+    def __init__(self, world, rng, *, ideal=False, depth_rng=None):
         self._view = _CabView(world)
         self._rng = rng
         self._ideal = ideal
         self._frames = deque(maxlen=1 if ideal else 2)
         self._tick = 0
+        self._depth = self._range = None
+        if depth_rng is not None:
+            self._depth = DepthSensor(depth_rng, intrinsics(), mount(), ideal=ideal)
+            try:
+                self._range = _DepthView(world)
+            except Exception:
+                self.close()
+                raise
 
     @property
     def exposing(self):
@@ -102,13 +158,20 @@ class Camera:
             if not self._ideal:
                 noise = self._rng.normal(0, 2, rgb.shape)
                 rgb = np.clip(np.rint(rgb + noise), 0, 255).astype(np.uint8)
-            self._frames.append((tick / FPS, rgb))
+            frame = {"rgb": rgb, "camera_time_s": tick / FPS}
+            if self._depth is not None:
+                frame.update(self._depth.expose(self._range.range(), tick / FPS))
+            self._frames.append(frame)
         self._tick += 1
-        time_s, rgb = self._frames[0]
-        return {"rgb": rgb.copy(), "camera_time_s": time_s}
+        return {
+            key: value.copy() if isinstance(value, np.ndarray) else value
+            for key, value in self._frames[0].items()
+        }
 
     def close(self):
         if self._view is not None:
             self._view.close()
             self._view = None
+            if self._range is not None:
+                self._range.close()
             self._frames.clear()
