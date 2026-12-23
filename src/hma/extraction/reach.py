@@ -20,9 +20,13 @@ class Reach(gym.Env):
     observation_space = gym.spaces.Box(-np.inf, np.inf, (int(SIZE),), np.float32)
     action_space = gym.spaces.Box(-1.0, 1.0, (3,), np.float32)
 
-    def __init__(self, path, deadline=np.inf, *, dx=0.1, hz=256, record=False):
+    def __init__(self, path, deadline=np.inf, *, dx=0.1, hz=256, record=False, stage="reach"):
         self.path, self.deadline, self.record = path, deadline, record
-        self.world = Trials(dx=dx, hz=hz, horizon=SETUP + FPS)
+        self.stage = stage
+        depth = stage == "extract"
+        self.world = Trials(
+            dx=dx, hz=hz, horizon=20 * FPS if depth else SETUP + FPS, camera=depth, depth=depth
+        )
         self.active = False
         self.cases = iter(())
 
@@ -37,17 +41,30 @@ class Reach(gym.Env):
         case = next(self.cases, None)
         if case is None:
             return np.zeros(int(SIZE), np.float32), {}
+        return self.start_case(case)
+
+    def start_case(self, case):
         self.case = case
         rng = np.random.default_rng(case)
         site = int(rng.choice(SITES))
         start = READY + rng.uniform(-0.2, 0.2, 3) * REACH_RANGE
         target = READY + rng.uniform(-0.85, 0.85, 3) * REACH_RANGE
+        lift = self.stage != "reach" and case % 2 == 0
+        if lift:
+            start[0] = READY[0] + REACH_RANGE[0] * 0.7
+            target[0] = READY[0] - REACH_RANGE[0] * rng.uniform(0.7, 1)
         self.goal = Goal(case, tuple(target))
         self.control = Controller()
         self.tick = 0
         self.total = 0.0
         self.active = True
-        self.log("start", goal=asdict(self.goal), site=site, setup=start.tolist())
+        self.log(
+            "start",
+            goal=asdict(self.goal),
+            site=site,
+            setup=start.tolist(),
+            exercise="lift" if lift else "reach",
+        )
         (packet,) = self.world.reset([Scenario(site, sensor_seed=case)], record=self.record)
         self.control.receive(packet, np.zeros(6), None, 0)
         for _ in range(SETUP):

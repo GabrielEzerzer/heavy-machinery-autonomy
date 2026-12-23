@@ -45,15 +45,17 @@ class Controller:
         for i, (row, identifier) in enumerate(reversed(self.history)):
             history[i, :-1] = row
             history[i, -1] = identifier == goal.identifier
-        error = (goal.joint - self.joint) / REACH_RANGE
+        error = (goal.joint - self.joint) / (1.0 if goal.surface[5] else REACH_RANGE)
         obs = np.r_[error, goal.surface, history.ravel(), self.patch.ravel()].astype(np.float32)
         if not np.isfinite(obs).all():
             raise ValueError("Invalid observation")
         return obs
 
-    def command(self, action):
+    def command(self, action, goal=None):
         if np.shape(action) != (3,) or not np.isfinite(action).all() or np.max(abs(action)) > 1:
             raise ValueError("Invalid action")
         target = self.joint + action * np.array([0.04, 0.08, 0.1])
-        target = np.clip(target, READY - REACH_RANGE, READY + REACH_RANGE)
-        return np.r_[0.0, np.clip(target, LOW, HIGH), 0.0, 0.0]
+        if goal is None:
+            target = np.clip(target, READY - REACH_RANGE, READY + REACH_RANGE)
+        swing = 0.0 if goal is None else goal.surface[0]
+        return np.r_[swing, np.clip(target, LOW, HIGH), 0.0, 0.0]

@@ -12,6 +12,7 @@ import torch
 from stable_baselines3 import PPO
 from stable_baselines3.common.utils import set_random_seed
 
+from hma.extraction.features import Balanced
 from hma.extraction.reach import FPS, Reach
 from hma.world.recording import provenance
 
@@ -22,12 +23,13 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def settings(seed):
+def settings(seed, stage):
     code = hashlib.sha256()
     for path in sorted(Path(__file__).parent.glob("*.py")):
         code.update(path.read_bytes())
     return dict(
         task="reach",
+        stage=stage,
         seed=seed,
         steps=STEPS,
         dx=0.1,
@@ -46,22 +48,27 @@ def save(model, path):
     return dict(file=name.name, sha256=digest(name), steps=model.num_timesteps)
 
 
-def train(path, updates, seconds, seed=17, resume=None):
+def train(path, updates, seconds, seed=17, resume=None, transfer=None, stage="reach"):
     if updates < 1 or not 1 <= seconds <= 600 or not 0 <= seed < 2**31:
         raise ValueError("Expected positive updates, 1..600 seconds and a nonnegative seed")
     torch.set_num_threads(1)
     start = monotonic()
-    config = settings(seed)
+    if stage not in ("reach", "mixed") or (resume and transfer):
+        raise ValueError("Choose one stage and one initialization")
+    config = settings(seed, stage)
     path.mkdir(parents=True)
-    env = Reach(path, start + seconds)
+    env = Reach(path, start + seconds, stage=stage)
     try:
-        if resume:
-            parent = json.loads((resume.parent / "run.json").read_text())
-            if parent["config"] != config or not any(
-                item["file"] == resume.name and item["sha256"] == digest(resume)
+        source = resume or transfer
+        if source:
+            parent = json.loads((source.parent / "run.json").read_text())
+            fingerprint = digest(source)
+            if (resume and parent["config"] != config) or not any(
+                item["file"] == source.name and item["sha256"] == fingerprint
                 for item in parent["checkpoints"]
             ):
                 raise ValueError("Incompatible or damaged checkpoint")
+        if resume:
             model = PPO.load(resume, env=env, device="cpu")
         else:
             model = PPO(
@@ -72,15 +79,20 @@ def train(path, updates, seconds, seed=17, resume=None):
                 n_epochs=4,
                 gamma=1,
                 learning_rate=0.001,
+                policy_kwargs=dict(features_extractor_class=Balanced),
                 device="cpu",
                 seed=seed,
             )
+            if transfer:
+                weights = PPO.load(transfer, env=env, device="cpu").policy.state_dict()
+                model.policy.load_state_dict(weights)
         first = model.num_timesteps
         run = dict(
             config=config,
             updates=updates,
             seconds=seconds,
-            parent=digest(resume) if resume else None,
+            parent=fingerprint if source else None,
+            initialization="resume" if resume else "transfer" if transfer else "scratch",
             checkpoints=[],
             status="running",
         )
@@ -135,6 +147,13 @@ def main():
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--transfer", type=Path, help="trusted policy weights, new optimizer")
+    parser.add_argument(
+        "--stage",
+        choices=("reach", "mixed"),
+        default="reach",
+        help="mixed retains reaching and adds above-ground lift targets",
+    )
     train(**vars(parser.parse_args()))
 
 
