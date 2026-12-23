@@ -2,7 +2,7 @@
 
 Follow a missed cut through the [engineering diagrams](../design/direction.md#trace-a-missed-trench) or go straight to the [source and tests](../src/hma/README.md).
 
-Watch the ZX120 [dig twice and drive along the cut](#dig-twice-and-drive-along-the-cut), inspect the machine or run the rigid ground checks. The [V1 demo](../README.md) runs separately.
+Watch the ZX120 [dig twice and drive along the cut](#dig-twice-and-drive-along-the-cut), inspect the machine or run the rigid ground checks.
 
 Use [repeatable excavation trials](trials.md) to vary the site or commands, supply delayed observations to a controller, or score a trench against the requested surface.
 
@@ -107,7 +107,7 @@ After travel, cells that lost soil were down 605.65 kg. Cells that gained soil w
 - **Buried steel.** Hold the bucket still with its mouth up and its wrist at 750 and 700 mm above grade. Clip each upward-facing triangle to the bed and integrate soil weight over its horizontal projection. This gives downward forces of 69.37 and 331.42 N. Doubling the density while holding all stiffnesses fixed isolates the same contribution in the solver. At 25 mm spacing the additional forces were 69.40 and 331.49 N. This checks integration of the assumed cover pressure. It cannot establish how real soil bridges an opening.
 - **Support.** Hold a loaded patch at 80 mm penetration for one second on a fresh bed. Loose, reference and dense sand settled at 73, 99 and 160 kPa, within 0.1 Pa of the yielded spring prediction `(yield + hardening × depth) / (1 + hardening / stiffness)` before rounding. A [150 mm plate on moist sand, Table 5 and Figure 7](https://repository.up.ac.za/bitstreams/f2af4e25-de7e-45cc-80ab-e76b68255216/download#page=14) produced 64 to 671 kPa at that depth across five preparations. The simulated range misses much of that variation. The columns omit plate-size and moisture effects.
 - **Cutting.** A [39 mm blade in glass beads, Figures 3 and 4](https://crablab.gatech.edu/pages/publications/pdf/PhysRevE.89.042202.pdf#page=4) encountered peak forces of roughly 15–30 N. With packing fractions 0.58–0.62, grain density 2,510 kg/m³, depth 75–95 mm and an assumed 30° friction angle, scaling the model’s passive lip force to that width gives 4.7–8.1 N at both 20 and 80 mm/s. This simple pressure law misses the measured peak and sensitivity to packing. The narrow blade and the bucket differ in geometry and side effects.
-- **Hydraulics.** At 16 MPa and 50 mm/s, two seals on a 40 mm rod produced approximately 1,195 and 285 N of friction in [Figure 9](https://link.springer.com/chapter/10.1007/978-3-031-84505-5_6), or about 60 and 14 W respectively. The [seal tables](../src/hma/machine/cylinders.py) reproduce those readings. The world circuit has joint damping but no explicit seal friction or breakaway pressure. Rapid alternating valve commands exercise the energy balance without establishing real valve response.
+- **Hydraulics.** At 16 MPa and 50 mm/s, two seals on a 40 mm rod produced approximately 1,195 and 285 N of friction in [Figure 9](https://link.springer.com/chapter/10.1007/978-3-031-84505-5_6), or about 60 and 14 W respectively. The [seal tables in v1.0.0](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/blob/v1.0.0/src/hma/machine/cylinders.py) reproduce those readings. The world circuit has joint damping but no explicit seal friction or breakaway pressure. Rapid alternating valve commands exercise the energy balance without establishing real valve response.
 
 These comparisons expose limits. Neither the soil nor the hydraulics were fitted to these experiments.
 
@@ -330,7 +330,7 @@ The [ZX120 specification, printed page 5](https://machineryline.info/img/pdf/2/0
 | Arm including bucket cylinder and linkage | 600 | Published total, 100 kg assigned to the cylinder and 65 kg to the links |
 | Empty bucket | 400 | Published |
 
-The [machine mass sources](machine.md#machine-on-the-ground) explain the proxy split and fluid estimates. The 9,500 kg basic machine leaves 280 kg after fitting the front equipment to reach 12,000 kg. This model allocates that allowance to fuel and an operator. Adding separate oil and coolant estimates would exceed the stated operating mass by 147 kg. The allocation and internal equipment locations remain uncertain.
+The [machine mass sources](machine.md#mass) explain the proxy split and fluid estimates. The 9,500 kg basic machine leaves 280 kg after fitting the front equipment to reach 12,000 kg. This model allocates that allowance to fuel and an operator. Adding separate oil and coolant estimates would exceed the stated operating mass by 147 kg. The allocation and internal equipment locations remain uncertain.
 
 The model distributes mass over thin surfaces for the boom and arm, through the volume of the bucket plates and counterweight, and over simple shapes for internal equipment. It rotates each part's inertia into the base frame and combines them about the common centre of mass. No measured centre of mass or inertia was available.
 

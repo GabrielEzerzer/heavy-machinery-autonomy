@@ -87,7 +87,7 @@ The machine frame starts at ground level under the swing axis. X points forward,
 | Arm | +30° to +152° | 2,519 to bucket | 1 × 115 / 80 | 1,652–2,811 |
 | Bucket | −33° to +143° | 1,230 to reference tip | 1 × 100 / 70 | 1,358–2,213 |
 
-The [mount coordinates][pins] are in the named link frames. The boom pair uses a centre-plane calculation with the two cylinders about 274 either side. The two bucket links connect the arm and bucket pins to a common moving pin. Across 10,001 evenly spaced bucket angles, the calculated distances from that pin stayed within 0.001 of both fitted lengths. This checks linkage closure, leaving clearance, physical travel stops and cylinder strokes unverified. In V1 the [renderer][render] positions these parts without giving them contact geometry.
+The [mount coordinates][pins] are in the named link frames. The boom pair uses a centre-plane calculation with the two cylinders about 274 either side. The two bucket links connect the arm and bucket pins to a common moving pin. Across 10,001 evenly spaced bucket angles, the calculated distances from that pin stayed within 0.001 of both fitted lengths. This checks linkage closure, leaving clearance, physical travel stops and cylinder strokes unverified. The [pin positions][render] place these parts without giving them contact geometry.
 
 ### Working range cross-check
 

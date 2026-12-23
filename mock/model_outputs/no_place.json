@@ -1,5 +1,0 @@
-{
- "instruction": "move the pallet of kerbstones",
- "source": "recorded",
- "output": "{\"status\":\"clarify\",\"message\":\"Which marker should I move the pallet of kerbstones to?\",\"task_type\":null,\"load_id\":null,\"marker_id\":null,\"stand_marker_id\":null,\"hold_s\":null}"
-}

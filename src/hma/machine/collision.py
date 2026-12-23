@@ -1,6 +1,6 @@
-"""Collision shapes for the excavator: each link's mesh is cut by planes into convex regions, and
-each piece collides as the convex hull of the mesh inside its region. Shapes carry no mass. Regions
-are lists of half-spaces (n, d) meaning n . p <= d in the link frame."""
+"""Link meshes as triangles, and the boom cut by planes into convex pieces: each piece collides as
+the convex hull of the mesh inside its region. Regions are lists of half-spaces (n, d) meaning
+n . p <= d in the link frame."""
 
 from __future__ import annotations
 
@@ -15,12 +15,6 @@ EPS = 1e-9
 BIG = 10.0
 
 LINK_MESH = {"base": "crawler", "upper": "body", "boom": "boom", "arm": "arm", "bucket": "bucket"}
-BUCKET_CENTRE = (-0.42, 0.5)
-BUCKET_INNER_Y = 0.30
-TEETH_Y = (-0.279, -0.139, 0.001, 0.141, 0.281)
-TOOTH_HALF_WIDTH = 0.026
-TOOTH_ROOT_Z = 0.93
-LIP_Z = 1.10
 
 
 def box(lo: tuple[float, float, float], hi: tuple[float, float, float]) -> list:
@@ -30,32 +24,6 @@ def box(lo: tuple[float, float, float], hi: tuple[float, float, float]) -> list:
         n[k] = 1.0
         out += [(n, hi[k]), (-n, -lo[k])]
     return out
-
-
-def _sector(degrees: tuple[float, float], centre: tuple[float, float]) -> list:
-    out = []
-    for angle, sign in zip(np.radians(degrees), (-1.0, 1.0), strict=True):
-        n = sign * np.array([-np.sin(angle), 0.0, np.cos(angle)])
-        out.append((n, float(n @ [centre[0], 0.0, centre[1]])))
-    return out
-
-
-def _bucket_pieces() -> dict[str, list]:
-    inner = box((-BIG, -BUCKET_INNER_Y, -BIG), (BIG, BUCKET_INNER_Y, BIG))
-    pieces = {}
-    cuts = (-180.0, -115.0, -90.0, -70.0, 70.0, 100.0, 140.0, 180.0)
-    below_teeth = [(np.array([0.0, 0.0, 1.0]), TOOTH_ROOT_Z)]
-    for k, (a0, a1) in enumerate(itertools.pairwise(cuts)):
-        pieces[f"shell_{k}"] = inner + _sector((a0, a1), BUCKET_CENTRE)
-        if a1 > 0.0 and a0 < 140.0:
-            pieces[f"shell_{k}"] += below_teeth
-    pieces["edge"] = inner + box((-BIG, -BIG, TOOTH_ROOT_Z), (BIG, BIG, LIP_Z))
-    pieces["side_right"] = box((-BIG, -BIG, -BIG), (BIG, -BUCKET_INNER_Y, BIG))
-    pieces["side_left"] = box((-BIG, BUCKET_INNER_Y, -BIG), (BIG, BIG, BIG))
-    for k, y in enumerate(TEETH_Y):
-        pieces[f"tooth_{k}"] = box((-BIG, y - TOOTH_HALF_WIDTH, TOOTH_ROOT_Z),
-                                   (BIG, y + TOOTH_HALF_WIDTH, BIG))
-    return pieces
 
 
 def _slabs(cuts: tuple[float, ...], names: tuple[str, ...], axis: int = 2) -> dict[str, list]:
@@ -72,42 +40,7 @@ def _boom_pieces() -> dict[str, list]:
                   ("foot", "lower", "knee", "bracket", "upper", "upper_far", "tip"))
 
 
-def _upper_pieces() -> dict[str, list]:
-    return {
-        "rear": box((-BIG, -BIG, -BIG), (-0.72, BIG, 1.0)),
-        "cab": box((-0.72, 0.21, -BIG), (BIG, 1.3, 1.8)),
-        "roof_guard": box((-0.72, 0.21, 1.8), (BIG, 1.3, 2.27)),
-        "right": box((-0.72, -BIG, 0.07), (0.15, -0.54, 1.0)),
-        "deck_right": box((-0.72, -BIG, -BIG), (BIG, -0.555, 0.07)),
-        "deck_middle": box((-0.72, -0.555, -BIG), (BIG, 0.21, 0.07)),
-        "step_box": box((0.15, -BIG, 0.07), (0.66, -0.54, 0.45)),
-        "step_front_outer": box((0.66, -BIG, 0.07), (BIG, -0.9, 0.45)),
-        "step_front_inner": box((0.66, -0.9, 0.07), (BIG, -0.54, 0.45)),
-        "right_front": box((0.15, -BIG, 0.45), (BIG, -0.54, 1.0)),
-        "turret": box((-0.72, -0.54, 0.07), (BIG, 0.21, 1.0)),
-    }
-
-
-def _base_pieces() -> dict[str, list]:
-    return {
-        "track_right": box((-BIG, -1.3, -BIG), (BIG, -0.65, 0.9)),
-        "track_left": box((-BIG, 0.65, -BIG), (BIG, 1.3, 0.9)),
-        "step_right_rear": box((-BIG, -BIG, -BIG), (-0.2, -1.3, 0.9)),
-        "step_right_front": box((-0.2, -BIG, -BIG), (BIG, -1.3, 0.9)),
-        "step_left_rear": box((-BIG, 1.3, -BIG), (-0.2, BIG, 0.9)),
-        "step_left_front": box((-0.2, 1.3, -BIG), (BIG, BIG, 0.9)),
-        "belly": box((-BIG, -0.65, 0.42), (BIG, 0.65, 0.64)),
-    }
-
-
-PIECES = {
-    "base": _base_pieces(),
-    "upper": _upper_pieces(),
-    "boom": _boom_pieces(),
-    "arm": _slabs((-BIG, 0.6, BIG), ("foot", "beam")),
-    "bucket": _bucket_pieces(),
-}
-GROUND_PIECES = {("base", "belly"), *(("upper", name) for name in PIECES["upper"])}
+PIECES = {"boom": _boom_pieces()}
 
 
 @cache
@@ -188,19 +121,3 @@ def link_pieces(link: str) -> dict[str, np.ndarray]:
             raise ValueError(f"{link}/{name}: region holds no mesh")
         out[name] = points
     return out
-
-
-def add_collision_geoms(spec, bit: int, solref, solimp, friction, margin: float) -> None:
-    import mujoco
-
-    for link in PIECES:
-        body = spec.body(link)
-        for name, points in link_pieces(link).items():
-            mesh = f"{link}_{name}_hull"
-            spec.add_mesh(name=mesh, uservert=points.ravel().tolist())
-            touches_ground = (link, name) in GROUND_PIECES or link in ("boom", "arm", "bucket")
-            body.add_geom(name=f"{link}_{name}", type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh,
-                          mass=0.0, group=3, rgba=[0.9, 0.3, 0.3, 0.35],
-                          contype=bit if touches_ground else 0, conaffinity=bit, priority=1,
-                          friction=list(friction), solref=list(solref), solimp=list(solimp),
-                          margin=margin)

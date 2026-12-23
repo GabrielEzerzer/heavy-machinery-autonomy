@@ -1,5 +1,0 @@
-{
- "instruction": "lift the concrete pipe section onto the near marker",
- "source": "recorded",
- "output": "{\"status\":\"plan\",\"message\":\"Carry the concrete pipe section to the near marker.\",\"task_type\":\"carry\",\"load_id\":\"L2\",\"marker_id\":\"M1\",\"stand_marker_id\":null,\"hold_s\":null}"
-}
