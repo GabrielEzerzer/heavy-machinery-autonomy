@@ -45,6 +45,52 @@ Rain, dust, sun, vibration, lens distortion, rolling shutter and texture failure
 
 The machine sinks into the soil as it digs and no instrument reports it. The map compares ground it has seen at least 16 times with its first settled height and removes the median offset. Yaw and sideways slip of the tracks stay uncorrected.
 
+## What it measured
+
+The patch covers the trench floor plus 0.5 m and was fixed before any estimate existed, along with the goals. A change means at least 50 mm of true height difference between the start of the cut and the return. These are training sites on sand with the scripted dig.
+
+| Site, grid, physics rate | Compared | Height error, 95th percentile | Changed columns missed | Unchanged columns flagged |
+| --- | --- | --- | --- | --- |
+| 19, 25 mm, 256 Hz | 100% | 25 mm | 5.3% | 0% |
+| 19, 25 mm, 512 Hz | 100% | 25 mm | 4.9% | 0% |
+| 7, 100 mm, 256 Hz | 100% | 18 mm | 5.1% | 0.1% |
+| 42, 100 mm, 256 Hz | 100% | 25 mm | 9.0% | 0% |
+| Goal | at least 70% | at most 50 mm | at most 10% | at most 2% |
+
+The raised and parked cases flagged no change. Parked compares 78% to 84% of the patch because the bucket hides the rest. The first version missed 13.6% on site 19 at 100 mm and failed. The sinking correction came from that failure, and sites 7 and 42 were first recorded after it was in place.
+
+The spoiled logs show where the map breaks.
+
+- **Hidden cut.** 75% to 85% of the patch turns `DISTURBED`. Of the columns still marked `CURRENT`, 2% to 9% are wrong by more than 50 mm because soil moved beyond the assumed contact margin. The return view repairs them.
+- **Time stamps 62.5 ms early.** Missed change rises to between 15% and 18% and every site fails at least one goal.
+- **Camera tilted 0.5°.** Heights shift by up to 64 mm at the 95th percentile and the stated uncertainty is far too small on site 19. The measured change hardly moves, because the same error appears before and after.
+
+Beyond the patch, 1% to 2% of current columns are wrong by more than 50 mm.
+
+## Use it during a trial
+
+Feed every packet once, in delivery order, starting with the one from `reset`.
+
+```python
+from hma.world.memory import CURRENT, Memory
+from hma.world.onboard import Onboard
+
+onboard, memory = Onboard(), Memory()
+
+def remember(packet):
+    tool, exposure = onboard.update(packet)
+    if tool is not None:
+        memory.touch(tool)
+    if exposure is not None:
+        memory.fuse(exposure)
+
+def ground():
+    view = memory.terrain()
+    return view["height"], view["state"] == CURRENT, onboard.now_s - view["seen_s"]
+```
+
+Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old height for reference, so check the state before using it. Nothing is mapped until the machine has stood still for half a second. Heights are relative to the machine at that moment, about 24 mm below the site datum after it settles. No sensor reports that offset, so a driver needs a surveyed start to compare the map with its assignment. Rebuilding took about 30 ms per packet on a desktop CPU and reading `terrain()` about as long again. A control tick is 31 ms.
+
 ## Why a small map
 
 The same delivered images, masks and poses went through Open3D 0.20, nvblox 0.0.10 and this map at 50 mm on one training site. Both libraries average new depth into old, so ground that drops keeps part of its former surface. A change of at least 50 mm was missed in 65% of columns with Open3D, 28% with nvblox and 4% here. After erasing the cells the bucket touched, those shares were 8%, 3% and 3%, and nvblox had the lowest height error. Contact cannot explain a bank that slumps by itself. This map also reports age and uncertainty and runs without a GPU. nvblox is the first candidate for a larger map on a GPU, with the erasing step kept.
