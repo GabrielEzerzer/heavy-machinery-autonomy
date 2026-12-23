@@ -188,7 +188,7 @@ class Terrain:
             self.invalid = wp.zeros(count, dtype=wp.bool)
             self.screen = ContactScreen(self)
             self.payload = Payload(count, dt, self.device)
-            self.slopes = Avalanche(count, dx, dt, self.device, soil)
+            self.slopes = Avalanche(count, dx, dt, self.device, soil, self.bounds)
             if self.device.is_cpu:
                 self._v = wp.empty((1, model.nv), dtype=float)
                 self._f = wp.empty_like(self._v)
