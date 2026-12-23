@@ -151,6 +151,9 @@ class Onboard:
         if time_s <= self._last_image:
             self.refused["held"] += 1
             return None
+        if time_s > self.now_s:
+            self.refused["unaligned"] += 1
+            return None
         self._last_image = time_s
         if self.start_s is None or time_s < self.start_s:
             self.refused["starting"] += 1

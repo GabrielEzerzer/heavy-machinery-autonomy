@@ -257,6 +257,7 @@ def evaluate(truth, views, area):
     compared = np.isfinite(delta)
     flagged = compared & (np.abs(delta) > np.maximum(CHANGED_M, FLAG_SIGMAS * np.nan_to_num(sigma)))
     changed, same = np.abs(actual) >= CHANGED_M, np.abs(actual) < SAME_M
+    found = flagged & (delta * actual > 0)
 
     def share(part, whole):
         return float(part.sum() / whole.sum()) if whole.any() else None
@@ -266,8 +267,8 @@ def evaluate(truth, views, area):
         "changed_columns": int(changed.sum()),
         "unchanged_columns": int(same.sum()),
         "unknown_among_changed_share": share(changed & ~compared, changed),
-        "missed_change_share": share(changed & compared & ~flagged, changed & compared),
-        "undetected_change_share": share(changed & ~flagged, changed),
+        "missed_change_share": share(changed & compared & ~found, changed & compared),
+        "undetected_change_share": share(changed & ~found, changed),
         "false_change_share": share(same & flagged, same & compared),
         **_errors((delta - actual)[compared], sigma[compared]),
         "volume_estimated_m3": float(np.nansum(delta) * CELL**2),

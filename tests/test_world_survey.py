@@ -73,7 +73,10 @@ def test_a_column_holds_the_ground_and_a_surface_above_it():
     surfaces = memory.surfaces()
     column = np.abs(surfaces["points"][:, :2] - [4.425, 0.025]).max(axis=1) < 0.01
     np.testing.assert_allclose(sorted(surfaces["points"][column, 2]), [0, 1], atol=0.01)
-    assert memory.stacked() > 50
+    before = memory.stacked()
+    assert before > 50
+    memory.touch(Tool(2.0, np.array([[4.4, 0.0, 0.02]]), np.pi))
+    assert memory.stacked() < before
     assert memory.terrain()["height"][cell(4.425, 0.025)] == pytest.approx(1, abs=0.01)
 
 
@@ -149,6 +152,14 @@ def test_each_exposure_is_used_once_with_the_joints_of_its_own_time():
     np.testing.assert_allclose(aligned.pose, looking(0.3), atol=1e-9)
 
 
+def test_a_future_stamp_does_not_block_later_exposures():
+    onboard = started()
+    assert onboard.update(packet(20, taken=10.0))[1] is None
+    assert onboard.refused["unaligned"] == 1
+    onboard.update(packet(21))
+    assert onboard.update(packet(22))[1].time_s == 20 / 32
+
+
 @pytest.mark.parametrize(
     ("changes", "reason"),
     (
@@ -220,7 +231,7 @@ def test_scoring_counts_unknown_missed_and_false_change():
     truth_after = zero.copy()
     truth_after[0] = -0.2
     estimate, state = truth_after.copy(), np.full((4, 4), CURRENT)
-    estimate[0, 0], state[0, 1], estimate[1, 0] = 0, DISTURBED, 0.2
+    estimate[0, 0], state[0, 1], estimate[1, 0] = 0.2, DISTURBED, 0.2
     state[3, 3], estimate[3, 3] = UNKNOWN, np.nan
     truth = Flat(zero, truth_after)
     views = {"before": seen(zero), "after": seen(estimate, state)}

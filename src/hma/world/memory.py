@@ -203,8 +203,8 @@ class Memory:
         }
 
     def stacked(self):
-        """Columns that hold confirmed surfaces at more than one height."""
-        held = np.isfinite(self._z) & (self._seen >= CONFIRM)
+        """Columns that hold current confirmed surfaces at more than one height."""
+        held = np.isfinite(self._z) & (self._seen >= CONFIRM) & ~self._withdrawn
         return int((held.sum(axis=1) > 1).sum())
 
     def _top(self, column):

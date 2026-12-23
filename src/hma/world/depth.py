@@ -1,7 +1,8 @@
 """Assumed errors of a stereo depth camera that shares the cab camera's optics.
 
 Disparity noise grows range error with the square of distance. The mount and scale errors stay
-fixed for a run. The sensor reports its nominal calibration, so a reader cannot see those errors.
+fixed for a run. The image comes from the exact mount in camera.py and the reported camera pose is
+off by the mount error. Reading camera.mount() instead of the packet would remove that error.
 """
 
 import numpy as np

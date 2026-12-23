@@ -17,7 +17,7 @@ The first command records three cases on a training site with the same timing an
 
 | File in each case | Contents |
 | --- | --- |
-| `observations.npz` | Everything the map receives: instruments, depth, both timestamps and the nominal camera calibration |
+| `observations.npz` | Everything the map receives: instruments, depth, both timestamps and the camera calibration with its error |
 | `trial.npz` | Commands to replay the true ground. Only the evaluator opens it |
 | `map.png` | Before, away and after as camera view, estimate and truth, then the estimated and true change |
 
@@ -33,13 +33,15 @@ Pass `camera=True, depth=True` to `Trials`. Each packet gains `depth_mm`, `depth
 | Stereo geometry | 95 mm baseline, matched at 848 pixels across. The delivered image has 320, so this is finer than the image itself could support |
 | Disparity noise | 0.06 pixels each plus 0.05 shared by 8 × 8 blocks, in steps of 1/32 |
 | Missing depth | 1% of pixels, 1% of blocks, 3% of frames and all occlusion edges |
-| Fixed calibration error | 0.15° and 5 mm per axis at the mount, 0.3% in scale. The packet reports nominal values |
+| Fixed calibration error | 0.15° and 5 mm per axis at the mount, 0.3% in scale |
+
+The mount error sits in the reported `camera_pose`, while the image comes from the exact mount in the simulator. A driver must use the pose in the packet. `hma.world.camera.mount()` returns the true pose and would hide the error.
 
 Rain, dust, sun, vibration, lens distortion, rolling shutter and texture failures are absent.
 
 ## How the map stays honest
 
-[onboard.py](../src/hma/world/onboard.py) reads the packets alone. The map starts when the gyro and accelerometer first hold still, with its origin under the swing axis. Each image uses the joint angles measured at its own exposure time. A repeated, stale, unmatched or future-dated image is refused, as is any image after the tracks turn by more than 50 mm. The machine's own nominal shape masks the boom, arm and bucket.
+[onboard.py](../src/hma/world/onboard.py) reads the packets alone. The map starts when the gyro and accelerometer first hold still for half a second, with its origin under the swing axis. Sensor noise can delay that. On site 42 it happened 1.8 s in, after the arm had started to move. Each image uses the joint angles measured at its own exposure time. A repeated, stale, unmatched or future-dated image is refused, as is any image after the tracks turn by more than 50 mm. The machine's own nominal shape masks the boom, arm and bucket.
 
 [memory.py](../src/hma/world/memory.py) keeps up to four surfaces in each 50 mm column, so the ground and a raised bucket load can share a location. Each has a height, uncertainty and time last seen. A surface disappears after four images look through it. When the measured bucket position touches the ground, or the bucket tips a load, nearby surfaces become `DISTURBED` until seen again. Ground that was never seen stays `UNKNOWN`. `terrain()` returns the highest surface in each column with its age, uncertainty and state.
 

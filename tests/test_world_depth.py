@@ -27,6 +27,16 @@ def test_ideal_depth_keeps_planar_scale_and_range_limits():
     np.testing.assert_array_equal(image["camera_pose"], MOUNT)
 
 
+def test_reported_pose_carries_the_fixed_mount_error():
+    unit, flat = sensor(5), np.full((180, 320), 3.0)
+    pose = unit.expose(flat, 0.0)["camera_pose"]
+    np.testing.assert_array_equal(pose, unit.expose(flat, 0.0625)["camera_pose"])
+    np.testing.assert_allclose(pose[:, :3] @ pose[:, :3].T, np.eye(3), atol=1e-12)
+    turn = np.degrees(np.arccos((np.trace(pose[:, :3] @ MOUNT[:, :3].T) - 1) / 2))
+    assert 0.02 < turn < 0.7
+    assert 0.001 < np.linalg.norm(pose[:, 3] - MOUNT[:, 3]) < 0.025
+
+
 @pytest.mark.parametrize("z", (2.0, 5.0))
 def test_noise_grows_with_range_and_repeats_by_seed(z, monkeypatch):
     monkeypatch.setattr(depth, "SCALE", 0)
