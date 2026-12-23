@@ -36,10 +36,10 @@ def policy(env, seed=17):
 
 def schedule(block, seed):
     rng = np.random.default_rng([seed, block])
-    site = (7, 19)[block % 2]
+    site = (7, 19, 19, 7)[block % 4]
     return dict(
         id=f"practice-{block}", site=site, seed=int(rng.integers(1_000_000, 2**31)),
-        practice=("shallow", "normal", "normal", "shallow")[block % 4],
+        practice=("shallow", "normal")[block % 2],
     )
 
 
@@ -136,10 +136,13 @@ def train(path, controls, seconds, blocks, seed=17, resume=None):
             attempt.update(reason=reason, decisions=len(rows), reward=env.total,
                            first_supported=env.first, trial_s=env.trial_s, map_s=env.map_s,
                            receipt=digest(env.path / "result.json"))
+            update_start = monotonic()
             attempt["losses"] = update(model, rows)
+            attempt["update_s"] = monotonic() - update_start
             env.check_time()
             record["checkpoints"].append(checkpoint(model, path, i + 1))
             publish()
+            print(json.dumps(attempt, allow_nan=False), flush=True)
         record["status"] = "complete"
     except BaseException as error:
         record.update(status="stopped", reason=f"{type(error).__name__} {error}")

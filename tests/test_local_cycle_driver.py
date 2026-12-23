@@ -26,6 +26,8 @@ from hma.local_cycle.driver import (
     task,
 )
 from hma.local_cycle.environment import Cycle
+from hma.machine.kinematics import forward_kinematics
+from hma.world.dig import FPS
 from hma.world.memory import CELL, CURRENT, DISTURBED, HALF, UNKNOWN
 from hma.world.scenario import Scenario
 
@@ -142,6 +144,29 @@ def test_development_controls_share_setup_and_action_space(case):
         assert (q[:, 1:] >= LOW).all() and (q[:, 1:] <= HIGH).all()
     assert Cycle.observation_space.shape == (SIZE,)
     assert Cycle.action_space.shape == (4,)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_withdrawal_lifts_at_end_of_draw_before_retracting(case):
+    patch, _ = task(Scenario(case["site"]).specification(), case["practice"])
+    rows = demonstration(patch, "demonstrator")
+    rise = rows[round(8.5 * FPS) - 1 : round(9.75 * FPS)]
+    lip, _ = forward_kinematics(rise)
+    angle = patch.swing_rad
+    along = lip[:, 0] * np.cos(angle) + lip[:, 1] * np.sin(angle)
+    assert abs(along - (patch.near_m + 0.2)).max() < 0.1
+    assert np.all(np.diff(lip[:, 2]) > 0) and lip[-1, 2] == pytest.approx(0.4)
+    assert (abs(np.diff(rise, axis=0)) <= RATE).all()
+
+
+def test_first_four_assignments_cover_both_depths_at_both_training_sites():
+    pytest.importorskip("stable_baselines3")
+    from hma.local_cycle.pilot import schedule
+
+    cases = [schedule(i, 17) for i in range(4)]
+    assert [row["practice"] for row in cases] == ["shallow", "normal"] * 2
+    assert {row["site"] for row in cases} == {7, 19}
+    assert len({(row["site"], row["practice"]) for row in cases}) == 4
 
 
 def test_same_observed_height_different_target_and_unobserved_ground():

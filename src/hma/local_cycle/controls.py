@@ -41,7 +41,7 @@ def demonstration(patch, name):
     move(_target(swing, start, height, 124), 2.25)
     for r in np.linspace(start, end, round(2.75 * FPS) + 1)[1:]:
         move(_target(swing, r, height, 124), 1 / FPS)
-    move(_target(swing, 3.3, 0.45 if name == "empty" else 0.15, 155), 1.25)
+    move(_target(swing, end, 0.65 if name == "empty" else 0.4, 155), 1.25)
     move(source, 2)
     if name != "lift":
         move(source, 2)
