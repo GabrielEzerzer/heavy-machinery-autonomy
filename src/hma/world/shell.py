@@ -46,6 +46,7 @@ class _Bed:
     cover: int
     top: wp.array3d(dtype=float)
     chunk_stored: wp.array2d(dtype=int)
+    near: wp.array2d(dtype=int)
     chunks: wp.array2d(dtype=int)
     chunk_count: wp.array(dtype=int)
 
@@ -196,20 +197,28 @@ def _tops(
 
 
 @wp.kernel
-def _select(
+def _near(
     pose: wp.array2d(dtype=wp.transform),
     lo: wp.array(dtype=wp.vec3),
     hi: wp.array(dtype=wp.vec3),
     bed: _Bed,
 ):
-    w = wp.tid()
+    w, c = wp.tid()
     active = bed.active[w]
+    if active == 0:
+        return
+    low = active == 1 and _box_min_z(pose[w, 1], lo[c], hi[c]) - 1.0e-5 < bed.upper[w]
+    bed.near[w, c] = 1 if low or bed.chunk_stored[w, c] != 0 else 0
+    bed.chunk_stored[w, c] = 0
+
+
+@wp.kernel
+def _select(bed: _Bed):
+    w = wp.tid()
     count = wp.int32(0)
-    if active != 0:
-        for c in range(lo.shape[0]):
-            near = active == 1 and _box_min_z(pose[w, 1], lo[c], hi[c]) - 1.0e-5 < bed.upper[w]
-            if near or bed.chunk_stored[w, c] != 0:
-                bed.chunk_stored[w, c] = 0
+    if bed.active[w] != 0:
+        for c in range(bed.near.shape[1]):
+            if bed.near[w, c] != 0:
                 bed.chunks[w, count] = c
                 count += 1
     bed.chunk_count[w] = count
@@ -611,6 +620,7 @@ class Shell:
         bed.cover = int(np.ceil(max(1.0, 2.0 * _YIELD_DEPTH / dx) / 2))
         bed.top = wp.zeros(shape, dtype=float, device=device)
         bed.chunk_stored = wp.zeros((count, len(cuts)), dtype=int, device=device)
+        bed.near = wp.zeros((count, len(cuts)), dtype=int, device=device)
         bed.chunks = wp.zeros((count, len(cuts)), dtype=int, device=device)
         bed.chunk_count = wp.zeros(count, dtype=int, device=device)
 
@@ -622,7 +632,8 @@ class Shell:
         wp.launch(_upper, self.partial.shape, [height, pose, self.dx, bed], device=device)
         wp.launch(_classify, count, [pose, self._lo, self._hi, bed], device=device)
         wp.launch(_tops, bed.top.shape, [height, pose, self.dx, bed], device=device)
-        wp.launch(_select, count, [pose, *self._boxes, bed], device=device)
+        wp.launch(_near, bed.near.shape, [pose, *self._boxes, bed], device=device)
+        wp.launch(_select, count, [bed], device=device)
         args = [height, bed, pose, velocity, self.points, self.areas, self.dx, self.dt]
         lanes = 1 if device.is_cuda else _CHUNK
         args += [self.stored, self.partial, lanes]
