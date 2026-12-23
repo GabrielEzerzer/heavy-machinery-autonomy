@@ -81,16 +81,24 @@ def grids(patch, zone):
     return tuple(np.floor((p + HALF) / CELL).astype(int) for p in (x, y))
 
 
+def read(view, index):
+    """These cells of a whole map, or of the memory itself as it is now."""
+    if isinstance(view, dict):
+        return {key: view[key][index] for key in ("state", "seen_s", "height", "sigma")}
+    return view.sample(index)
+
+
 def surfaces(index, before, view, depth, now):
-    state = view["state"][index]
-    age = now - view["seen_s"][index]
+    part = read(view, index)
+    state = part["state"]
+    age = now - part["seen_s"]
     known = (state != 0) & np.isfinite(age) & (age >= 0)
     original = before["state"][index] == CURRENT
     target = before["height"][index].copy()
     target[0] -= depth
     return np.stack((
-        np.where(known, view["height"][index], 0) / 0.25,
-        np.where(known, view["sigma"][index], 0) / 0.05,
+        np.where(known, part["height"], 0) / 0.25,
+        np.where(known, part["sigma"], 0) / 0.05,
         np.where(known, np.minimum(age, 30) / 10, 0),
         known,
         known & (state == CURRENT) & (age <= 1),
@@ -134,10 +142,9 @@ class MarginReference:
             self.closed = True
         if self.closed or not self.pending.any() or now <= self.start_s:
             return []
-        self.pending &= view["state"][self.cells] == CURRENT
-        times = view["seen_s"][self.cells]
-        height = view["height"][self.cells]
-        sigma = view["sigma"][self.cells]
+        part = read(view, self.cells)
+        self.pending &= part["state"] == CURRENT
+        times, height, sigma = part["seen_s"], part["height"], part["sigma"]
         usable = (
             self.pending & (times > self.start_s) & (times <= now) & (now - times <= 1)
             & (times > self.first) & (sigma >= 0) & (sigma <= self.allowance)
@@ -145,10 +152,11 @@ class MarginReference:
         )
         if not usable.any():
             return []
-        seen = view["seen_s"][self.check]
-        delta = view["height"][self.check] - self.reference
+        part = read(view, self.check)
+        seen = part["seen_s"]
+        delta = part["height"] - self.reference
         stable = delta[
-            (view["state"][self.check] == CURRENT) & np.isfinite(delta)
+            (part["state"] == CURRENT) & np.isfinite(delta)
             & (seen > self.start_s) & (seen <= now) & (now - seen <= 1)
         ]
         if len(stable) < 200:
@@ -193,14 +201,14 @@ class Driver(Attempt):
         self.assign(1, patch)
         age = self.start / FPS - self.before["seen_s"]
         stale = ~np.isfinite(age) | (age < 0) | (age > 1)
-        self.view = self.before
-        self.before = dict(self.view, state=np.where(stale, UNKNOWN, self.view["state"]))
+        initial = self.before
+        self.before = dict(initial, state=np.where(stale, UNKNOWN, initial["state"]))
         self.floor[stale] = np.nan
         self.zone = zone
         self.transfer = Transfer(zone)
         self.grid = grids(patch, zone)
         self.area, border, ring = patch.regions()
-        self.margin = MarginReference(self.view, border, ring, self.start / FPS, patch.outside_m)
+        self.margin = MarginReference(initial, border, ring, self.start / FPS, patch.outside_m)
         self.bite = replace(
             patch, near_m=max(patch.near_m, patch.far_m - 1.4),
             width_m=min(patch.width_m, 0.85),
@@ -236,7 +244,7 @@ class Driver(Attempt):
                 self.area[ij] and self.before["state"][ij] == CURRENT
                 and self.lip[2] <= self.before["height"][ij] + 0.05
             )
-        acquired = self.margin.observe(self.view, self.floor, now, low, contact)
+        acquired = self.margin.observe(self.memory, self.floor, now, low, contact)
         source = weigh(self.samples, self.empty_source, now)
         dest = weigh(self.samples, self.empty_destination, now)
         sample = Sample(self.tick, tuple(self.lip), low, self.tool.pitch, contact, source, dest)
@@ -248,18 +256,19 @@ class Driver(Attempt):
         if not chain.arrival:
             self.pre = self.pre_s = None
         if chain.arrival is sample:
-            self.pre, self.pre_s = self.view, now
+            self.pre, self.pre_s = self.memory.terrain(), now
         cut = gain = bite = None
         if self.tick % 4 == 0 and low >= CLEAR_M:
             if chain.contact and not chain.arrival and not chain.release:
-                cut = measure(self.patch, self.before, self.view, self.last_low, now)
+                view = self.memory.terrain()
+                cut = measure(self.patch, self.before, view, self.last_low, now)
                 if self.tick % FPS == 0:
-                    bite = measure(self.bite, self.before, self.view, self.last_low, now)
+                    bite = measure(self.bite, self.before, view, self.last_low, now)
                 if cut["status"] != "insufficient_view" or not chain.excavation:
                     chain.inspect(excavation=cut)
                     self.last_cut_s = now
             if chain.release and self.pre is not None and chain.release.tick < self.tick:
-                gain = deposit(self.zone, self.pre, self.view, self.pre_s,
+                gain = deposit(self.zone, self.pre, self.memory.terrain(), self.pre_s,
                                chain.release.tick / FPS, now, self.patch.outside_m,
                                chain.release.lip)
                 chain.inspect(gain=gain)
@@ -293,7 +302,7 @@ class Driver(Attempt):
             self.transfer.lift is not None, self.transfer.arrival is not None,
             self.transfer.release is not None,
         ]
-        grid = surfaces(self.grid, self.before, self.view, patch.depth_m, self.tick / FPS)
+        grid = surfaces(self.grid, self.before, self.memory, patch.depth_m, self.tick / FPS)
         obs = np.r_[head, history(self.control, self.goal) / 8, grid / GRID]
         obs = obs.astype(np.float32)
         if obs.shape != (SIZE,) or not np.isfinite(obs).all():
