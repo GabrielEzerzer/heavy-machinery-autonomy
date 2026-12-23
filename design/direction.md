@@ -32,7 +32,7 @@ The [machine demo](../src/hma/machine/demo.py) and [timing command](../src/hma/m
 flowchart TD
     Job["Scenario"] -->|specification| Driver
     Job -->|bed and material| World["Trials"]
-    World -->|instruments and optional RGB| Driver
+    World -->|instruments and optional RGB-D| Driver
     Driver -->|six targets| Step["Trials.step"]
     Step -->|advance 1/32 s| World
     World -->|true state| Judge["Evaluator"]
@@ -41,7 +41,7 @@ flowchart TD
 
 [Scenario.specification](../src/hma/world/scenario.py) supplies dimensions, destination and tolerances. The [interrupted pour](../src/hma/world/challenge.py) uses the assignment and measured joints. Keep the seed, actual bed, poses and score on the evaluator side. [Trials.step](../src/hma/world/trials.py) accepts four joint targets in radians and two belt speeds in m/s every 1/32 s. Use a single site for variable stopping times because batches stop together.
 
-For a late correction, check the source times first. Normally the [instrument packet](../src/hma/world/sensors.py) arrives one tick late and the [16 Hz camera](../src/hma/world/camera.py) delivers exposures two ticks late. Both hold the reset sample at startup. Compare `timestamp` with `camera_time_s` in the [sensor](../tests/test_world_sensors.py) and [image](../tests/test_world_camera.py) checks. State recordings omit RGB. Recognising a missed cut from unfamiliar views remains unproven.
+For a late correction, check the source times first. Normally the [instrument packet](../src/hma/world/sensors.py) arrives one tick late and the [16 Hz camera](../src/hma/world/camera.py) delivers exposures two ticks late. Both hold the reset sample at startup. Compare `timestamp` with `camera_time_s` in the [sensor](../tests/test_world_sensors.py) and [image](../tests/test_world_camera.py) checks. State recordings omit images. The [survey](../docs/vision.md) saves delivered depth and rebuilds the ground from it. Recognising a missed cut from unfamiliar views remains unproven.
 
 ### Where the soil goes
 
@@ -100,7 +100,7 @@ flowchart TD
     Inspect -->|enough evidence| Stop["Claim finish or report blocked"]
 ```
 
-The [interrupted driver](../src/hma/world/challenge.py) exercises the command interface. It has no terrain map or planner. Testing the proposed loop would require a visible miss, the same miss hidden until a second view, and a blocked case in which retrying cannot help.
+The [interrupted driver](../src/hma/world/challenge.py) exercises the command interface. It has no planner and does not read the [terrain map](../docs/vision.md). Testing the proposed loop would require a visible miss, the same miss hidden until a second view, and a blocked case in which retrying cannot help.
 
 The job specifies the result in a site coordinate frame. The first experiment assumes surveyed markers visible to the camera. Test localisation without those markers separately. Start with a calibrated camera, joint and track encoders, hydraulic pressures and an inertial unit. Each observation carries a timestamp. Test stereo or lidar if one camera cannot resolve the geometry reliably.
 

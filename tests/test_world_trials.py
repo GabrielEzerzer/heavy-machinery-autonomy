@@ -367,6 +367,30 @@ def test_clay_archive_reconstructs_driver_and_rejects_bad_commands(tmp_path):
         read_inputs(path)
 
 
+def test_depth_is_recorded_only_when_requested(recorded_trial, tmp_path):
+    with pytest.raises(ValueError, match="RGB camera"):
+        Trials(depth=True)
+    config = json.loads(recorded_trial["config"].item())
+    assert "depth" not in config
+    commands = {
+        key: value
+        for key, value in recorded_trial.items()
+        if key not in ("config", "signals") and not key.startswith("w0_")
+    }
+    path = tmp_path / "depth.npz"
+    for camera, depth in ((True, True), (False, True), (True, 1)):
+        config.pop("input_sha256", None)
+        config |= dict(camera=camera, depth=depth, trace=False)
+        config["input_sha256"] = _binding(config, commands["actions"], commands["claims"])
+        np.savez(path, config=json.dumps(config), **commands)
+        if camera and depth is True:
+            settings = read_inputs(path)[0]
+            assert Trials(**settings).depth
+        else:
+            with pytest.raises(ValueError):
+                read_inputs(path)
+
+
 def test_requested_slopes_survive_the_soil_solver():
     import warp as wp
 

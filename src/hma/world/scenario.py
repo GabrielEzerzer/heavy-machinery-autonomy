@@ -46,7 +46,7 @@ class Scenario:
         seed = self.seed
         if stream in (2, 3) and self.motion_seed is not None:
             seed = self.motion_seed
-        if stream in (10, 11) and self.sensor_seed is not None:
+        if stream in (10, 11, 12) and self.sensor_seed is not None:
             seed = self.sensor_seed
         return np.random.default_rng([seed, _SPLITS.index(self.split), stream])
 
