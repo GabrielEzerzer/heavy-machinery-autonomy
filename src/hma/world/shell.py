@@ -21,6 +21,9 @@ _UNITS = 2.0**23
 _FLUX = 2.0**36
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _CHUNK = 256
+_ROWS = 256
+_POOL = 4096
+_BLOCKS = 256
 
 
 @wp.struct
@@ -73,6 +76,38 @@ class _Reaction:
     sweep: wp.spatial_vector
     moved: int
     stored: int
+
+
+@wp.struct
+class _Spot:
+    hit: bool
+    r: wp.vec3
+    speed: wp.vec3
+    p: wp.vec3
+    x: float
+    y: float
+    floor: float
+    column: float
+
+
+@wp.struct
+class _Share:
+    force: wp.spatial_vector
+    relief: wp.spatial_vector
+    sweep: wp.spatial_vector
+
+
+@wp.struct
+class _Work:
+    motion: wp.array(dtype=_Motion)
+    total: wp.array(dtype=int)
+    chunks: wp.array(dtype=int)
+    rows: wp.array(dtype=int)
+    hits: wp.array3d(dtype=wp.uint32)
+    count: wp.array2d(dtype=int)
+    longest: wp.array(dtype=int)
+    sample: wp.array3d(dtype=int)
+    share: wp.array3d(dtype=_Share)
 
 
 @wp.func
@@ -241,26 +276,21 @@ def _cover(cell: int, centre: float, width: float):
 
 
 @wp.func
-def _react(
+def _locate(
     height: wp.array3d(dtype=float),
     bed: _Bed,
     m: _Motion,
     points: wp.array(dtype=wp.vec3),
-    areas: wp.array(dtype=wp.vec3),
     dx: float,
     dt: float,
-    stored: wp.array2d(dtype=float),
     w: int,
     k: int,
 ):
-    out = _Reaction()
+    out = _Spot()
     bucket, twist, start = m.bucket, m.twist, m.start
     origin = wp.transform_get_translation(bucket)
     n, side = height.shape[1], bed.flow.shape[1]
     r = wp.transform_vector(bucket, points[k])
-    energy = wp.float32(stored[w, k])
-    if energy != 0.0:
-        stored[w, k] = 0.0
     if origin[2] + r[2] >= m.upper:
         return out
     speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
@@ -280,6 +310,42 @@ def _react(
     column = height[w, i, j]
     if column <= -_DEPTH:
         return out
+    out.hit = True
+    out.r = r
+    out.speed = speed
+    out.p = p
+    out.x = x
+    out.y = y
+    out.floor = floor
+    out.column = column
+    return out
+
+
+@wp.func
+def _react(
+    height: wp.array3d(dtype=float),
+    bed: _Bed,
+    m: _Motion,
+    points: wp.array(dtype=wp.vec3),
+    areas: wp.array(dtype=wp.vec3),
+    dx: float,
+    dt: float,
+    stored: wp.array2d(dtype=float),
+    w: int,
+    k: int,
+):
+    out = _Reaction()
+    energy = wp.float32(stored[w, k])
+    if energy != 0.0:
+        stored[w, k] = 0.0
+    spot = _locate(height, bed, m, points, dx, dt, w, k)
+    if not spot.hit:
+        return out
+    bucket, start = m.bucket, m.start
+    origin = wp.transform_get_translation(bucket)
+    n = height.shape[1]
+    r, speed, p = spot.r, spot.speed, spot.p
+    x, y, floor, column = spot.x, spot.y, spot.floor, spot.column
     left = int(wp.floor(x - 0.5 * (m.width - 1.0)))
     back = int(wp.floor(y - 0.5 * (m.width - 1.0)))
     horizontal = wp.vec3(speed[0], speed[1], 0.0)
@@ -387,6 +453,30 @@ def _react(
     return out
 
 
+@wp.func
+def _motion(
+    pose: wp.array2d(dtype=wp.transform),
+    velocity: wp.array2d(dtype=wp.spatial_vector),
+    bed: _Bed,
+    dx: float,
+    n: int,
+    w: int,
+):
+    m = _Motion()
+    m.bucket = pose[w, 1]
+    m.twist = velocity[w, 1]
+    m.upper = bed.upper[w]
+    m.mouth = wp.transform_vector(m.bucket, wp.vec3(1.0, 0.0, 0.0))
+    m.span = wp.transform_vector(m.bucket, wp.vec3(0.0, 1.0, 0.0))
+    m.forward = wp.normalize(wp.vec3(m.span[1], -m.span[0], 0.0))
+    m.across = wp.vec3(-m.forward[1], m.forward[0], 0.0)
+    m.lip = wp.transform_point(m.bucket, wp.vec3(0.0, 0.0, BUCKET_LENGTH))
+    m.start = _start(m.bucket, dx, n, bed.flow.shape[1])
+    m.width = wp.max(1.0, 2.0 * _YIELD_DEPTH / dx)
+    m.size = int(wp.ceil(m.width)) + 1
+    return m
+
+
 @wp.kernel
 def _contact(
     height: wp.array3d(dtype=float),
@@ -408,18 +498,7 @@ def _contact(
     for lane in range(first, first + lanes):
         partial[w, lane] = wp.spatial_vector()
         bed.resistance[w, lane] = wp.spatial_vector()
-    m = _Motion()
-    m.bucket = pose[w, 1]
-    m.twist = velocity[w, 1]
-    m.upper = bed.upper[w]
-    m.mouth = wp.transform_vector(m.bucket, wp.vec3(1.0, 0.0, 0.0))
-    m.span = wp.transform_vector(m.bucket, wp.vec3(0.0, 1.0, 0.0))
-    m.forward = wp.normalize(wp.vec3(m.span[1], -m.span[0], 0.0))
-    m.across = wp.vec3(-m.forward[1], m.forward[0], 0.0)
-    m.lip = wp.transform_point(m.bucket, wp.vec3(0.0, 0.0, BUCKET_LENGTH))
-    m.start = _start(m.bucket, dx, height.shape[1], bed.flow.shape[1])
-    m.width = wp.max(1.0, 2.0 * _YIELD_DEPTH / dx)
-    m.size = int(wp.ceil(m.width)) + 1
+    m = _motion(pose, velocity, bed, dx, height.shape[1], w)
     moved = wp.int32(0)
     kept = wp.int32(0)
     total = wp.spatial_vector()
@@ -449,6 +528,140 @@ def _contact(
     if lanes == 1:
         partial[w, first] = total
         bed.resistance[w, first] = resistance
+
+
+@wp.kernel
+def _aim(
+    height: wp.array3d(dtype=float),
+    pose: wp.array2d(dtype=wp.transform),
+    velocity: wp.array2d(dtype=wp.spatial_vector),
+    dx: float,
+    bed: _Bed,
+    work: _Work,
+):
+    w = wp.tid()
+    work.motion[w] = _motion(pose, velocity, bed, dx, height.shape[1], w)
+    work.longest[w] = 0
+
+
+@wp.kernel
+def _queue(
+    limit: wp.array(dtype=int),
+    width: int,
+    first: int,
+    total: wp.array(dtype=int),
+    slot: int,
+    queue: wp.array(dtype=int),
+):
+    w, i = wp.tid()
+    if first + i < limit[w]:
+        queue[wp.atomic_add(total, slot, 1)] = w * width + first + i
+
+
+@wp.kernel
+def _screen(
+    height: wp.array3d(dtype=float),
+    bed: _Bed,
+    points: wp.array(dtype=wp.vec3),
+    dx: float,
+    dt: float,
+    stored: wp.array2d(dtype=float),
+    work: _Work,
+    blocks: int,
+):
+    block, lane = wp.tid()
+    width = bed.chunks.shape[1]
+    for item in range(block, work.total[0], blocks):
+        w, slot = work.chunks[item] // width, work.chunks[item] % width
+        k = bed.chunks[w, slot] * _CHUNK + lane
+        if k >= points.shape[0]:
+            continue
+        if bed.active[w] == 1:
+            spot = _locate(height, bed, work.motion[w], points, dx, dt, w, k)
+            if spot.hit:
+                wp.atomic_or(work.hits, w, lane, slot // 32, wp.uint32(1) << wp.uint32(slot % 32))
+                continue
+        if stored[w, k] != 0.0:
+            stored[w, k] = 0.0
+
+
+@wp.func
+def _lowest(bits: wp.uint32):
+    return int(wp.bit_count((bits & (~bits + wp.uint32(1))) - wp.uint32(1)))
+
+
+@wp.kernel
+def _rank(bed: _Bed, work: _Work):
+    w, lane = wp.tid()
+    count = wp.int32(0)
+    if bed.active[w] == 1:
+        for word in range((bed.chunk_count[w] + 31) // 32):
+            bits = wp.uint32(work.hits[w, lane, word])
+            if bits == wp.uint32(0):
+                continue
+            while bits != wp.uint32(0):
+                slot = 32 * word + _lowest(bits)
+                work.sample[w, count, lane] = bed.chunks[w, slot] * _CHUNK + lane
+                bits = bits & (bits - wp.uint32(1))
+                count += 1
+            work.hits[w, lane, word] = wp.uint32(0)
+        wp.atomic_max(work.longest, w, count)
+    work.count[w, lane] = count
+
+
+@wp.kernel
+def _spread(
+    height: wp.array3d(dtype=float),
+    bed: _Bed,
+    points: wp.array(dtype=wp.vec3),
+    areas: wp.array(dtype=wp.vec3),
+    dx: float,
+    dt: float,
+    stored: wp.array2d(dtype=float),
+    work: _Work,
+    slot: int,
+    first: int,
+    blocks: int,
+):
+    block, lane = wp.tid()
+    width = work.sample.shape[1]
+    for item in range(block, work.total[slot], blocks):
+        w, row = work.rows[item] // width, work.rows[item] % width
+        if row >= work.count[w, lane]:
+            continue
+        k = work.sample[w, row, lane]
+        out = _react(height, bed, work.motion[w], points, areas, dx, dt, stored, w, k)
+        share = _Share()
+        share.force = out.force
+        share.relief = out.relief
+        share.sweep = out.sweep
+        work.share[w, row - first, lane] = share
+        if out.moved != 0:
+            bed.moved[w] = 1
+        if out.stored != 0:
+            bed.next_stored[w] = 1
+
+
+@wp.kernel
+def _gather(bed: _Bed, work: _Work, first: int, partial: wp.array2d(dtype=wp.spatial_vector)):
+    w, lane = wp.tid()
+    if bed.active[w] != 1:
+        return
+    count = work.count[w, lane]
+    if first > 0 and count <= first:
+        return
+    total = wp.spatial_vector()
+    resistance = wp.spatial_vector()
+    if first > 0:
+        total = partial[w, lane]
+        resistance = bed.resistance[w, lane]
+    for row in range(wp.min(count - first, work.share.shape[1])):
+        share = work.share[w, row, lane]
+        total += share.force
+        resistance += share.relief
+        resistance += share.sweep
+    partial[w, lane] = total
+    bed.resistance[w, lane] = resistance
 
 
 @wp.kernel
@@ -587,7 +800,7 @@ def _reset(
 
 
 class Shell:
-    def __init__(self, model, count, dx, dt, device, soil=SAND):
+    def __init__(self, model, count, dx, dt, device, soil=SAND, parallel=None, rows=None):
         points, areas = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
@@ -627,6 +840,21 @@ class Shell:
         bed.near = wp.zeros((count, len(cuts)), dtype=int, device=device)
         bed.chunks = wp.zeros((count, len(cuts)), dtype=int, device=device)
         bed.chunk_count = wp.zeros(count, dtype=int, device=device)
+        self.work = None
+        if wp.get_device(device).is_cuda if parallel is None else parallel:
+            self.work = work = _Work()
+            rows = min(rows or max(_ROWS, _POOL // count), len(cuts))
+            work.motion = wp.empty(count, dtype=_Motion, device=device)
+            rounds = -(-len(cuts) // rows)
+            work.total = wp.zeros(1 + rounds, dtype=int, device=device)
+            work.chunks = wp.empty(count * len(cuts), dtype=int, device=device)
+            work.rows = wp.empty(count * rows, dtype=int, device=device)
+            words = (len(cuts) + 31) // 32
+            work.hits = wp.zeros((count, _CHUNK, words), dtype=wp.uint32, device=device)
+            work.count = wp.zeros((count, _CHUNK), dtype=int, device=device)
+            work.longest = wp.zeros(count, dtype=int, device=device)
+            work.sample = wp.empty((count, len(cuts), _CHUNK), dtype=int, device=device)
+            work.share = wp.empty((count, rows, _CHUNK), dtype=_Share, device=device)
 
     def apply(self, height, compaction, pose, velocity, wrench):
         device = self.partial.device
@@ -638,15 +866,41 @@ class Shell:
         wp.launch(_tops, bed.top.shape, [height, pose, self.dx, bed], device=device)
         wp.launch(_near, bed.near.shape, [pose, *self._boxes, bed], device=device)
         wp.launch(_select, count, [bed], device=device)
-        args = [height, bed, pose, velocity, self.points, self.areas, self.dx, self.dt]
-        lanes = 1 if device.is_cuda else _CHUNK
-        args += [self.stored, self.partial, lanes]
-        wp.launch(_contact, (count, _CHUNK // lanes), args, device=device)
+        if self.work is None:
+            args = [height, bed, pose, velocity, self.points, self.areas, self.dx, self.dt]
+            lanes = 1 if device.is_cuda else _CHUNK
+            args += [self.stored, self.partial, lanes]
+            wp.launch(_contact, (count, _CHUNK // lanes), args, device=device)
+        else:
+            self._parallel_contact(height, pose, velocity)
         transfer = [height, compaction, pose, self.dx, bed]
         wp.launch(_push, bed.flow.shape, transfer, device=device)
         wp.launch(_commit, self.partial.shape, transfer, device=device)
         args = [self.partial, wrench, velocity, self.dt, bed]
         wp.launch(_sum, count, args, device=device)
+
+    def _parallel_contact(self, height, pose, velocity):
+        bed, work, device = self.bed, self.work, self.partial.device
+        count, chunks = bed.chunks.shape
+        soil = [height, bed, self.points]
+        step = [self.dx, self.dt, self.stored, work]
+        work.total.zero_()
+        args = [height, pose, velocity, self.dx, bed, work]
+        wp.launch(_aim, count, args, device=device)
+        args = [bed.chunk_count, chunks, 0, work.total, 0, work.chunks]
+        wp.launch(_queue, bed.chunks.shape, args, device=device)
+        blocks = min(_BLOCKS, len(work.chunks))
+        wp.launch(_screen, (blocks, _CHUNK), [*soil, *step, blocks], device=device)
+        wp.launch(_rank, self.partial.shape, [bed, work], device=device)
+        rows = work.share.shape[1]
+        blocks = min(_BLOCKS, len(work.rows))
+        for slot, first in enumerate(range(0, chunks, rows), 1):
+            size = count, min(rows, chunks - first)
+            args = [work.longest, chunks, first, work.total, slot, work.rows]
+            wp.launch(_queue, size, args, device=device)
+            args = [*soil, self.areas, *step, slot, first, blocks]
+            wp.launch(_spread, (blocks, _CHUNK), args, device=device)
+            wp.launch(_gather, self.partial.shape, [bed, work, first, self.partial], device=device)
 
     def reset(self, mask=None):
         bed = self.bed

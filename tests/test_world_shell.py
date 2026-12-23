@@ -23,11 +23,11 @@ def grid(request):
 
 
 class Bed:
-    def __init__(self, grid, count=1, device="cpu", soil=SAND):
+    def __init__(self, grid, count=1, device="cpu", soil=SAND, **options):
         from hma.world.shell import Shell
 
         model, dx = grid
-        self.shell = Shell(model, count, dx, model.opt.timestep, device, soil)
+        self.shell = Shell(model, count, dx, model.opt.timestep, device, soil, **options)
         n = round(20 / dx)
         self.h = wp.zeros((count, n, n), dtype=float, device=device)
         self.c = wp.zeros_like(self.h)
@@ -412,6 +412,63 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
             (used.shell.stored, fresh.shell.stored),
         ):
             assert a.numpy().tobytes() == b.numpy().tobytes()
+
+
+CUDA = pytest.param(
+    "cuda:0",
+    marks=pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1"),
+)
+
+
+@pytest.mark.parametrize("device", ["cpu", CUDA])
+@pytest.mark.parametrize("name", ["sand", "clay"])
+def test_parallel_contact_repeats_the_serial_sums_bit_for_bit(grid, name, device):
+    rng = np.random.default_rng(7)
+    count = 6
+    options = [dict(parallel=False), dict(parallel=True), dict(parallel=True, rows=90)]
+    beds = [Bed(grid, count, device, SOILS[name], **o) for o in options]
+    shape = beds[0].h.shape
+    h = 0.05 * rng.standard_normal((count, 1, 1)) + 0.01 * rng.standard_normal(shape)
+    h[4] = -2
+    c = np.where(rng.random((count, 1, 1)) < 0.5, 0.06 * rng.random(shape), 0)
+    pose = np.zeros((count, 2, 7))
+    pose[:, :, 6] = 1
+    pose[:, 1, :2] = rng.uniform(-3, 3, (count, 2))
+    pose[1, 1, 0] = 9.7
+    pose[:, 1, 2] = [0.7, 0.75, 0.3, 0.72, 0.5, 2.5]
+    pose[:, 1, 3:] = [0, -np.sqrt(0.5), 0, np.sqrt(0.5)]
+    pose[2, 1, 3:] = [0, 1, 0, 0]
+    twist = rng.uniform(-1, 1, (count, 2, 6))
+    for bed in beds:
+        bed.h.assign(h)
+        bed.c.assign(c)
+    touched = most = pressed = 0
+    for step in range(8):
+        if step == 5:
+            pose[0, 1, 2] += 2
+            for bed in beds:
+                bed.shell.reset(np.arange(count) == 3)
+        for bed in beds:
+            bed.pose.assign(pose)
+            bed.v.assign(twist)
+            bed.apply()
+        read = [(b.f, b.h, b.c, b.shell.stored, b.shell.bed.has_stored) for b in beds]
+        serial, *others = ([a.numpy().tobytes() for a in arrays] for arrays in read)
+        for other in others:
+            assert other == serial, step
+        for bed in beds[1:]:
+            assert not bed.shell.work.hits.numpy().any()
+        touched += np.any(beds[0].f.numpy()[:, 1], axis=1)
+        pressed += beds[0].shell.stored.numpy().any(axis=1)
+        most = max(most, beds[1].shell.work.count.numpy().max())
+        pose[:, 1, :3] += twist[:, 1, 3:] * beds[0].shell.dt
+        twist[:, 1, 3:] *= rng.choice([-1, 1], (count, 3), p=[0.2, 0.8])
+    assert np.all(touched[[0, 1, 2, 3]] > 0) and not touched[4:].any()
+    assert (
+        most > 90
+        and pressed[1:4].all()
+        and np.any(beds[0].h.numpy()[:4] != h[:4].astype(np.float32))
+    )
 
 
 @pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
