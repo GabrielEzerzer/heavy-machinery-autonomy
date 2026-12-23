@@ -169,6 +169,33 @@ def test_history_balance_and_opposite_commands():
     assert len(opposite_goals(None, obs, control)) == 6
 
 
+@pytest.mark.parametrize("width", [2, 16, 32])
+def test_history_is_independent_of_other_samples(width):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("stable_baselines3")
+    from hma.extraction.features import Balanced
+    from hma.extraction.reach import Reach
+
+    balanced = Balanced(Reach.observation_space)
+    obs = torch.zeros(width, balanced.features_dim)
+    history = obs[:, 11 : 11 + FPS * ROW].view(width, FPS, ROW)
+    delivery = torch.arange(1, width + 1)[:, None] - torch.arange(FPS) / FPS
+    history[:, :, -3] = delivery
+    history[:, :, -4] = delivery - 1 / FPS
+    history[:, :, -2:] = 1
+    history[0, 3:] = 0
+    original = obs.clone()
+    single = torch.cat([balanced(row[None]) for row in obs])
+    torch.testing.assert_close(balanced(obs), single)
+    torch.testing.assert_close(balanced(obs.flip(0)), single.flip(0))
+    torch.testing.assert_close(obs, original)
+    assert not single[0, 11 + 3 * ROW : 11 + FPS * ROW].any()
+    assert single[0, 11 + ROW - 3] == 0
+    assert single[0, 11 + ROW - 4] < 0
+    obs[1:] = 0
+    torch.testing.assert_close(balanced(obs)[0], single[0])
+
+
 def test_inward_target_brakes_before_the_house():
     driver = Attempt()
     packet = packets()[0]

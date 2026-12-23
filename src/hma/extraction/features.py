@@ -14,7 +14,7 @@ class Balanced(BaseFeaturesExtractor):
     def forward(self, obs):
         split = 11 + ROW * FPS
         history = obs[:, 11:split].reshape(-1, FPS, ROW).clone()
-        now = history[:, :1, -3].clone()
+        now = history[:, :1, -3:-2].clone()
         history[:, :, -4:-2] -= now * (history[:, :, -3:-2] > 0)
         history = history.flatten(1)
         return torch.cat(
