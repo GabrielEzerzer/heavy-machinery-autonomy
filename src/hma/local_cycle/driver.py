@@ -99,6 +99,70 @@ def history(control, identifier):
     return rows.ravel()
 
 
+class MarginReference:
+    """Reobserve stale border columns only while the whole tool remains clear."""
+
+    def __init__(self, initial, border, ring, start_s, allowance):
+        self.start_s = start_s
+        self.allowance = allowance
+        age = start_s - initial["seen_s"]
+        known = (initial["state"] == CURRENT) & np.isfinite(age)
+        self.check = np.nonzero(ring & known & (age >= 0) & (age <= 1))
+        self.reference = initial["height"][self.check]
+        self.cells = np.nonzero(border & known & (age > 1))
+        self.prior = initial["height"][self.cells]
+        self.pending = np.isfinite(self.prior)
+        self.first = np.full(self.prior.shape, -np.inf)
+        self.height = np.zeros_like(self.prior)
+        self.closed = False
+
+    def observe(self, view, floor, now, low, contact):
+        if contact or not low >= CLEAR_M:
+            self.closed = True
+        if self.closed or not self.pending.any() or now <= self.start_s:
+            return []
+        self.pending &= view["state"][self.cells] == CURRENT
+        times = view["seen_s"][self.cells]
+        height = view["height"][self.cells]
+        sigma = view["sigma"][self.cells]
+        usable = (
+            self.pending & (times > self.start_s) & (times <= now) & (now - times <= 1)
+            & (times > self.first) & (sigma >= 0) & (sigma <= self.allowance)
+            & np.isnan(floor[self.cells])
+        )
+        if not usable.any():
+            return []
+        seen = view["seen_s"][self.check]
+        delta = view["height"][self.check] - self.reference
+        stable = delta[
+            (view["state"][self.check] == CURRENT) & np.isfinite(delta)
+            & (seen > self.start_s) & (seen <= now) & (now - seen <= 1)
+        ]
+        if len(stable) < 200:
+            return []
+        offset = float(np.median(stable))
+        if abs(offset) >= 0.03 or np.percentile(abs(stable - offset), 90) >= 0.04:
+            return []
+        aligned = height - offset
+        self.pending &= ~usable | (abs(aligned - self.prior) <= self.allowance)
+        usable &= self.pending
+        fresh_pair = usable & (now - self.first <= 1)
+        new = usable & ~fresh_pair
+        self.first[new] = times[new]
+        self.height[new] = aligned[new]
+        acquired = []
+        for i in np.flatnonzero(fresh_pair):
+            self.pending[i] = False
+            if abs(self.height[i] - aligned[i]) > self.allowance:
+                continue
+            ij = tuple(int(axis[i]) for axis in self.cells)
+            z = max(self.prior[i], self.height[i], aligned[i], height[i])
+            floor[ij] = z - self.allowance
+            acquired.append(dict(cell=ij, first_s=float(self.first[i]), seen_s=float(times[i]),
+                                 offset_m=offset, floor_m=float(floor[ij])))
+        return acquired
+
+
 class Driver(Attempt):
     def calibrate(self):
         rows = tuple(self.samples)
@@ -119,7 +183,8 @@ class Driver(Attempt):
         self.zone = zone
         self.transfer = Transfer(zone)
         self.grid = grids(patch, zone)
-        self.area = patch.regions()[0]
+        self.area, border, ring = patch.regions()
+        self.margin = MarginReference(self.view, border, ring, self.start / FPS, patch.outside_m)
         self.bite = replace(
             patch, near_m=max(patch.near_m, patch.far_m - 1.4),
             width_m=min(patch.width_m, 0.85),
@@ -155,6 +220,7 @@ class Driver(Attempt):
                 self.area[ij] and self.before["state"][ij] == CURRENT
                 and self.lip[2] <= self.before["height"][ij] + 0.05
             )
+        acquired = self.margin.observe(self.view, self.floor, now, low, contact)
         source = weigh(self.samples, self.empty_source, now)
         dest = weigh(self.samples, self.empty_destination, now)
         sample = Sample(self.tick, tuple(self.lip), low, self.tool.pitch, contact, source, dest)
@@ -185,7 +251,7 @@ class Driver(Attempt):
             self.blocked = "limit"
         self.log.append(dict(
             tick=self.tick, lip=self.lip.tolist(), low_m=low, pitch_rad=self.tool.pitch,
-            contact=contact, source=astuple(source) if source else None,
+            contact=contact, margin_acquired=acquired, source=astuple(source) if source else None,
             destination=astuple(dest) if dest else None, cut=cut, gain=gain,
             prior_s=self.pre_s, cut_inspection_s=self.last_cut_s, diagnostic_bite=bite,
         ))

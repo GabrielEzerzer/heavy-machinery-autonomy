@@ -1,6 +1,7 @@
 """Cheap controller checks use synthetic sensor values and no physics or rendering."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -8,12 +9,14 @@ import pytest
 pytest.importorskip("gymnasium")
 
 from hma.extraction.control import HIGH, LOW, Controller
+from hma.extraction.skill import Attempt
 from hma.local_cycle.controls import CASES, CONTROLS, demonstration
 from hma.local_cycle.driver import (
     CALIBRATION,
     DECISIONS,
     RATE,
     SIZE,
+    MarginReference,
     calibration,
     carry,
     grids,
@@ -23,10 +26,71 @@ from hma.local_cycle.driver import (
     task,
 )
 from hma.local_cycle.environment import Cycle
-from hma.world.memory import CURRENT, DISTURBED
+from hma.world.memory import CELL, CURRENT, DISTURBED, HALF, UNKNOWN
 from hma.world.scenario import Scenario
 
 pytestmark = pytest.mark.train_extra
+
+
+@pytest.mark.parametrize("condition", [
+    "fresh", "held", "late", "lowered", "disturbed", "unknown", "stale", "misaligned",
+    "withheld", "uncertain", "changed", "outside_border", "poor_ring",
+])
+def test_clearance_requires_two_registered_pre_contact_margin_readings(condition):
+    shape = (16, 16)
+    cell = (8, 8)
+    initial = {k: np.full(shape, x) for k, x in (
+        ("height", 0.026), ("sigma", 0.025), ("seen_s", 13.75), ("state", CURRENT),
+    )}
+    initial["seen_s"][cell] = 12.3125
+    if condition == "unknown":
+        initial["state"][cell] = UNKNOWN
+    border = np.zeros(shape, bool)
+    border[cell] = condition != "outside_border"
+    floor = np.full(shape, -0.024)
+    floor[cell] = np.nan
+    guard = MarginReference(initial, border, ~border, 14, 0.05)
+    view = {k: v.copy() for k, v in initial.items()}
+    view["seen_s"][:] = 14.25
+    if condition == "disturbed":
+        view["state"][cell] = DISTURBED
+    if condition == "misaligned":
+        view["height"][~border] += 0.04
+    if condition == "poor_ring":
+        view["state"][:6] = UNKNOWN
+    if condition == "uncertain":
+        view["sigma"][cell] = 0.09
+    if condition == "changed":
+        view["height"][cell] -= 0.09
+    if condition == "withheld":
+        view["seen_s"][cell] = 12.3125
+    low = 0.39 if condition == "lowered" else 1.0
+    assert not guard.observe(view, floor, 14.5, low, condition == "late")
+    assert np.isnan(floor[cell])
+    view["state"][cell] = CURRENT
+    if condition != "held":
+        view["seen_s"][:] = 14.625
+    if condition == "stale":
+        view["seen_s"][cell] = 12.3125
+    guard.observe(view, floor, 14.75, 1, False)
+    guard.observe(view, floor, 15, 0.09, True)
+    view["seen_s"][:] = 15.125
+    guard.observe(view, floor, 15.25, 1, False)
+    view["seen_s"][:] = 15.375
+    guard.observe(view, floor, 15.5, 1, False)
+    driver = SimpleNamespace(floor=floor, blocked=None, memory=SimpleNamespace(lift_m=0.0))
+    xy = (np.array(cell) + 0.5) * CELL - HALF
+    Attempt.check_clearance(driver, np.array([np.r_[xy, 0.0947]]))
+    if condition == "fresh":
+        assert floor[cell] == pytest.approx(-0.024)
+        assert driver.blocked is None
+        Attempt.check_clearance(driver, np.array([np.r_[xy, -0.025]]))
+        assert driver.blocked == "limit"
+    else:
+        assert np.isnan(floor[cell])
+        assert driver.blocked == "unknown_ground"
+    assert initial["seen_s"][cell] == 12.3125
+    assert (floor[~np.isnan(floor)] <= -0.024).all()
 
 
 def test_swing_bounded_without_track_commands():
