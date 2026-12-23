@@ -153,10 +153,15 @@ def test_overcut_follows_the_normal_entry_before_descending_inside(case):
     normal = demonstration(patch, "demonstrator")
     first = np.flatnonzero(np.any(rows != normal, axis=1))[0]
     assert first > round(5.75 * FPS)
-    lip, _ = forward_kinematics(rows[first : round(8.5 * FPS)])
+    draw = rows[first : round(10.25 * FPS)]
+    lip, _ = forward_kinematics(draw)
     r = lip[:, 0] * np.cos(patch.swing_rad) + lip[:, 1] * np.sin(patch.swing_rad)
     assert r.max() < patch.far_m - 0.59
-    assert lip[:, 2].min() < -patch.depth_m - patch.overdig_m
+    depth = patch.depth_m - 0.4 * np.maximum(0, patch.near_m - r)
+    assert depth[-1] == pytest.approx(0)
+    assert lip[:, 2].min() == pytest.approx(-0.24)
+    assert (lip[:, 2] < -depth - patch.overdig_m).any()
+    assert (abs(np.diff(draw, axis=0)) <= RATE).all()
 
 
 @pytest.mark.parametrize("case", CASES)

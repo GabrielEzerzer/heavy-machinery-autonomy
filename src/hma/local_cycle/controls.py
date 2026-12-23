@@ -43,8 +43,13 @@ def demonstration(patch, name):
         z = height
         if name == "overcut":
             fraction = np.clip((start - r - 0.4) / 0.55, 0, 1)
-            z -= fraction * (height + patch.depth_m + patch.overdig_m + 0.12)
+            z -= fraction * (height + 0.24)
         move(_target(swing, r, z, 124), 1 / FPS)
+    if name == "overcut":
+        end_bank = patch.near_m - patch.depth_m / 0.4
+        for r in np.linspace(end, end_bank, round(1.75 * FPS) + 1)[1:]:
+            move(_target(swing, r, -0.24, 124), 1 / FPS)
+        end = end_bank
     move(_target(swing, end, 0.65 if name == "empty" else 0.4, 155), 1.25)
     move(source, 2)
     if name != "lift":
