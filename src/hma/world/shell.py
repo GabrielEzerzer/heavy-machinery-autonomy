@@ -574,12 +574,16 @@ def _reset(
     has_stored: wp.array(dtype=int),
     chunk_stored: wp.array2d(dtype=int),
 ):
-    w, k = wp.tid()
-    if mask[w]:
-        stored[w, k] = 0.0
-        chunk_stored[w, k // _CHUNK] = 0
-        if k == 0:
-            has_stored[w] = 0
+    w, c = wp.tid()
+    count = wp.int32(0)
+    for k in range(c * _CHUNK, wp.min((c + 1) * _CHUNK, stored.shape[1])):
+        if mask[w]:
+            stored[w, k] = 0.0
+        elif stored[w, k] != 0.0:
+            count += 1
+    chunk_stored[w, c] = 1 if count != 0 else 0
+    if count != 0:
+        wp.atomic_max(has_stored, w, 1)
 
 
 class Shell:
@@ -645,19 +649,19 @@ class Shell:
         wp.launch(_sum, count, args, device=device)
 
     def reset(self, mask=None):
+        bed = self.bed
         if mask is None:
             self.stored.zero_()
-            self.bed.has_stored.zero_()
-            self.bed.chunk_stored.zero_()
+            bed.has_stored.zero_()
+            bed.chunk_stored.zero_()
         else:
             mask = np.asarray(mask)
             if mask.shape != (self.stored.shape[0],) or mask.dtype != np.bool_:
                 raise ValueError("Expected one boolean per world")
             device = self.stored.device
             selected = wp.array(mask, dtype=wp.bool, device=device)
-            wp.launch(
-                _reset,
-                self.stored.shape,
-                [selected, self.stored, self.bed.has_stored, self.bed.chunk_stored],
-                device=device,
-            )
+            bed.has_stored.zero_()
+            args = [selected, self.stored, bed.has_stored, bed.chunk_stored]
+            wp.launch(_reset, bed.chunk_stored.shape, args, device=device)
+        for scratch in (bed.flow, bed.depth, bed.relief, bed.out, bed.gain):
+            scratch.zero_()
