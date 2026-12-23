@@ -38,7 +38,7 @@ def opposite_goals(model, obs, control):
                 error_rad=(test[:3] * REACH_RANGE).tolist(),
                 mean=raw.tolist(),
                 command=control.command(raw.clip(-1, 1))[1:4].tolist(),
-                proportional=control.command(test[:3])[1:4].tolist(),
+                proportional=control.command(test[:3].clip(-1, 1))[1:4].tolist(),
             )
         )
         test[11 : 11 + ROW * FPS] = 0

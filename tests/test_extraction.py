@@ -165,3 +165,5 @@ def test_history_balance_and_opposite_commands():
     data = balanced(torch.from_numpy(obs)[None])
     assert data.norm().item() == pytest.approx(0.5)
     assert np.array_equal(obs, control.observe(goal))
+    obs[0] = -1.4
+    assert len(opposite_goals(None, obs, control)) == 6
