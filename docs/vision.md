@@ -21,7 +21,7 @@ The first command records three cases on a training site with the same timing an
 | `trial.npz` | Commands to replay the true ground. Only the evaluator opens it |
 | `map.png` | Before, away and after as camera view, estimate and truth, then the estimated and true change |
 
-`report.json` holds every score. `undetected_change_share` counts changed ground the map missed or could not see, and `compared_share` counts unknown columns. Three checks reuse the cut with a spoiled log. `hidden` withholds images from the start of the cut to the end of the dump. `early` stamps each exposure one frame too early. `tilted` reports the camera 0.5° nose down.
+`report.json` holds every score. `undetected_change_share` counts changed ground the map missed or could not see, and `compared_share` is the share of columns with a current height both before and after. Three checks reuse the cut with a spoiled log. `hidden` withholds images from the start of the cut to the end of the dump. `early` stamps each exposure one frame too early. `tilted` reports the camera 0.5° nose down.
 
 ## What the camera delivers
 
@@ -59,13 +59,13 @@ The patch covers the trench floor plus 0.5 m and was fixed before any estimate e
 | 42, 100 mm, 256 Hz | 100% | 25 mm | 9.0% | 0% |
 | Goal | at least 70% | at most 50 mm | at most 10% | at most 2% |
 
-The raised and parked cases flagged no change. Parked compares 78% to 84% of the patch because the bucket hides the rest. The first version missed 13.6% on site 19 at 100 mm and failed. The sinking correction came from that failure, and sites 7 and 42 were first recorded after it was in place.
+The raised and parked cases flagged no change in the patch. Parked compares 78% to 84% of the patch because the bucket hides the rest. The first version missed 13.6% on site 19 at 100 mm and failed. The sinking correction came from that failure, and sites 7 and 42 were first recorded after it was in place.
 
 The spoiled logs show where the map breaks.
 
 - **Hidden cut.** 75% to 85% of the patch turns `DISTURBED`. Of the columns still marked `CURRENT`, 2% to 9% are wrong by more than 50 mm because soil moved beyond the assumed contact margin. The return view repairs them.
 - **Time stamps 62.5 ms early.** Missed change rises to between 15% and 18% and every site fails at least one goal.
-- **Camera tilted 0.5°.** Heights shift by up to 64 mm at the 95th percentile and the stated uncertainty is far too small on site 19. The measured change hardly moves, because the same error appears before and after.
+- **Camera tilted 0.5°.** The 95th percentile height error rises to as much as 64 mm and the stated uncertainty is far too small on site 19. The measured change hardly moves, because the same error appears before and after.
 
 Beyond the patch, 1% to 2% of current columns are wrong by more than 50 mm.
 
@@ -91,7 +91,7 @@ def ground():
     return view["height"], view["state"] == CURRENT, onboard.now_s - view["seen_s"]
 ```
 
-Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old height for reference, so check the state before using it. Nothing is mapped until the machine has stood still for half a second. Heights are relative to the machine at that moment, about 24 mm below the site datum after it settles. No sensor reports that offset, so a driver needs a surveyed start to compare the map with its assignment. Rebuilding took about 30 ms per packet on a desktop CPU and reading `terrain()` about as long again. A control tick is 31 ms.
+Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old height for reference, so check the state before using it. Nothing is mapped until the gyro and accelerometer have held still for half a second. Heights are relative to the machine at that moment, about 24 mm below the site datum after it settles. No sensor reports that offset, so a driver needs a surveyed start to compare the map with its assignment. Rebuilding took about 30 ms per packet on a desktop CPU and reading `terrain()` about as long again. A control tick is 31 ms.
 
 ## Why a small map
 
