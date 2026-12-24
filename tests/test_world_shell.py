@@ -414,12 +414,21 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
             assert a.numpy().tobytes() == b.numpy().tobytes()
 
 
-def test_skipping_clear_steel_never_changes_the_result(grid):
+def test_running_ahead_over_clear_steel_never_changes_the_result(grid, monkeypatch):
     rng = np.random.default_rng(5)
     quick, full = Bed(grid, 8), Bed(grid, 8)
     full.shell._boxes[0].fill_(-100.0)
     full.shell._boxes[1].fill_(100.0)
     full.shell._groups[1].fill_(100.0)
+    launch, lanes = wp.launch, []
+
+    def one_lane_each(kernel, dim, inputs, **more):
+        if kernel.key.endswith("_contact") and inputs[1] is quick.shell.bed:
+            dim, inputs = quick.shell.partial.shape, [*inputs[:-1], 1]
+            lanes.append(dim)
+        launch(kernel, dim, inputs, **more)
+
+    monkeypatch.setattr(wp, "launch", one_lane_each)
     n = quick.h.shape[1]
     x = grid[1] * (np.arange(n) - (n - 1) / 2)
     tilt = rng.uniform(-0.5, 0.5, (8, 2, 1, 1))
@@ -451,7 +460,7 @@ def test_skipping_clear_steel_never_changes_the_result(grid):
             assert counts[0] <= counts[1]
             skipped += counts[1] - counts[0]
     assert quick.f.numpy().any()
-    assert skipped > 0
+    assert skipped > 0 and len(lanes) == 8
 
 
 @pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
