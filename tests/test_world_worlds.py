@@ -1,4 +1,5 @@
 import os
+import re
 from types import SimpleNamespace
 
 import mujoco as mj
@@ -178,9 +179,9 @@ def test_a_world_is_unchanged_by_neighbours_that_fault_finish_and_restart(build,
     "damage, reason",
     [
         ("clearance", "machine clearance"),
-        ("guard", "soil contact on arm"),
-        ("invalid", "Outside the soil bed"),
-        ("mass", "soil mass balance"),
+        ("guard", r"soil contact on arm in worlds \[1\]"),
+        ("invalid", r"Outside the soil bed.* in worlds \[1\]"),
+        ("mass", r"soil mass balance in worlds \[1\]"),
         ("tilt", "tilt exceeded"),
         ("quaternion", "unit quaternion"),
     ],
@@ -207,7 +208,7 @@ def test_a_fault_ends_one_attempt_and_an_idle_fault_ends_none(build, damage, rea
     env.step(_targets(2, 0))
     harm(1)
     packets, faults = env.step(_targets(2, 1))
-    assert list(packets) == [0] and list(faults) == [1] and reason in faults[1]
+    assert list(packets) == [0] and list(faults) == [1] and re.search(reason, faults[1])
     assert env.active.tolist() == [True, False]
     with pytest.raises(RuntimeError, match="No valid rollout"):
         env.finish(1)
@@ -222,6 +223,18 @@ def test_a_fault_ends_one_attempt_and_an_idle_fault_ends_none(build, damage, rea
     packets, faults = env.step(_targets(2, 4))
     assert sorted(packets) == [0, 1] and not faults
     assert env.tick.tolist() == [5, 1]
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_every_world_can_fault_in_one_decision_and_restart(build, count):
+    env, jobs = build(count), dict(enumerate(JOBS[:count]))
+    env.reset(jobs)
+    env._batch.d.overflow.numpy()[:] = CLEARANCE_BIT
+    packets, faults = env.step(_targets(count, 0))
+    assert not packets and list(faults) == list(jobs) and not env.active.any()
+    assert list(env.reset(jobs)) == list(jobs)
+    packets, faults = env.step(_targets(count, 0))
+    assert list(packets) == list(jobs) and not faults
 
 
 def test_refused_calls_move_nothing(build):
@@ -271,32 +284,38 @@ def _soil(terrain, i):
     return [a[i : i + 1].numpy().tobytes() for a in arrays]
 
 
+def _signals(packet):
+    return np.r_[packet["timestamp"], vector(packet)]
+
+
 @pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
-def test_cuda_worlds_match_single_trials_beside_faults_and_restarts():
+def test_cuda_worlds_match_single_trials_after_restarts_with_soil_cut_and_falling():
     jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 83)]
-    plans = [job.commands(challenge=True)[:96] for job in jobs]
+    plans = [np.concatenate([(r := job.commands())[:235:6], r[235:345:2]]) for job in jobs]
     alone = []
     for job, plan in zip(jobs, plans, strict=True):
         env = Trials(device="cuda:0", dx=0.1)
-        seen = [vector(env.reset([job])[0])]
-        seen += [vector(env.step(row[None])[0]) for row in plan]
+        seen = [_signals(env.reset([job])[0])]
+        seen += [_signals(env.step(row[None])[0]) for row in plan]
         alone.append((np.array(seen), _soil(env._terrain, 0), env.finish()[0]))
     env = worlds.Worlds(3, dx=0.1)
-    seen = [[], [], []]
-    for i, packet in env.reset(dict(enumerate(jobs))).items():
-        seen[i].append(vector(packet))
-    for step in range(120):
-        if step == 20:
-            pose = env._batch.d.qpos[1:2]
-            pose.assign(np.full((1, 21), np.nan, np.float32))
-        rows = np.stack([plans[i][min(env.tick[i], 95)] for i in range(3)])
+    seen = [[_signals(p)] for _, p in sorted(env.reset(dict(enumerate(jobs))).items())]
+    tool, last = env.terrain.tool, len(plans[0])
+    for step in range(82 + last):
+        if step == 68:
+            assert tool.airborne.numpy()[2] > 0
+            seen[2] = [_signals(env.reset({2: jobs[2]})[2])]
+        if step == 80:
+            assert tool.inventory.numpy()[1, 1] > 1
+            env._batch.d.qpos[1:2].assign(np.full((1, 21), np.nan, np.float32))
+        rows = np.stack([plans[i][min(env.tick[i], last - 1)] for i in range(3)])
         packets, faults = env.step(rows)
-        assert list(faults) == ([1] if step == 20 else [])
+        assert list(faults) == ([1] if step == 80 else [])
         for i, packet in packets.items():
-            seen[i].append(vector(packet))
-        if step == 23:
-            seen[1] = [vector(env.reset({1: jobs[1]})[1])]
-        for i in np.flatnonzero(env.active & (env.tick == 96)).tolist():
+            seen[i].append(_signals(packet))
+        if step == 81:
+            seen[1] = [_signals(env.reset({1: jobs[1]})[1])]
+        for i in np.flatnonzero(env.active & (env.tick == last)).tolist():
             packets, soil, row = alone[i]
             np.testing.assert_array_equal(seen[i], packets)
             assert _soil(env.terrain, i) == soil and env.finish(i) == row
