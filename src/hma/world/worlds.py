@@ -260,7 +260,10 @@ class Worlds:
         return faults
 
     def packets(self):
-        """Return the packets of the last received decision once, keyed by world."""
+        """Return the packets of the last received decision once, keyed by world.
+
+        A world that was reset since then still has the last packet of the attempt before.
+        """
         if self._due is None:
             raise RuntimeError("Receive a decision first")
         due, self._due = self._due, None
@@ -289,9 +292,10 @@ class Worlds:
         self._worlds[world].save_inputs(path)
 
     def close(self, *, reason=None):
-        """End every attempt and drop a decision in flight."""
+        """End every attempt. A decision in flight is waited for and dropped."""
         if self._sent is not None:
             self._sent = None
             self._parked[:] = False
+            self._shared(self._batch.collect)
         self._due = None
         self.stop(*range(self.count), reason=reason)

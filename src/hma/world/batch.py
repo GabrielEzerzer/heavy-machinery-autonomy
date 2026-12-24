@@ -109,6 +109,7 @@ class Batch:
             self._report = wp.empty(count, dtype=Report)
             self._commands = self._end = self._copied = None
             self._host, self._wanted, self.soil = {}, (), {}
+            self._running = False
             self.reset()
 
     def reset(self, mask=None):
@@ -137,6 +138,11 @@ class Batch:
                 self.monitor.reset(self.d, self._samples, self._power, key)
             self._gather()
             self.report = self._report.numpy()
+
+    def __del__(self):
+        """Let a block in flight end before the memory it writes to is freed."""
+        if getattr(self, "_running", False):
+            wp.synchronize_event(self._copied)
 
     def record_cuts(self, enabled):
         if enabled != (self.terrain.tool.cut_kg is not None):
@@ -286,10 +292,12 @@ class Batch:
                     self._host[name] = wp.empty_like(source, device="cpu", pinned=True)
                 wp.copy(self._host[name], source)
             self._copied = wp.record_event()
+            self._running = True
 
     def collect(self):
         """Wait for the launched block alone and return each world's report."""
         wp.synchronize_event(self._copied)
+        self._running = False
         self.report = self._host["report"].numpy().copy()
         self.soil = {name: self._host[name].numpy().copy() for name in self._wanted}
         return self.report

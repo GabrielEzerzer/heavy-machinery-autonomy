@@ -357,6 +357,13 @@ def test_a_decision_in_flight_refuses_everything_that_would_read_past_it(build, 
     env.close()
     assert not env.active.any()
     assert list(env.reset({1: JOBS[1]})) == [1] and env._batch.resets[-1] == [0, 1]
+    env.send(_targets(2, 1))
+    env._batch.running = None
+    with pytest.raises(TypeError):
+        env.close()
+    assert not env.active.any()
+    env.close()
+    assert list(env.reset({0: JOBS[0]})) == [0]
 
 
 def _soil(terrain, i):
