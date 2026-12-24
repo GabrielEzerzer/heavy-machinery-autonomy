@@ -100,7 +100,7 @@ def build(monkeypatch):
             **dict(dx=0.1, hz=256, ideal=False, material="sand", count=count, model=model),
             **dict(camera=False, depth=False, colour=True, soil=SAND, _signature="fake"),
             **dict(_active=False, _camera=None, _jobs=(), _engine=(batch := Batch(model, count))),
-            **dict(_terrain=batch.terrain, **settings),
+            **dict(_terrain=batch.terrain, **dict(settings, device="cpu")),
         )
 
     monkeypatch.setattr(worlds, "Trials", trials)
