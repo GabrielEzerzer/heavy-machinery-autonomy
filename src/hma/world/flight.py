@@ -1,7 +1,8 @@
 """Packet positions track mass centres. Impacts land in slot order on the post-cut bed.
 Side spills can draw the work missing from a level fill from the bucket. Later landings can do so
-only close to the outlet they left, while still travelling with the bucket, and together for a small
-part of its kinetic energy per step. The reach and the share are assumptions.
+only close to the outlet they left, while moving within 90 degrees of the lip's direction, and
+together for a small part of the bucket's kinetic energy per step. The reach and the share are
+assumptions.
 """
 
 import math
