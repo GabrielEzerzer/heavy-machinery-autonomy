@@ -173,7 +173,6 @@ class Cycle(gym.Env):
             command = self.driver.move(action)
             self.packet(command)
             start = monotonic()
-            self.driver.view = self.driver.memory.terrain()
             self.driver.update_evidence()
             self.obs = self.driver.observe()
             self.map_s += monotonic() - start

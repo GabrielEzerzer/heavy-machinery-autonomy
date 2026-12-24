@@ -29,7 +29,7 @@ from hma.local_cycle.driver import (
 from hma.local_cycle.environment import Cycle
 from hma.machine.kinematics import forward_kinematics
 from hma.world.dig import FPS
-from hma.world.memory import CELL, CURRENT, DISTURBED, HALF, UNKNOWN
+from hma.world.memory import CELL, CONFIRM, CURRENT, DISTURBED, HALF, UNKNOWN, Memory
 from hma.world.scenario import Scenario
 
 pytestmark = pytest.mark.train_extra
@@ -223,6 +223,77 @@ def test_same_observed_height_different_target_and_unobserved_ground():
     view["seen_s"][:] = np.nan
     assert not obs()[:, :, :5].any()
     assert np.isfinite(obs()).all()
+
+
+def test_margin_and_policy_grid_read_live_memory_without_a_whole_map(monkeypatch):
+    patch, zone = task(Scenario(19).specification(), "normal")
+    idx = grids(patch, zone)
+    memory = Memory()
+    border, ring = np.zeros((2, 400, 400), bool)
+    border[200:206, 200:206] = ring[100] = True
+    memory._z[:, 0], memory._var[:, 0], memory._seen[:, 0] = 0.026, 0.02**2, CONFIRM
+    memory._time[:, 0] = np.where(border.ravel(), 12.3125, 13.75)
+    initial = memory.terrain()
+    whole, live = [MarginReference(initial, border, ring, 14, 0.05) for _ in range(2)]
+    floors = [np.where(border, np.nan, -0.024) for _ in range(2)]
+    for seen, height in ((14.25, 0.046), (14.625, 0.026)):
+        memory._time[:, 0], memory._z[:, 0] = seen, height
+        now, view = seen + 0.125, memory.terrain()
+        with monkeypatch.context() as patched:
+            patched.setattr(memory, "terrain", None)
+            acquired = live.observe(memory, floors[1], now, 1, False)
+            grid = surfaces(idx, initial, memory, patch.depth_m, now)
+        assert acquired == whole.observe(view, floors[0], now, 1, False)
+        assert floors[0].tobytes() == floors[1].tobytes()
+        assert grid.tobytes() == surfaces(idx, initial, view, patch.depth_m, now).tobytes()
+    assert len(acquired) == 36
+    assert np.allclose(floors[1][border], 0.046 - 0.05)
+
+
+def test_whole_maps_serve_only_evidence_and_the_arrival_map_is_held(monkeypatch):
+    built, used = [], []
+    chain = SimpleNamespace(
+        contact=None, arrival=None, release=None, excavation=None, fault=None,
+        inspect=lambda **_: None,
+    )
+    driver = SimpleNamespace(
+        memory=SimpleNamespace(lift_m=0.0, terrain=lambda: built.append(object()) or built[-1]),
+        tool=SimpleNamespace(points=np.ones((1, 3)), pitch=0.0),
+        onboard=SimpleNamespace(_history=[(None, np.zeros(4), np.eye(3), False)]),
+        margin=SimpleNamespace(observe=lambda *_: []), transfer=chain, samples=(),
+        area=np.zeros((400, 400), bool), before=None, floor=None,
+        patch=SimpleNamespace(outside_m=0),
+        bite=None, zone=None, empty_source=None, empty_destination=None, blocked=None,
+        last_low=0, last_cut_s=None, pre=None, pre_s=None, log=[],
+    )
+
+    def measure(patch, before, view, *_):
+        used.append(view)
+        return dict(status="measurable")
+
+    monkeypatch.setattr("hma.local_cycle.driver.weigh", lambda *_: None)
+    monkeypatch.setattr("hma.local_cycle.driver.measure", measure)
+    monkeypatch.setattr(
+        "hma.local_cycle.driver.deposit", lambda zone, pre, view, *_: used.append((pre, view))
+    )
+
+    def step(tick, event=None):
+        built.clear()
+        used.clear()
+        chain.observe = lambda sample: event and setattr(chain, event, sample)
+        driver.tick = tick
+        Driver.update_evidence(driver)
+        return len(built)
+
+    assert step(480) == 0
+    assert step(512, "contact") == 1 and used == built * 2
+    assert step(513) == 0
+    assert step(516, "arrival") == 1 and not used
+    (arrived,) = built
+    assert driver.pre is arrived
+    assert step(520) == 0
+    assert step(521, "release") == 0
+    assert step(524) == 1 and used == [(arrived, built[0])]
 
 
 @pytest.mark.parametrize("width", [1, 2, 16, 32])

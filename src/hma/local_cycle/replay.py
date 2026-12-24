@@ -56,7 +56,6 @@ def replay(path, seconds, mode):
         if tick == CALIBRATION:
             driver.begin(Patch(**report["patch"]), Receiver(**report["zone"]), empty)
         elif tick > CALIBRATION:
-            driver.view = driver.memory.terrain()
             driver.update_evidence()
     result = driver.transfer.result(driver.blocked)
     if mode == "full":
