@@ -115,6 +115,23 @@ def test_a_sinking_machine_does_not_raise_undisturbed_ground():
     assert np.nanmax(np.abs(delta)) < 0.002
 
 
+def test_sampled_cells_are_the_same_cells_of_the_whole_map():
+    memory, rng = Memory(), np.random.default_rng(1)
+    shape = memory._z.shape
+    memory._z = np.where(rng.random(shape) < 0.5, np.nan, rng.normal(size=shape))
+    memory._var, memory._bias, memory._time = rng.random((3, *shape))
+    memory._seen, memory._withdrawn = rng.integers(5, size=shape), rng.random(shape) < 0.5
+    index = tuple(rng.integers(-400, 400, (2, 20, 30)))
+    part, view = memory.sample(index), memory.terrain()
+    assert set(np.unique(part["state"])) == {UNKNOWN, CURRENT, DISTURBED}
+    assert list(part) == list(view)
+    for key, whole in view.items():
+        assert part[key].dtype == whole.dtype and part[key].shape == (20, 30)
+        assert part[key].tobytes() == whole[index].tobytes()
+    with pytest.raises(IndexError):
+        memory.sample((np.array([0]), np.array([400])))
+
+
 def packet(tick, *, taken=None, swing=0.0, **changes):
     time_s = max(tick - 1, 0) / 32
     taken = max(tick - 2, 0) // 2 * 2 / 32 if taken is None else taken
