@@ -167,7 +167,8 @@ def test_a_camera_needs_something_to_deliver(view):
 @pytest.mark.parametrize("colour", [True, False])
 def test_cuda_worlds_draw_the_images_of_single_trials(colour):
     jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 83)]
-    plans = [job.commands(challenge=True)[235:283] for job in jobs]
+    plans = [np.concatenate([(r := job.commands())[:235:6], r[235:345:2]]) for job in jobs]
+    last = len(plans[0])
     view = dict(dx=0.1, camera=True, depth=True, colour=colour)
     alone = []
     for job, plan in zip(jobs, plans, strict=True):
@@ -180,17 +181,21 @@ def test_cuda_worlds_draw_the_images_of_single_trials(colour):
     env.step(np.stack([plan[0] for plan in plans]))
     for i, packet in env.reset(dict(enumerate(jobs))).items():
         seen[i].append(packet)
-    for step in range(63):
-        if step == 10:
+    for step in range(83 + last):
+        if step == 69:
+            assert env.terrain.tool.airborne.numpy()[2] > 0
+            seen[2] = [env.reset({2: jobs[2]})[2]]
+        if step == 80:
+            assert env.terrain.tool.inventory.numpy()[1, 1] > 1
             env._batch.d.qpos[1:2].assign(np.full((1, 21), np.nan, np.float32))
-        rows = np.stack([plans[i][min(env.tick[i], 47)] for i in range(3)])
+        rows = np.stack([plans[i][min(env.tick[i], last - 1)] for i in range(3)])
         packets, faults = env.step(rows)
-        assert list(faults) == ([1] if step == 10 else [])
+        assert list(faults) == ([1] if step == 80 else [])
         for i, packet in packets.items():
             seen[i].append(packet)
-        if step == 14:
+        if step == 82:
             seen[1] = [env.reset({1: jobs[1]})[1]]
-        for i in np.flatnonzero(env.active & (env.tick == 48)).tolist():
+        for i in np.flatnonzero(env.active & (env.tick == last)).tolist():
             _same(seen[i], alone[i])
             env.finish(i)
             seen[i] = None
