@@ -23,6 +23,7 @@ _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _CHUNK = 256
 _GROUP = 32
 _GROUPS = _CHUNK // _GROUP
+_SPAN = 128
 
 
 @wp.struct
@@ -50,7 +51,7 @@ class _Bed:
     chunk_stored: wp.array2d(dtype=int)
     near: wp.array2d(dtype=int)
     chunks: wp.array3d(dtype=int)
-    chunk_count: wp.array2d(dtype=int)
+    chunk_count: wp.array3d(dtype=int)
 
 
 @wp.struct
@@ -268,14 +269,15 @@ def _near(
 
 @wp.kernel
 def _select(bed: _Bed):
-    w, g = wp.tid()
+    w, g, span = wp.tid()
+    first = span * _SPAN
     count = wp.int32(0)
     if bed.active[w] != 0:
-        for c in range(bed.near.shape[1]):
+        for c in range(first, wp.min(first + _SPAN, bed.near.shape[1])):
             if (bed.near[w, c] >> g) & 1 != 0:
-                bed.chunks[w, g, count] = c
+                bed.chunks[w, g, first + count] = c
                 count += 1
-    bed.chunk_count[w, g] = count
+    bed.chunk_count[w, g, span] = count
 
 
 @wp.func
@@ -479,26 +481,27 @@ def _contact(
     total = wp.spatial_vector()
     resistance = wp.spatial_vector()
     for g in range(first // _GROUP, (first + lanes - 1) // _GROUP + 1):
-        for c in range(bed.chunk_count[w, g]):
-            base = bed.chunks[w, g, c] * _CHUNK
-            start = wp.max(first, g * _GROUP)
-            stop = wp.min(wp.min(first + lanes, (g + 1) * _GROUP), points.shape[0] - base)
-            for lane in range(start, stop):
-                if active == 2:
-                    stored[w, base + lane] = 0.0
-                    continue
-                out = _react(height, bed, m, points, areas, dx, dt, stored, w, base + lane)
-                moved |= out.moved
-                kept |= out.stored
-                if lanes == 1:
-                    total += out.force
-                    resistance += out.relief
-                    resistance += out.sweep
-                else:
-                    partial[w, lane] += out.force
-                    if out.moved != 0:
-                        bed.resistance[w, lane] += out.relief
-                        bed.resistance[w, lane] += out.sweep
+        for span in range(bed.chunk_count.shape[2]):
+            for c in range(bed.chunk_count[w, g, span]):
+                base = bed.chunks[w, g, span * _SPAN + c] * _CHUNK
+                start = wp.max(first, g * _GROUP)
+                stop = wp.min(wp.min(first + lanes, (g + 1) * _GROUP), points.shape[0] - base)
+                for lane in range(start, stop):
+                    if active == 2:
+                        stored[w, base + lane] = 0.0
+                        continue
+                    out = _react(height, bed, m, points, areas, dx, dt, stored, w, base + lane)
+                    moved |= out.moved
+                    kept |= out.stored
+                    if lanes == 1:
+                        total += out.force
+                        resistance += out.relief
+                        resistance += out.sweep
+                    else:
+                        partial[w, lane] += out.force
+                        if out.moved != 0:
+                            bed.resistance[w, lane] += out.relief
+                            bed.resistance[w, lane] += out.sweep
     if moved != 0:
         bed.moved[w] = 1
     if kept != 0:
@@ -687,7 +690,9 @@ class Shell:
         bed.chunk_stored = wp.zeros((count, len(cuts)), dtype=int, device=device)
         bed.near = wp.zeros((count, len(whole)), dtype=int, device=device)
         bed.chunks = wp.zeros((count, _GROUPS, len(whole)), dtype=int, device=device)
-        bed.chunk_count = wp.zeros((count, _GROUPS), dtype=int, device=device)
+        bed.chunk_count = wp.zeros(
+            (count, _GROUPS, -(-len(whole) // _SPAN)), dtype=int, device=device
+        )
 
     def apply(self, height, compaction, pose, velocity, wrench):
         device = self.partial.device
