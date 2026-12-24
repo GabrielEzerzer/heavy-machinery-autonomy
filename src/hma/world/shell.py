@@ -21,6 +21,8 @@ _UNITS = 2.0**23
 _FLUX = 2.0**36
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _CHUNK = 256
+_GROUP = 32
+_GROUPS = _CHUNK // _GROUP
 
 
 @wp.struct
@@ -47,8 +49,8 @@ class _Bed:
     top: wp.array3d(dtype=float)
     chunk_stored: wp.array2d(dtype=int)
     near: wp.array2d(dtype=int)
-    chunks: wp.array2d(dtype=int)
-    chunk_count: wp.array(dtype=int)
+    chunks: wp.array3d(dtype=int)
+    chunk_count: wp.array2d(dtype=int)
 
 
 @wp.struct
@@ -196,32 +198,84 @@ def _tops(
     bed.top[w, u, v] = top
 
 
+@wp.func
+def _buried(
+    height: wp.array3d(dtype=float),
+    bucket: wp.transform,
+    twist: wp.spatial_vector,
+    centre: wp.vec3,
+    half: wp.vec3,
+    dx: float,
+    dt: float,
+    w: int,
+):
+    """Whether soil under any sample of a group could rise above the group's lowest point."""
+    n = height.shape[1]
+    turn = wp.quat_to_matrix(wp.transform_get_rotation(bucket))
+    reach = wp.vec3(
+        wp.dot(wp.abs(turn[0]), half), wp.dot(wp.abs(turn[1]), half), wp.dot(wp.abs(turn[2]), half)
+    )
+    r = turn @ centre
+    p = wp.transform_get_translation(bucket) + r
+    floor = wp.max(-_DEPTH, p[2] - reach[2] - 1.0e-5)
+    spin = wp.spatial_top(twist)
+    speed = wp.spatial_bottom(twist) + wp.cross(spin, r)
+    spread = wp.length(spin) * wp.length(reach)
+    cover = 0.5 * (1.0 + wp.max(1.0, 2.0 * _YIELD_DEPTH / dx)) + 0.01
+    x = p[0] / dx + 0.5 * float(n - 1)
+    y = p[1] / dx + 0.5 * float(n - 1)
+    dr = (reach[0] + wp.min(dx, dt * (wp.abs(speed[0]) + spread))) / dx
+    dc = (reach[1] + wp.min(dx, dt * (wp.abs(speed[1]) + spread))) / dx
+    edge = float(n - 1)
+    top, bottom = wp.clamp(x - dr, 0.0, edge) - cover, wp.clamp(x + dr, 0.0, edge) + cover
+    left, right = wp.clamp(y - dc, 0.0, edge) - cover, wp.clamp(y + dc, 0.0, edge) + cover
+    for row in range(wp.max(0, int(wp.ceil(top))), wp.min(n - 1, int(wp.floor(bottom))) + 1):
+        for col in range(wp.max(0, int(wp.ceil(left))), wp.min(n - 1, int(wp.floor(right))) + 1):
+            if height[w, row, col] > floor:
+                return True
+    return False
+
+
 @wp.kernel
 def _near(
+    height: wp.array3d(dtype=float),
     pose: wp.array2d(dtype=wp.transform),
+    velocity: wp.array2d(dtype=wp.spatial_vector),
     lo: wp.array(dtype=wp.vec3),
     hi: wp.array(dtype=wp.vec3),
+    centre: wp.array(dtype=wp.vec3),
+    half: wp.array(dtype=wp.vec3),
+    dx: float,
+    dt: float,
     bed: _Bed,
 ):
+    """Mark, bit by bit, the groups of a chunk that may touch soil or still hold energy."""
     w, c = wp.tid()
     active = bed.active[w]
     if active == 0:
         return
+    near = wp.int32(0)
     low = active == 1 and _box_min_z(pose[w, 1], lo[c], hi[c]) - 1.0e-5 < bed.upper[w]
-    bed.near[w, c] = 1 if low or bed.chunk_stored[w, c] != 0 else 0
-    bed.chunk_stored[w, c] = 0
+    for g in range(wp.min(_GROUPS, centre.shape[0] - c * _GROUPS)):
+        k = c * _GROUPS + g
+        if bed.chunk_stored[w, k] != 0:
+            bed.chunk_stored[w, k] = 0
+            near |= 1 << g
+        elif low and _buried(height, pose[w, 1], velocity[w, 1], centre[k], half[k], dx, dt, w):
+            near |= 1 << g
+    bed.near[w, c] = near
 
 
 @wp.kernel
 def _select(bed: _Bed):
-    w = wp.tid()
+    w, g = wp.tid()
     count = wp.int32(0)
     if bed.active[w] != 0:
         for c in range(bed.near.shape[1]):
-            if bed.near[w, c] != 0:
-                bed.chunks[w, count] = c
+            if (bed.near[w, c] >> g) & 1 != 0:
+                bed.chunks[w, g, count] = c
                 count += 1
-    bed.chunk_count[w] = count
+    bed.chunk_count[w, g] = count
 
 
 @wp.func
@@ -323,7 +377,7 @@ def _react(
     new_stored = wp.clamp(energy - work, 0.0, capacity)
     if new_stored != 0.0:
         stored[w, k] = new_stored
-        bed.chunk_stored[w, k // _CHUNK] = 1
+        bed.chunk_stored[w, k // _GROUP] = 1
         out.stored = 1
     breakout = wp.max(0.0, area[2]) * bed.cohesion
     breakout += down * bed.adhesion
@@ -424,24 +478,27 @@ def _contact(
     kept = wp.int32(0)
     total = wp.spatial_vector()
     resistance = wp.spatial_vector()
-    for c in range(bed.chunk_count[w]):
-        base = bed.chunks[w, c] * _CHUNK
-        for lane in range(first, wp.min(first + lanes, points.shape[0] - base)):
-            if active == 2:
-                stored[w, base + lane] = 0.0
-                continue
-            out = _react(height, bed, m, points, areas, dx, dt, stored, w, base + lane)
-            moved |= out.moved
-            kept |= out.stored
-            if lanes == 1:
-                total += out.force
-                resistance += out.relief
-                resistance += out.sweep
-            else:
-                partial[w, lane] += out.force
-                if out.moved != 0:
-                    bed.resistance[w, lane] += out.relief
-                    bed.resistance[w, lane] += out.sweep
+    for g in range(first // _GROUP, (first + lanes - 1) // _GROUP + 1):
+        for c in range(bed.chunk_count[w, g]):
+            base = bed.chunks[w, g, c] * _CHUNK
+            start = wp.max(first, g * _GROUP)
+            stop = wp.min(wp.min(first + lanes, (g + 1) * _GROUP), points.shape[0] - base)
+            for lane in range(start, stop):
+                if active == 2:
+                    stored[w, base + lane] = 0.0
+                    continue
+                out = _react(height, bed, m, points, areas, dx, dt, stored, w, base + lane)
+                moved |= out.moved
+                kept |= out.stored
+                if lanes == 1:
+                    total += out.force
+                    resistance += out.relief
+                    resistance += out.sweep
+                else:
+                    partial[w, lane] += out.force
+                    if out.moved != 0:
+                        bed.resistance[w, lane] += out.relief
+                        bed.resistance[w, lane] += out.sweep
     if moved != 0:
         bed.moved[w] = 1
     if kept != 0:
@@ -576,7 +633,7 @@ def _reset(
 ):
     w, c = wp.tid()
     count = wp.int32(0)
-    for k in range(c * _CHUNK, wp.min((c + 1) * _CHUNK, stored.shape[1])):
+    for k in range(c * _GROUP, wp.min((c + 1) * _GROUP, stored.shape[1])):
         if mask[w]:
             stored[w, k] = 0.0
         elif stored[w, k] != 0.0:
@@ -593,10 +650,14 @@ class Shell:
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
         self.partial = wp.empty((count, _CHUNK), dtype=wp.spatial_vector, device=device)
         self.stored = wp.zeros((count, len(points)), dtype=float, device=device)
-        cuts = np.arange(0, len(points), _CHUNK)
-        lo, hi = np.minimum.reduceat(points, cuts), np.maximum.reduceat(points, cuts)
-        lo[0], hi[0] = np.minimum(lo[0], 0.0), np.maximum(hi[0], 0.0)
+        cuts = np.arange(0, len(points), _GROUP)
+        low, high = np.minimum.reduceat(points, cuts), np.maximum.reduceat(points, cuts)
+        low[0], high[0] = np.minimum(low[0], 0.0), np.maximum(high[0], 0.0)
+        whole = np.arange(0, len(cuts), _GROUPS)
+        lo, hi = np.minimum.reduceat(low, whole), np.maximum.reduceat(high, whole)
         self._boxes = [wp.array(a, dtype=wp.vec3, device=device) for a in (lo, hi)]
+        groups = 0.5 * (low + high), 0.5 * (high - low)
+        self._groups = [wp.array(a, dtype=wp.vec3, device=device) for a in groups]
         self._lo, self._hi = wp.vec3(*lo.min(axis=0)), wp.vec3(*hi.max(axis=0))
         self.dx, self.dt = dx, dt
         reach = np.linalg.norm(points, axis=1).max() + _RUNOUT + 0.25 * _WIDTH + _YIELD_DEPTH
@@ -624,9 +685,9 @@ class Shell:
         bed.cover = int(np.ceil(max(1.0, 2.0 * _YIELD_DEPTH / dx) / 2))
         bed.top = wp.zeros(shape, dtype=float, device=device)
         bed.chunk_stored = wp.zeros((count, len(cuts)), dtype=int, device=device)
-        bed.near = wp.zeros((count, len(cuts)), dtype=int, device=device)
-        bed.chunks = wp.zeros((count, len(cuts)), dtype=int, device=device)
-        bed.chunk_count = wp.zeros(count, dtype=int, device=device)
+        bed.near = wp.zeros((count, len(whole)), dtype=int, device=device)
+        bed.chunks = wp.zeros((count, _GROUPS, len(whole)), dtype=int, device=device)
+        bed.chunk_count = wp.zeros((count, _GROUPS), dtype=int, device=device)
 
     def apply(self, height, compaction, pose, velocity, wrench):
         device = self.partial.device
@@ -636,8 +697,9 @@ class Shell:
         wp.launch(_upper, self.partial.shape, [height, pose, self.dx, bed], device=device)
         wp.launch(_classify, count, [pose, self._lo, self._hi, bed], device=device)
         wp.launch(_tops, bed.top.shape, [height, pose, self.dx, bed], device=device)
-        wp.launch(_near, bed.near.shape, [pose, *self._boxes, bed], device=device)
-        wp.launch(_select, count, [bed], device=device)
+        boxes = [*self._boxes, *self._groups, self.dx, self.dt, bed]
+        wp.launch(_near, bed.near.shape, [height, pose, velocity, *boxes], device=device)
+        wp.launch(_select, bed.chunk_count.shape, [bed], device=device)
         args = [height, bed, pose, velocity, self.points, self.areas, self.dx, self.dt]
         lanes = 1 if device.is_cuda else _CHUNK
         args += [self.stored, self.partial, lanes]
