@@ -1,6 +1,7 @@
 """Packet positions track mass centres. Impacts land in slot order on the post-cut bed.
 Side spills can draw the work missing from a level fill from the bucket. Later landings can do so
-only beside the cheek that pushed them out and for a small part of the bucket's kinetic energy.
+only close to the outlet they left, while still travelling with the bucket, and together for a small
+part of its kinetic energy per step. The reach and the share are assumptions.
 """
 
 import math
@@ -15,6 +16,7 @@ F = wp.float64
 _G = wp.constant(F(9.81))
 _TIE = 2e-6
 _PUSH = wp.constant(F(0.02 * 0.5 * FRONT["bucket"]))
+_REACH = wp.constant(F(0.015))
 STREAMS = 10
 
 
@@ -25,6 +27,7 @@ class Launch:
     angular: wp.vec3d
     spill_end: int
     spill_work: F
+    late_work: F
     cutter: wp.vec3d
     side: wp.vec3d
     speed: wp.vec3d
@@ -167,12 +170,12 @@ def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
 
 
 @wp.func
-def _pushed(launch: Launch, lane: int, point: wp.vec3d, cost: F, reach: F):
-    if lane > 1 or wp.length_sq(launch.side) == F(0.0):
+def _pushed(launch: Launch, lane: int, point: wp.vec3d, velocity: wp.vec3d, cost: F):
+    if lane > 1 or wp.dot(launch.speed, velocity) <= F(0.0):
         return False
     release = launch.cutter + F(2 * lane - 1) * launch.side
     limit = _PUSH * wp.length_sq(launch.speed)
-    return wp.length(point - release) <= reach and launch.spill_work + cost <= limit
+    return wp.length(point - release) <= _REACH and launch.late_work + cost <= limit
 
 
 @wp.func
@@ -259,10 +262,11 @@ def _deposit(
                     point = wp.vec3d(
                         state.particles[w, k, 0], state.particles[w, k, 1], state.particles[w, k, 2]
                     )
-                    reach = F(margin) * dx
-                    if not _pushed(state.launch[w], k % STREAMS, point, cost, reach):
+                    speed = state.velocity[w, k]
+                    if not _pushed(state.launch[w], k % STREAMS, point, speed, cost):
                         state.error[w] = 4
                         return
+                    state.launch[w].late_work += cost
                     state.launch[w].spill_work += cost
                 spread = F(0.0)
                 if shortfall < F(0.0):
