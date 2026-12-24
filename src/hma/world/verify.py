@@ -98,8 +98,9 @@ def _lips(w):
 def _follow(path, lip, lag, picked):
     """Extend the lip path and return the stretches that can supply no more pickup.
 
-    A pickup clears everything crossed before its frame. The cutter drops a pending cut once the
-    lip stops moving forward or has moved on by a cell.
+    A pickup clears everything crossed before its frame. The cutter keeps a pending cut through a
+    stop or a small reversal. This check is stricter on purpose and drops the claim once the lip
+    stops moving forward, so a parked or lifted lip cannot use an old crossing.
     """
     path.append(lip)
     (a, p, *_), (b, q, *_), (c, *_) = path[-3:] if len(path) > 2 else [path[-1]] * 3
