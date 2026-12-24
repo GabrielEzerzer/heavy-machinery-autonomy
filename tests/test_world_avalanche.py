@@ -166,6 +166,49 @@ def test_masked_reset_preserves_neighbour_phase_and_full_reset_repeats(device):
     np.testing.assert_array_equal(bed.advance(1)[1], first[1])
 
 
+@pytest.mark.parametrize("mask", [None, [True, False]])
+def test_reset_forgets_the_bucket_of_an_interrupted_pass(device, monkeypatch, mask):
+    from hma.world import avalanche
+
+    launch = wp.launch
+
+    def interrupted(kernel, *args, **kwargs):
+        if kernel in (avalanche._relax_cpu, avalanche._relax_cuda):
+            raise KeyboardInterrupt
+        return launch(kernel, *args, **kwargs)
+
+    h = np.zeros((2, 200, 200), dtype=np.float32)
+    h[:, :100] = 0.2
+    used, fresh = Bed(device, h), Bed(device, h)
+    points = wp.zeros(1, dtype=wp.vec3, device=device)
+
+    def sweep(bed, z, steps):
+        pose = np.zeros((2, 2, 7), dtype=np.float32)
+        pose[:, :, 6] = 1
+        pose[:, 1, 2] = z
+        tool = wp.array(pose, dtype=wp.transform, device=device)
+        for _ in range(steps):
+            bed.flow.apply(bed.h, bed.c, tool, points)
+
+    period = used.flow.period
+    for bed in (used, fresh):
+        bed.h.assign(h)
+        bed.flow.reset()
+    sweep(used, -1.4, period - 1)
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(wp, "launch", interrupted)
+        sweep(used, -1.4, 1)
+    assert np.isfinite(used.flow.ceiling.numpy()).any(axis=(1, 2)).all()
+    used.flow.reset(None if mask is None else np.array(mask))
+    used.h.assign(h)
+    for z in (3, -1.1):
+        for bed in (used, fresh):
+            sweep(bed, z, period)
+    assert np.isfinite(fresh.flow.ceiling.numpy()).any(axis=(1, 2)).all()
+    for a, b in ((used.flow.ceiling, fresh.flow.ceiling), (used.h, fresh.h), (used.c, fresh.c)):
+        assert a.numpy()[0].tobytes() == b.numpy()[0].tobytes()
+
+
 @pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
 def test_cuda_graph_matches_cpu_on_full_grid():
     h = np.zeros((2, 400, 400), dtype=np.float32)
