@@ -10,9 +10,11 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import warp as wp
 
 import hma.world.verify as checks
 from hma.world.articulation import sync
+from hma.world.cutting import Cutting
 from hma.world.dig import FPS, Dig, schedule
 from hma.world.drive import RADIUS
 from hma.world.material import SOILS
@@ -583,3 +585,91 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
         assert checks._cut_source(w, tip) == pytest.approx((0, pickup))
         w._cut_cells += 80
         assert checks._cut_source(w, tip)[1] == 0
+
+
+def _shaved_wall():
+    """Cut a trench whose edge splits a row of cells, then shave the part still standing."""
+    dx, n, hz = 0.025, 48, 256
+    tool = Cutting(1, dx, 1 / hz, "cpu")
+    tool.record_cuts(True)
+    height = wp.zeros((1, n, n), dtype=float, device="cpu")
+    compaction = wp.zeros_like(height)
+    pose = wp.zeros((1, 2), dtype=wp.transform, device="cpu")
+    velocity = wp.zeros((1, 2), dtype=wp.spatial_vector, device="cpu")
+    wrench = wp.zeros_like(velocity)
+    pitch = np.radians(215)
+    pose.numpy()[0, 1, 3:] = [0, np.sin(pitch / 2), 0, np.cos(pitch / 2)]
+    ends, steps = [], []
+
+    def place(x, y, z, speed=0):
+        pose.numpy()[0, 1, :3] = [x - 1.23 * np.sin(pitch), y, z - 1.23 * np.cos(pitch)]
+        velocity.numpy()[0, 1, 3] = speed
+        tool.apply(height, compaction, pose, velocity, wrench)
+
+    def keep(x, y, z):
+        ends.append((np.array([x, y, z]), np.array([0.0, 1.0, 0.0])))
+        cut = tool.take_cuts()[0].reshape(-1, 800)[:n, :n].ravel()
+        steps.append((height.numpy()[0].ravel().copy(), cut))
+
+    for y, z in ((0.0078, -0.15), (0.0, -0.02)):
+        for level in (0.3, z):
+            place(0.25, y, level)
+            keep(0.25, y, level)
+        for frame in range(12):
+            for step in range(1, 9):
+                x = 0.25 - (8 * frame + step) / hz
+                place(x, y, z, -1)
+            keep(x, y, z)
+        place(x, y, 0.3)
+        keep(x, y, 0.3)
+    cuts = [np.flatnonzero(cut) for _, cut in steps]
+    w = SimpleNamespace(
+        job=None,
+        soil=_SAND,
+        _dx=dx,
+        height=np.zeros((n, n)),
+        _offsets=np.arange(len(steps) + 1) * n * n,
+        _cells=np.tile(np.arange(n * n), len(steps)),
+        _values=np.concatenate([np.column_stack((h, 0 * h)) for h, _ in steps]),
+        _cut_offsets=np.r_[0, np.cumsum([len(c) for c in cuts])],
+        _cut_cells=np.concatenate(cuts),
+        _cut_kg=np.concatenate([cut[c] for (_, cut), c in zip(steps, cuts, strict=True)]),
+    )
+    shaved = [i for i in range(len(steps) // 2, len(steps)) if len(cuts[i])]
+    means = [steps[i - 1][0][cuts[i]].max() for i in shaved]
+    return w, ends, shaved, means
+
+
+def test_cut_above_cell_mean_needs_standing_soil_under_the_lip():
+    w, ends, shaved, means = _shaved_wall()
+    assert len(shaved) > 5 and max(means) < -0.02 - 0.05
+    assert all(checks._standing_cuts(w, ends))
+
+    def supplied(offset):
+        lips = [(e + offset, s) if i in shaved else (e, s) for i, (e, s) in enumerate(ends)]
+        result = list(checks._standing_cuts(w, lips))
+        return [result[i] for i in shaved]
+
+    assert not any(supplied([0, 0, 0.05]))
+    assert not any(supplied([0, 0.0078, 0]))
+    first, last = w._cut_offsets[[shaved[0], shaved[-1] + 1]]
+    edge, kg = w._cut_cells[first:last].copy(), w._cut_kg.copy()
+    claims = []
+    for i in shaved[1:]:
+        start, end = w._cut_offsets[i : i + 2]
+        w._cut_cells[start] = w._cut_cells[start - 1]
+        w._cut_kg[start:end] = 0
+        w._cut_kg[start] = 0.001 * _SAND.density * w._dx**2
+        lips = [*ends[:i], (ends[i][0] + [0, 0, 0.2], ends[i][1])]
+        claims.append(list(checks._standing_cuts(w, lips))[-1])
+        w._cut_cells[first:last], w._cut_kg[:] = edge, kg
+    assert not any(claims)
+    w._cut_kg[first:last] *= 2
+    assert not any(supplied([0, 0, 0]))
+    w._cut_cells[first:last] = edge + 8
+    w._cut_kg[:] = kg
+    w._cut_kg[:first][np.isin(w._cut_cells[:first], edge + 8)] *= 0.5
+    w._cut_kg[first:last] = 0.003 * _SAND.density * w._dx**2 / 16
+    assert not any(supplied([0, 0, -0.07]))
+    w._cut_offsets = None
+    assert not checks._supplied(enumerate(checks._standing_cuts(w, ends)), shaved[0])
