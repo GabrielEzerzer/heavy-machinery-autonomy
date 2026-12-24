@@ -521,6 +521,10 @@ def _cut(
         state.error[w] = 1
         return
     path = paths[w]
+    tip_speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), edge - origin)
+    state.launch[w].cutter = wp.vec3d(path.cutter)
+    state.launch[w].side = wp.vec3d(0.485 * span)
+    state.launch[w].speed = wp.vec3d(tip_speed)
     centre = path.centre
     outlet = wp.transform_vector(bucket, _TIP - _CENTRE)
     opening = edge

@@ -185,6 +185,59 @@ def test_immediate_spill_onto_a_high_bank_charges_the_moving_bucket(device):
     assert bed.tool._flight.required_work.numpy()[0] < 1e-6
 
 
+def pressed(device, bed, packets, *, lane=0, cheek=(0, 0, 0), speed=0.2):
+    """Land side spill launched on earlier steps while the cutter's outlets sit `cheek` away."""
+    from hma.world import flight
+
+    state = flight.allocate(1, 1 / 256, device)
+    x, y, z, mass = np.array(packets, dtype=float).T
+    slots = flight.STREAMS * np.arange(len(packets)) + lane
+    particles = state.particles.numpy()
+    particles[0, slots] = np.column_stack([x, y, z, mass])
+    state.particles.assign(particles)
+    state.live.fill_(len(packets))
+    state.airborne.fill_(mass.sum())
+    side = np.array([0, 0.485, 0])
+    launch = flight.Launch()
+    launch.cutter = wp.vec3d(*(np.array(packets[0][:3]) - (2 * lane - 1) * side + cheek))
+    launch.side = wp.vec3d(*side)
+    launch.speed = wp.vec3d(speed, 0, 0)
+    state.launch.fill_(launch)
+    height = wp.array(bed[None], dtype=float, device=device)
+    args = [state, height, wp.float64(DX)]
+    wp.launch(
+        flight.advance, state.particles.shape[:2], [*args, wp.float64(1 / 256)], device=device
+    )
+    wp.launch(flight.land, 1, [*args, wp.float64(KG_PER_M), wp.zeros_like(height)], device=device)
+    after = height.numpy()[0].astype(float)
+    gain = 0.5 * G * KG_PER_M * (after**2 - bed.astype(float) ** 2).sum()
+    return state, after - bed, gain
+
+
+@pytest.mark.parametrize("lane", [0, 1])
+def test_spill_stacked_beside_the_cheek_charges_the_bucket_for_the_shortfall_once(device, lane):
+    bed = np.zeros((11, 11), np.float32)
+    packets = [(0, 0, -1e-5, 1)] * 3
+    state, delta, gain = pressed(device, bed, packets, lane=lane)
+    assert state.error.numpy()[0] == state.live.numpy()[0] == state.airborne.numpy()[0] == 0
+    assert KG_PER_M * delta.sum() == pytest.approx(3, abs=1e-6)
+    work = state.launch.numpy()["spill_work"][0]
+    assert work == state.required_work.numpy()[0] == pytest.approx(gain + 3e-5 * G, rel=1e-4)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [dict(lane=2), dict(cheek=(0.08, 0, 0)), dict(cheek=(0, 0, 0.08)), dict(speed=0.02)],
+    ids=["pour", "left behind", "lifted", "almost still"],
+)
+def test_bucket_cannot_pay_for_soil_it_no_longer_pushes(device, change):
+    bed = np.zeros((11, 11), np.float32)
+    state, delta, _ = pressed(device, bed, [(0, 0, -1e-5, 1)] * 3, **change)
+    assert state.error.numpy()[0] == 4
+    assert state.launch.numpy()["spill_work"][0] == 0
+    np.testing.assert_array_equal(delta, 0)
+
+
 def test_buried_spill_levels_lowest_reachable_columns_and_requests_work(device):
     from hma.world import flight
 
