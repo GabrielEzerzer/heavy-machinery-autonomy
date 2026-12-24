@@ -14,7 +14,7 @@ from hma.world.monitor import ContactScreen, Monitor, raise_fault, support
 from hma.world.scenario import Scenario
 from hma.world.sensors import Sensors, observe
 from hma.world.terrain import Terrain
-from hma.world.trials import _MAX, _MIN, Trials, _check, _targets
+from hma.world.trials import _MAX, _MIN, Trials, _check, _check_camera, _targets
 
 
 def _views(source, i, *names):
@@ -55,12 +55,14 @@ class _World(Trials):
         self._terrain = self._engine.terrain
         self._traces = []
 
-    def begin(self, job):
+    def begin(self, job, views):
         self._begin((job,))
         self._sensors = [Sensors(job.rng(10), ideal=self.ideal)]
         bed = job.bed(self.dx)[None]
         self._terrain.height.assign(bed)
         self._engine.monitor.audit.initial.assign(bed.sum(axis=(1, 2), dtype=float))
+        if self.camera:
+            self._film(job, views)
         self._active = True
 
     def fail(self, error):
@@ -75,12 +77,26 @@ class Worlds:
 
     A simulation fault ends only that world's attempt. An error of the shared physics step ends
     every attempt. After an attempt ends, its soil stays readable until the next step or reset.
+    With a camera, every world has its own exposure clock, delay and noise. They take turns to draw.
     """
 
-    def __init__(self, count, *, device="cuda:0", horizon=72 * FPS, **settings):
-        if device == "cpu" or settings.get("camera"):
-            raise ValueError("Expected a CUDA device without cameras")
+    def __init__(
+        self,
+        count,
+        *,
+        device="cuda:0",
+        horizon=72 * FPS,
+        camera=False,
+        depth=False,
+        colour=True,
+        **settings,
+    ):
+        if device == "cpu":
+            raise ValueError("Expected a CUDA device")
+        _check_camera(camera, depth, colour)
         block = Trials(count, device=device, horizon=horizon, **settings)
+        block.camera, block.depth, block.colour = camera, depth, colour
+        self._stage, self._views = block, None
         self.count, self.horizon = count, horizon
         self.terrain = block._terrain
         self._batch = block._engine
@@ -112,7 +128,13 @@ class Worlds:
                     world._failed(error)
                     world.close()
             self._parked[:] = False
+            self._close_views()
             raise
+
+    def _close_views(self):
+        if self._views is not None:
+            self._views.close()
+            self._views = None
 
     def _restore(self, requested=()):
         """Return the requested worlds, and idle ones that moved, to the starting pose."""
@@ -140,12 +162,40 @@ class Worlds:
         for i in jobs:
             self._worlds[i].close()
         self._restore(jobs)
+        stage = self._stage
+        if stage.camera and self._views is None:
+            from hma.world.camera import Views
+
+            self._views = Views(stage, colour=stage.colour, depth=stage.depth)
         for i, job in jobs.items():
             self._parked[i] = False
-            self._worlds[i].begin(job)
+            self._worlds[i].begin(job, self._views)
         return self._observe(list(jobs), {})
 
     def _observe(self, live, faults):
+        packets = self._sense(live, faults)
+        if self._stage.camera and packets:
+            self._photograph(packets, faults)
+        return packets
+
+    def _photograph(self, packets, faults):
+        """Add each world's delivered images, reading the soil once for all that expose now."""
+        from hma.world.camera import pose
+
+        t, r = self.terrain, self._batch.report
+        if any(self._worlds[i]._camera.exposing for i in packets):
+            soil = [a.numpy() for a in (t.height, t.tool.inventory, t.tool.particles)]
+        for i in list(packets):
+            world = self._worlds[i]
+            try:
+                if world._camera.exposing:
+                    pose(self._stage, r["q"][i], r["v"][i], *(a[i] for a in soil))
+                packets[i].update(world._camera.observe(world.tick))
+            except ValueError as error:
+                del packets[i]
+                faults[i] = world.fail(error)
+
+    def _sense(self, live, faults):
         worlds, r = [self._worlds[i] for i in live], self._batch.report[live]
 
         def read(chosen):
@@ -234,3 +284,4 @@ class Worlds:
 
     def close(self, *, reason=None):
         self.stop(*range(self.count), reason=reason)
+        self._close_views()

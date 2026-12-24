@@ -22,7 +22,7 @@ from hma.world.recording import Trace, provenance, read_provenance
 from hma.world.scenario import Scenario
 from hma.world.scoring import score
 from hma.world.sensors import Sensors, observe, vector
-from hma.world.surface import CELL_SIZES, update_surface
+from hma.world.surface import CELL_SIZES
 
 _LO, _HI = np.array(list(JOINT_LIMITS.values())).T
 _MIN = np.r_[-np.pi, _LO, -SPEED, -SPEED]
@@ -202,6 +202,13 @@ def _check(reading):
         raise RuntimeError("Both tracks unsupported for 100 ms")
 
 
+def _check_camera(camera, depth, colour):
+    if depth and not camera:
+        raise ValueError("Depth requires the RGB camera")
+    if not (colour or depth):
+        raise ValueError("Expected colour, depth or both from the camera")
+
+
 def _targets(actions, count):
     a = np.ma.asarray(actions)
     if a.dtype.kind not in "iuf" or np.ma.is_masked(a):
@@ -245,10 +252,7 @@ class Trials:
             raise ValueError("Unsupported physics rate or grid spacing")
         if material not in SOILS or (count != 1 and (camera or device == "cpu")):
             raise ValueError("Expected known soil and one world for CPU or RGB")
-        if depth and not camera:
-            raise ValueError("Depth requires the RGB camera")
-        if not (colour or depth):
-            raise ValueError("Expected colour, depth or both from the camera")
+        _check_camera(camera, depth, colour)
         self.count, self.device, self.material = count, device, material
         self.dx, self.hz, self.horizon = dx, hz, horizon
         self.ideal, self.camera, self.depth, self.colour = ideal, camera, depth, colour
@@ -332,18 +336,22 @@ class Trials:
         self._engine.monitor.audit.reset(initial, oil["stored"])
         self._sensors = [Sensors(j.rng(10), ideal=self.ideal) for j in jobs]
         if self.camera:
-            from hma.world.camera import Camera
-
-            self._camera = Camera(
-                self,
-                jobs[0].rng(11),
-                ideal=self.ideal,
-                depth_rng=jobs[0].rng(12) if self.depth else None,
-                colour=self.colour,
-            )
+            self._film(jobs[0])
         obs = self._observe()
         self._active = True
         return obs
+
+    def _film(self, job, views=None):
+        from hma.world.camera import Camera
+
+        self._camera = Camera(
+            self,
+            job.rng(11),
+            ideal=self.ideal,
+            depth_rng=job.rng(12) if self.depth else None,
+            colour=self.colour,
+            views=views,
+        )
 
     def _observe(self):
         if self.device == "cpu":
@@ -354,12 +362,11 @@ class Trials:
             q, v, pressure = (self._engine.report[k] for k in ("q", "v", "pressure"))
         packets = observe(self._sensors, [self.tick] * self.count, q, v, pressure)
         if self._camera is not None and self._camera.exposing:
-            self.data.qpos[:], self.data.qvel[:] = q[0], v[0]
-            sync(self.model, self.data)
-            update_surface(self.model, self._terrain.height.numpy()[0])
-            self.inventory = self._terrain.tool.inventory.numpy()[0]
-            particles = self._terrain.tool.particles.numpy()[0]
-            self.particles = particles[particles[:, 3] > 0]
+            from hma.world.camera import pose
+
+            t = self._terrain
+            soil = (a.numpy()[0] for a in (t.height, t.tool.inventory, t.tool.particles))
+            pose(self, q[0], v[0], *soil)
         if self._camera is not None:
             packets[0].update(self._camera.observe(self.tick))
         if self._traces:

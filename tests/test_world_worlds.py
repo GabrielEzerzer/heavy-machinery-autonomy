@@ -1,6 +1,7 @@
 import os
 from types import SimpleNamespace
 
+import mujoco as mj
 import numpy as np
 import pytest
 
@@ -98,13 +99,13 @@ def build(monkeypatch):
     def trials(count, **settings):
         return SimpleNamespace(
             **dict(dx=0.1, hz=256, ideal=False, material="sand", count=count, model=model),
-            **dict(camera=False, depth=False, colour=True, soil=SAND, _signature="fake"),
+            **dict(data=mj.MjData(model), scene="dig", soil=SAND, _signature="fake"),
             **dict(_active=False, _camera=None, _jobs=(), _engine=(batch := Batch(model, count))),
             **dict(_terrain=batch.terrain, **dict(settings, device="cpu")),
         )
 
     monkeypatch.setattr(worlds, "Trials", trials)
-    return lambda count, horizon=40: worlds.Worlds(count, horizon=horizon)
+    return lambda count, horizon=40, **view: worlds.Worlds(count, horizon=horizon, **view)
 
 
 def _targets(count, tick):

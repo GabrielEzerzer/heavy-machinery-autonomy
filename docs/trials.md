@@ -78,7 +78,7 @@ A step takes one row per machine. Supply absolute targets in radians for swing w
 
 ## Run many sites at once
 
-Collect training data without cameras through `Worlds`. All sites share each physics step on one CUDA device, but every site has its own job, clock, score and archive, so one can finish or fail while its neighbours keep digging.
+Collect training data through `Worlds`. All sites share each physics step on one CUDA device, but every site has its own job, clock, score and archive, so one can finish or fail while its neighbours keep digging.
 
 ```python
 from hma.world.worlds import Worlds
@@ -102,11 +102,13 @@ def collect(policy, jobs, decisions, count=32):
 
 `finish(world, claimed=...)` scores one attempt, `stop(*worlds, reason=...)` ends attempts without a score and `save_inputs(world, path)` writes the same archive as a single trial. Read `terrain.height` or `state()` for a reward before the next `step` or `reset` replaces them. `Worlds` stores no per-step trace. Replay an archive in `Trials` with `record=True` to inspect that dig. `Trials` with one site is the reference that a world in a batch has to match.
 
+Add `camera=True, depth=True, colour=False` for [depth](vision.md#what-the-camera-delivers) in every packet. Each world has its own exposure clock, delay, noise and mount error, seeded by its job. The worlds draw one after another into a shared OpenGL buffer, so drawing time grows with the number of worlds that expose in a decision. A map or driver that reads the images runs on the CPU for each world.
+
 ## What the controller sees
 
 The instruments report joint and mean roller angles and rates, twelve port pressures in Pa, a body gyro and base-origin specific force in m/s². The accelerometer uses the last interval's velocity change with gravity removed, rotated into the body frame. Initial translational acceleration is assumed zero. `timestamp` gives the sample time in seconds. A one-tick delay repeats the initial sample at the first step. Per-run offsets, per-sample noise and quantisation in [sensors.py](../src/hma/world/sensors.py) are assumptions. `vector(packet)` supplies 30 scaled float32 values without time.
 
-Use `camera=True` or `--camera` for one world with offscreen OpenGL. The 320 × 180 camera is fixed to the upper structure at (1.18, 0.78, 1.52) m, facing 15° right and 24° down with a 60° vertical field of view. A 16 Hz exposure arrives two control ticks later. The initial image fills the delay. RGB includes the moving machine, changing surface, carried load and airborne soil, without viewer annotations or surface colour coding. Each visible sphere represents a packet of soil. The projected area scales with packet mass and density. Eight moving samples cover the opening. The spheres indicate transported material and cannot resolve individual grains. `camera_time_s` is separate from the instrument timestamp. Add `depth=True` for [aligned depth](vision.md#what-the-camera-delivers). `ideal=True` removes sensor errors and delay and captures every tick.
+Use `camera=True` or `--camera` for one world with offscreen OpenGL, or pass `camera=True` to [`Worlds`](#run-many-sites-at-once). The 320 × 180 camera is fixed to the upper structure at (1.18, 0.78, 1.52) m, facing 15° right and 24° down with a 60° vertical field of view. A 16 Hz exposure arrives two control ticks later. The initial image fills the delay. RGB includes the moving machine, changing surface, carried load and airborne soil, without viewer annotations or surface colour coding. Each visible sphere represents a packet of soil. The projected area scales with packet mass and density. Eight moving samples cover the opening. The spheres indicate transported material and cannot resolve individual grains. `camera_time_s` is separate from the instrument timestamp. Add `depth=True` for [aligned depth](vision.md#what-the-camera-delivers). `ideal=True` removes sensor errors and delay and captures every tick.
 
 ## Interpret the result
 
