@@ -286,7 +286,7 @@ def test_a_shared_error_ends_every_attempt(build, error):
     assert env._batch.resets[-1] == [0, 1]
 
 
-def _drive(env, ahead):
+def _drive(env, ahead, arrays=False):
     """Faults, a stop, a finish and restarts. Ahead sends each decision before reading the last."""
     env.reset({0: JOBS[0], 1: JOBS[1], 2: JOBS[2]})
     log, sent, waiting = [], False, None
@@ -308,6 +308,10 @@ def _drive(env, ahead):
         fresh = t in (6, 9)
 
         def read():
+            if arrays:
+                live, rows = env.readings()
+                packets = [{k: v[j] for k, v in rows.items()} for j in range(len(live))]
+                return {i: _signals(p).tobytes() for i, p in zip(live, packets, strict=True)}
             return {i: _signals(p).tobytes() for i, p in env.packets().items()}
 
         sent, waiting = ahead and not fresh and t < 11, None
@@ -327,7 +331,7 @@ def _drive(env, ahead):
 def test_sending_ahead_changes_no_packet_fault_stop_or_reset(build):
     plain, ahead = _drive(build(3), False), _drive(build(3), True)
     assert sum(bool(row[1]) for row in plain[0] if isinstance(row, tuple)) == 2
-    assert repr(plain) == repr(ahead)
+    assert repr(plain) == repr(ahead) == repr(_drive(build(3), True, arrays=True))
 
 
 def test_a_decision_in_flight_refuses_everything_that_would_read_past_it(build, tmp_path):

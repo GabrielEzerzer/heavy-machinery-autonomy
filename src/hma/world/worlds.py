@@ -12,7 +12,7 @@ from hma.world.cutting import Cutting
 from hma.world.dig import FPS
 from hma.world.monitor import ContactScreen, Monitor, raise_fault, support
 from hma.world.scenario import Scenario
-from hma.world.sensors import UNREADABLE, Sensors, observe, readable
+from hma.world.sensors import UNREADABLE, Sensors, measure, observe, readable, signals
 from hma.world.terrain import SOIL, Terrain
 from hma.world.trials import _MAX, _MIN, Trials, _check, _targets
 
@@ -180,6 +180,10 @@ class Worlds:
     def _observe(live, sensors, ticks, rows):
         return dict(zip(live, observe(sensors, ticks, *_signals(rows)), strict=True))
 
+    @staticmethod
+    def _measure(live, sensors, ticks, rows):
+        return live, signals(*measure(sensors, ticks, *_signals(rows)))
+
     def step(self, actions):
         """Advance every active world by one decision. Return packets and faults keyed by world.
 
@@ -268,6 +272,16 @@ class Worlds:
             raise RuntimeError("Receive a decision first")
         due, self._due = self._due, None
         return self._shared(self._observe, *due)
+
+    def readings(self):
+        """What packets would return, as the worlds read and one array per signal, a row for each.
+
+        Faster than packets with many worlds. Call one of the two for each decision.
+        """
+        if self._due is None:
+            raise RuntimeError("Receive a decision first")
+        due, self._due = self._due, None
+        return self._shared(self._measure, *due)
 
     def _judge(self, i, faults, check, *args):
         try:
