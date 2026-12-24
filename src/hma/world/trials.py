@@ -17,11 +17,11 @@ from hma.world.cycle import _signature
 from hma.world.dig import FPS, Dig
 from hma.world.drive import SPEED
 from hma.world.material import SOILS
-from hma.world.monitor import Audit
+from hma.world.monitor import Audit, support
 from hma.world.recording import Trace, provenance, read_provenance
 from hma.world.scenario import Scenario
 from hma.world.scoring import score
-from hma.world.sensors import Sensors, vector
+from hma.world.sensors import Sensors, observe, vector
 from hma.world.surface import CELL_SIZES, update_surface
 
 _LO, _HI = np.array(list(JOINT_LIMITS.values())).T
@@ -202,6 +202,21 @@ def _check(reading):
         raise RuntimeError("Both tracks unsupported for 100 ms")
 
 
+def _targets(actions, count):
+    a = np.ma.asarray(actions)
+    if a.dtype.kind not in "iuf" or np.ma.is_masked(a):
+        raise ValueError("Expected unmasked real targets")
+    a = np.array(a, dtype=float)
+    if (
+        a.shape != (count, 6)
+        or not np.isfinite(a).all()
+        or (a < _LOWER).any()
+        or (a > _UPPER).any()
+    ):
+        raise ValueError("Expected reachable swing, boom, arm, bucket and belt targets")
+    return a
+
+
 class Trials:
     """One native CPU reference or a fixed-width CUDA batch with a shared soil type.
 
@@ -275,12 +290,15 @@ class Trials:
     def _simulate(self, operation, *args):
         try:
             return operation(*args)
-        except (KeyboardInterrupt, SystemExit) as error:
+        except BaseException as error:
+            self._failed(error)
+            raise
+
+    def _failed(self, error):
+        if isinstance(error, KeyboardInterrupt | SystemExit):
             self._attempt["reason"] = f"Interrupted by {type(error).__name__} {error}".rstrip()
-            raise
-        except Exception as error:
+        elif isinstance(error, Exception):
             self._attempt.update(status="failed", reason=str(error) or type(error).__name__)
-            raise
 
     def reset(self, jobs, *, record=False):
         jobs = tuple(jobs)
@@ -288,6 +306,10 @@ class Trials:
             not isinstance(j, Scenario) or j.material != self.material for j in jobs
         ):
             raise ValueError("Expected a matching scenario for every world")
+        self._begin(jobs)
+        return self._simulate(self._reset, jobs, record)
+
+    def _begin(self, jobs):
         self.close()
         self._jobs = jobs
         self._actions, self._issued, self._signals = [], [], []
@@ -295,13 +317,12 @@ class Trials:
         self._scoring = scoring.rule()
         self._claims = np.zeros(self.count, bool)
         self.tick = 0
+        self._peaks = np.zeros((self.count, 2))
+        self._peak_ticks = np.zeros((self.count, 2), dtype=int)
         self._attempt = dict(scope="batch", status="stopped", reason=None)
-        return self._simulate(self._reset, jobs, record)
 
     def _reset(self, jobs, record):
         self._engine.reset()
-        self._peaks = np.zeros((self.count, 2))
-        self._peak_ticks = np.zeros((self.count, 2), dtype=int)
         initial = np.stack([j.bed(self.dx) for j in jobs])
         self._traces = [Trace(h) for h in initial] if record else []
         if record:
@@ -330,12 +351,8 @@ class Trials:
             v = self.data.qvel[None]
             pressure = self._cpu.circuit.sample["pressure"][None]
         else:
-            q, v, ctrl, oil = self._engine.snapshot()
-            pressure = oil["pressure"]
-        packets = [
-            sensor.observe(self.tick, q[i], v[i], pressure[i])
-            for i, sensor in enumerate(self._sensors)
-        ]
+            q, v, pressure = (self._engine.report[k] for k in ("q", "v", "pressure"))
+        packets = observe(self._sensors, [self.tick] * self.count, q, v, pressure)
         if self._camera is not None and self._camera.exposing:
             self.data.qpos[:], self.data.qvel[:] = q[0], v[0]
             sync(self.model, self.data)
@@ -348,6 +365,8 @@ class Trials:
         if self._traces:
             if self.device == "cpu":
                 ctrl, oil = self.data.ctrl[None], self._cpu.circuit.sample.reshape(1)
+            else:
+                q, v, ctrl, oil = self._engine.snapshot()
             t = self._terrain
             raw = [
                 a.numpy()
@@ -364,19 +383,9 @@ class Trials:
     def step(self, actions):
         if not self._active or self.tick >= self.horizon:
             raise RuntimeError("Reset before stepping")
-        a = np.ma.asarray(actions)
-        if a.dtype.kind not in "iuf" or np.ma.is_masked(a):
-            raise ValueError("Expected unmasked real targets")
-        a = np.asarray(a, dtype=float)
-        if (
-            a.shape != (self.count, 6)
-            or not np.isfinite(a).all()
-            or (a < _LOWER).any()
-            or (a > _UPPER).any()
-        ):
-            raise ValueError("Expected reachable swing, boom, arm, bucket and belt targets")
+        a = _targets(actions, self.count)
         self._active = False
-        self._issued.append(a.copy())
+        self._issued.append(a)
         self._actions.append(np.clip(a, _MIN, _MAX))
         return self._simulate(self._step)
 
@@ -387,13 +396,15 @@ class Trials:
             sync(self.model, self.data)
             self._cpu._clearance.check(self.data)
             self._terrain.check_end(self.data)
+            peaks, held = self._screen.peak.numpy(), self._engine.monitor.read()
         else:
             self._engine.run(commands)
+            report = self._engine.report
+            peaks, held = report["peak"], support(report, self._terrain.dt)
         self.tick += 1
-        peaks = self._screen.peak.numpy()
         self._peak_ticks[peaks > self._peaks] = self.tick
         self._peaks[:] = peaks
-        _check(self._engine.monitor.read())
+        _check(held)
         packets = self._observe()
         self._active = True
         return packets

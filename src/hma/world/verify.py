@@ -16,6 +16,10 @@ from hma.world.recording import read_provenance
 
 _SETTLED_KG = 0.001
 _RUNNERS = ("bucket_runner_1", "bucket_runner_2", "bucket_runner_3")
+_HALF_LIP_M = 0.425
+_TIE_M = 2e-6
+_ABOVE_SOIL_M = 0.01
+_SAMPLES = 16
 
 
 def _overlap(w, name):
@@ -83,11 +87,162 @@ def _cut_source(w, tip):
     return w.height.ravel()[ids[sources]].max(initial=-2), supported
 
 
+def _lips(w):
+    d = mj.MjData(w.model)
+    for row in w._frames:
+        d.qpos[:] = row[: w.model.nq]
+        mj.mj_fwdKinematics(w.model, d)
+        yield d.site("bucket_tip").xpos.copy(), d.body("bucket").xmat.reshape(3, 3)[:, 1].copy()
+
+
+def _follow(path, lip, lag, picked):
+    """Extend the lip path and return the stretches that can supply no more pickup.
+
+    A pickup clears everything crossed before its frame. The cutter keeps a pending cut through a
+    stop or a small reversal. This check is stricter on purpose and drops the claim once the lip
+    stops moving forward, so a parked or lifted lip cannot use an old crossing.
+    """
+    path.append(lip)
+    (a, p, *_), (b, q, *_), (c, *_) = path[-3:] if len(path) > 2 else [path[-1]] * 3
+    onward = ((b - a)[:2] @ [p[1], -p[0]]) * ((c - b)[:2] @ [q[1], -q[0]]) > 0
+    passed = []
+    while len(path) > 2 and (
+        not onward
+        or (picked and len(path) > 3)
+        or len(path) > 64
+        or np.linalg.norm(path[1][0] - b) >= lag
+    ):
+        passed.append(path[:2])
+        path.pop(0)
+    return passed
+
+
+def _beneath(a, b, n, dx):
+    """List the cells around the stretch swept between two lip poses."""
+    ends = np.array(
+        [lip[0] + side * lip[1] for lip in (a, b) for side in (-_HALF_LIP_M, _HALF_LIP_M)]
+    )
+    lo = np.floor(ends[:, :2].min(axis=0) / dx + n / 2).astype(int).clip(0, n - 1)
+    hi = np.floor(ends[:, :2].max(axis=0) / dx + n / 2).astype(int).clip(0, n - 1)
+    return (np.arange(lo[0], hi[0] + 1)[:, None] * n + np.arange(lo[1], hi[1] + 1)).ravel()
+
+
+def _crossings(path, points, raised=(), reach=np.inf):
+    """Find the lowest lip height over each point and when, by the cutter's own edge rules.
+
+    Before the newest stretch, add the soil raised since and skip crossings out of reach.
+    """
+    floor, when = np.full((2, len(points)), np.inf)
+    for i, ((a, p, *_), (b, q, *_)) in enumerate(zip(path[:-1], path[1:], strict=True)):
+        start = (points - a[:2]) @ [p[1], -p[0]]
+        end = (points - b[:2]) @ [q[1], -q[0]]
+        swept = np.flatnonzero((start > _TIE_M) != (end > _TIE_M))
+        t = (start[swept] / (start[swept] - end[swept])).clip(0, 1)[:, None]
+        centre, across = a + t * (b - a), p + t * (q - p)
+        norm = np.maximum((across[:, :2] ** 2).sum(axis=1), 1e-8)
+        offset = ((points[swept] - centre[:, :2]) * across[:, :2]).sum(axis=1) / norm
+        height = np.maximum(-2, centre[:, 2] + offset * across[:, 2])
+        under = (offset >= -_HALF_LIP_M - _TIE_M) & (offset < _HALF_LIP_M - _TIE_M)
+        if i < len(raised):
+            height += np.maximum(0, raised[i][swept])
+            under &= np.linalg.norm(centre - path[-2][0], axis=1) < reach
+        swept = swept[under]
+        floor[swept] = np.minimum(floor[swept], height[under])
+        when[swept] = np.minimum(when[swept], i + t[under, 0])
+    return floor.reshape(-1, _SAMPLES), when.reshape(-1, _SAMPLES)
+
+
+def _standing_cuts(w, lips=None):
+    """Yield whether soil the lip crossed was standing high enough to supply each frame's pickup.
+
+    A recording keeps cell means, but the bucket cuts 16 samples in each cell. Rebuild them from
+    the lip path and the recorded pickup. Soil moved by anything else shifts a cell's samples
+    together. Only samples in the newest stretch get the full height allowance. Pickup can lag, so
+    an earlier crossing still supplies soil that stood there then, while the lip keeps moving
+    forward and started the frame within a cell of it. After that, hold every sample it crossed to
+    its height there, so a pickup recorded too small leaves nothing standing.
+    A cell with more pickup than its samples or its depth of soil could supply explains nothing
+    later. Recordings without pickup columns yield nothing.
+    """
+    if w._cut_offsets is None:
+        return
+    n, dx = len(w.height), w._dx
+    k = np.arange(_SAMPLES)
+    lattice = (np.column_stack((k, k % 4 * 4 + 3 - k // 4)) - (_SAMPLES - 1) / 2) * dx / _SAMPLES
+    height = np.zeros(n * n) if w.job is None else w.job.bed(dx).ravel().astype(float)
+    compaction, mean, moved = np.zeros((3, n * n))
+    samples = np.zeros((n * n, _SAMPLES))
+    doubtful = np.zeros(n * n, bool)
+
+    def level(cells):
+        top, old = height[cells, None], mean[cells, None]
+        scale = np.divide(top + 2, old + 2, out=np.ones_like(top), where=top < old)
+        return top + (samples[cells] - old) * scale
+
+    def points(cells):
+        centres = (np.column_stack(np.divmod(cells, n)) + 0.5 - n / 2) * dx
+        return (centres[:, None] + lattice).reshape(-1, 2)
+
+    def arrived(end, cells):
+        under, before = end[2:]
+        at = np.searchsorted(under, cells).clip(max=len(under) - 1)
+        return np.where(under[at] == cells, moved[cells] - before[at], 0).repeat(_SAMPLES)
+
+    path, picked = [], False
+    for frame, lip in enumerate(_lips(w) if lips is None else lips):
+        for start, end in _follow(path, lip, dx, picked):
+            cells, before = end[2:]
+            floor, _ = _crossings((start, end), points(cells))
+            local = level(cells)
+            limit = floor + (moved[cells] - before)[:, None]
+            high = local > limit + _ABOVE_SOIL_M
+            held = high.any(axis=1)
+            samples[cells[held]] = np.where(high, limit, local)[held]
+            mean[cells[held]] = height[cells[held]]
+        under = _beneath(path[-2] if len(path) > 1 else lip, lip, n, dx)
+        path[-1] = *lip, under, moved[under]
+        change = slice(*w._cut_offsets[frame : frame + 2])
+        cells = w._cut_cells[change]
+        supplied, picked = True, len(cells) > 0
+        if picked:
+            local = level(cells)
+            above = height[cells] + 2
+            strain = np.divide(compaction[cells], above, out=np.zeros_like(above), where=above > 0)
+            cut = w._cut_kg[change] / (w.soil.density * dx**2 * (1 + strain)) * _SAMPLES
+            raised = [arrived(end, cells) for end in path[1:-1]]
+            floor, when = _crossings(path, points(cells), raised, dx)
+            newest, _ = _crossings(path[-2:], points(cells))
+            depth = np.maximum(0, local - floor)
+            reach = np.maximum(
+                depth + np.minimum(depth, _ABOVE_SOIL_M), local - newest + _ABOVE_SOIL_M
+            )
+            within = np.minimum(reach.sum(axis=1), above * _SAMPLES)
+            doubtful[cells] |= cut > within
+            supplied = not doubtful[cells].any()
+            order = np.argsort(when, axis=1, kind="stable")
+            depth = np.take_along_axis(depth, order, axis=1)
+            taken = np.clip(cut[:, None] - (depth.cumsum(axis=1) - depth), 0, depth)
+            left = np.take_along_axis(local, order, axis=1) - taken
+            np.put_along_axis(local, order, left, axis=1)
+            samples[cells], mean[cells] = local, height[cells] - taken.mean(axis=1)
+            moved[cells] += cut / _SAMPLES
+        change = slice(*w._offsets[frame : frame + 2])
+        cells = w._cells[change]
+        moved[cells] += w._values[change, 0] - height[cells]
+        height[cells], compaction[cells] = w._values[change].T
+        yield supplied
+
+
+def _supplied(cuts, frame):
+    return next((supplied for i, supplied in cuts if i == frame), False)
+
+
 def _pass(w, number, failures):
     w.step(w._stages.index(f"Enter {number}") - w.index)
     before = w.earthwork()
     tip = w.data.site("bucket_tip").xpos
     entry = None
+    cuts = enumerate(_standing_cuts(w))
     steel = {
         name: dict(
             nearest_m=0.0,
@@ -105,7 +260,8 @@ def _pass(w, number, failures):
             surface, removed = _cut_source(w, previous)
         w.step()
         if cut > 1e-8:
-            if min(tip[2], previous[2]) > surface + 0.01:
+            above = min(tip[2], previous[2]) > surface + _ABOVE_SOIL_M
+            if above and not _supplied(cuts, w.index):
                 failures.append(f"Cut above soil at frame {w.index}")
             if removed + 1e-5 < 0.9 * cut:
                 failures.append(f"Cut away from bucket at frame {w.index}")
@@ -469,6 +625,7 @@ def _events(w, failures):
     events = []
     unsupported = 0
     peaks = np.zeros(2)
+    cuts = enumerate(_standing_cuts(w))
     tip = w.data.site("bucket_tip").xpos
     for i in range(len(w.commands) + 1):
         if i:
@@ -484,7 +641,8 @@ def _events(w, failures):
             if cut > 1e-8:
                 if loss + 1e-5 < 0.9 * cut:
                     failures.append(f"Cut away from bucket at frame {i}")
-                if min(tip[2], prev[2]) > h + 0.01:
+                above = min(tip[2], prev[2]) > h + _ABOVE_SOIL_M
+                if above and not _supplied(cuts, i):
                     failures.append(f"Cut above soil at frame {i}")
             for name in (*_RUNNERS, "bucket_shell", "bucket_cheek_1", "bucket_cheek_2"):
                 nearest, depth, _ = _overlap(w, name)

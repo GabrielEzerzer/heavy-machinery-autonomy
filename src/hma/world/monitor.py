@@ -6,6 +6,7 @@ import numpy as np
 import warp as wp
 
 from hma.machine.collision import link_triangles
+from hma.world.clearance import CLEARANCE_BIT
 from hma.world.gpu_hydraulic import AUXILIARY, EFFICIENCY, INLET, LIMIT, MAX_FLOW, RELIEF, F, Sample
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
@@ -27,7 +28,7 @@ def check_balance(flags):
 
 
 @wp.struct
-class _Totals:
+class Totals:
     shaft_j: F
     positive_work_j: F
     peak_resistance_n: F
@@ -42,11 +43,29 @@ class _Totals:
     longest: int
 
 
+def raise_fault(flags, terrain=None):
+    """Name the first fault of a CUDA batch from its overflow flags and its terrain."""
+    if (flags & CLEARANCE_BIT).any():
+        raise RuntimeError("Insufficient machine clearance. Discard run.")
+    if terrain is not None:
+        terrain.check()
+    check_balance(flags)
+    raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
+
+
+def support(totals, dt):
+    """Tilt and the longest time off the ground, from the cumulative totals."""
+    return {
+        "longest_unsupported_s": totals["longest"] * dt,
+        "peak_tilt_rad": 2 * np.arcsin(np.sqrt(np.minimum(totals["sin_half_tilt_sq"], 1.0))),
+    }
+
+
 @wp.kernel
-def _reset(key: wp.array[int], totals: wp.array[_Totals]):
+def _reset(key: wp.array[int], totals: wp.array[Totals]):
     w = wp.tid()
     if key[w] >= 0:
-        totals[w] = _Totals()
+        totals[w] = Totals()
 
 
 @wp.kernel
@@ -59,7 +78,7 @@ def _observe(
     resistance: wp.array[float],
     loads: wp.array2d[float],
     oil: wp.array[Sample],
-    totals: wp.array[_Totals],
+    totals: wp.array[Totals],
     overflow: wp.array[int],
 ):
     w = wp.tid()
@@ -155,7 +174,7 @@ class Monitor:
         self._before = wp.empty(
             (terrain.count, terrain.model.nq), dtype=dtype, device=terrain.device
         )
-        self.totals = wp.zeros(terrain.count, dtype=_Totals, device=terrain.device)
+        self.totals = wp.zeros(terrain.count, dtype=Totals, device=terrain.device)
         self.audit = None
 
     def reset(self, data, oil, power, key=None):
@@ -211,11 +230,7 @@ class Monitor:
             "max_pressure_pa",
             "steps",
         )
-        return {
-            **{name: t[name].copy() for name in fields},
-            "longest_unsupported_s": t["longest"] * self.dt,
-            "peak_tilt_rad": 2 * np.arcsin(np.sqrt(np.minimum(t["sin_half_tilt_sq"], 1.0))),
-        }
+        return {**{name: t[name].copy() for name in fields}, **support(t, self.dt)}
 
 
 @wp.kernel
