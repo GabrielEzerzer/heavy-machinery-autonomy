@@ -98,19 +98,21 @@ def _lips(w):
 def _follow(path, lip, lag, picked):
     """Extend the lip path and return the stretches that can supply no more pickup.
 
-    A pickup clears everything crossed before its frame. Without one, pickup lags at most a cell.
+    A pickup clears everything crossed before its frame. The cutter drops a pending cut once the
+    lip stops moving forward or has moved on by a cell.
     """
-
-    def motion(a, b):
-        return np.linalg.norm(b[0] - a[0]) + _HALF_LIP_M * np.linalg.norm(b[1] - a[1])
-
+    path.append(lip)
+    (a, p, *_), (b, q, *_), (c, *_) = path[-3:] if len(path) > 2 else [path[-1]] * 3
+    onward = ((b - a)[:2] @ [p[1], -p[0]]) * ((c - b)[:2] @ [q[1], -q[0]]) > 0
     passed = []
-    while len(path) > 2 and (picked or len(path) > 64 or motion(path[1], path[-1]) >= lag):
+    while len(path) > 2 and (
+        not onward
+        or (picked and len(path) > 3)
+        or len(path) > 64
+        or np.linalg.norm(path[1][0] - b) >= lag
+    ):
         passed.append(path[:2])
         path.pop(0)
-    if len(path) > 1 and motion(path[-2], lip) < lag / _SAMPLES:
-        path.pop()
-    path.append(lip)
     return passed
 
 
@@ -124,8 +126,11 @@ def _beneath(a, b, n, dx):
     return (np.arange(lo[0], hi[0] + 1)[:, None] * n + np.arange(lo[1], hi[1] + 1)).ravel()
 
 
-def _crossings(path, points):
-    """Find the lowest lip height over each point and when, by the cutter's own edge rules."""
+def _crossings(path, points, raised=(), reach=np.inf):
+    """Find the lowest lip height over each point and when, by the cutter's own edge rules.
+
+    Before the newest stretch, add the soil raised since and skip crossings out of reach.
+    """
     floor, when = np.full((2, len(points)), np.inf)
     for i, ((a, p, *_), (b, q, *_)) in enumerate(zip(path[:-1], path[1:], strict=True)):
         start = (points - a[:2]) @ [p[1], -p[0]]
@@ -137,6 +142,9 @@ def _crossings(path, points):
         offset = ((points[swept] - centre[:, :2]) * across[:, :2]).sum(axis=1) / norm
         height = np.maximum(-2, centre[:, 2] + offset * across[:, 2])
         under = (offset >= -_HALF_LIP_M - _TIE_M) & (offset < _HALF_LIP_M - _TIE_M)
+        if i < len(raised):
+            height += np.maximum(0, raised[i][swept])
+            under &= np.linalg.norm(centre - path[-2][0], axis=1) < reach
         swept = swept[under]
         floor[swept] = np.minimum(floor[swept], height[under])
         when[swept] = np.minimum(when[swept], i + t[under, 0])
@@ -149,8 +157,9 @@ def _standing_cuts(w, lips=None):
     A recording keeps cell means, but the bucket cuts 16 samples in each cell. Rebuild them from
     the lip path and the recorded pickup. Soil moved by anything else shifts a cell's samples
     together. Only samples in the newest stretch get the full height allowance. Pickup can lag, so
-    within a cell of travel a lifted lip can still claim soil it swept. After that, hold every
-    sample it crossed to its height there, so a pickup recorded too small leaves nothing standing.
+    an earlier crossing still supplies soil that stood there then, while the lip keeps moving
+    forward and started the frame within a cell of it. After that, hold every sample it crossed to
+    its height there, so a pickup recorded too small leaves nothing standing.
     A cell with more pickup than its samples or its depth of soil could supply explains nothing
     later. Recordings without pickup columns yield nothing.
     """
@@ -173,6 +182,11 @@ def _standing_cuts(w, lips=None):
         centres = (np.column_stack(np.divmod(cells, n)) + 0.5 - n / 2) * dx
         return (centres[:, None] + lattice).reshape(-1, 2)
 
+    def arrived(end, cells):
+        under, before = end[2:]
+        at = np.searchsorted(under, cells).clip(max=len(under) - 1)
+        return np.where(under[at] == cells, moved[cells] - before[at], 0).repeat(_SAMPLES)
+
     path, picked = [], False
     for frame, lip in enumerate(_lips(w) if lips is None else lips):
         for start, end in _follow(path, lip, dx, picked):
@@ -194,7 +208,8 @@ def _standing_cuts(w, lips=None):
             above = height[cells] + 2
             strain = np.divide(compaction[cells], above, out=np.zeros_like(above), where=above > 0)
             cut = w._cut_kg[change] / (w.soil.density * dx**2 * (1 + strain)) * _SAMPLES
-            floor, when = _crossings(path, points(cells))
+            raised = [arrived(end, cells) for end in path[1:-1]]
+            floor, when = _crossings(path, points(cells), raised, dx)
             newest, _ = _crossings(path[-2:], points(cells))
             depth = np.maximum(0, local - floor)
             reach = np.maximum(

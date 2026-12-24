@@ -706,6 +706,53 @@ def test_standing_soil_just_past_the_lip_supplies_nothing(dx, short):
     assert crossed
 
 
+def _continued(w, ends, frame, later):
+    """Keep the first frames, then add (lip, heights by cell, pickup by cell) for each later one."""
+    a, b = w._offsets[frame], w._cut_offsets[frame]
+    ground = [h for _, h, _ in later]
+    picked = [kg for *_, kg in later]
+    flat = [z for h in ground for z in h.values()]
+    g = SimpleNamespace(**vars(w))
+    g._offsets = np.r_[w._offsets[: frame + 1], a + np.cumsum([len(h) for h in ground])]
+    g._cells = np.r_[w._cells[:a], np.array([c for h in ground for c in h], int)]
+    g._values = np.vstack([w._values[:a], np.column_stack((flat, np.zeros(len(flat))))])
+    g._cut_offsets = np.r_[w._cut_offsets[: frame + 1], b + np.cumsum([len(k) for k in picked])]
+    g._cut_cells = np.r_[w._cut_cells[:b], np.array([c for k in picked for c in k], int)]
+    g._cut_kg = np.r_[w._cut_kg[:b], [kg for k in picked for kg in k.values()]]
+    return list(checks._standing_cuts(g, [*ends[:frame], *(lip for lip, *_ in later)]))[-1]
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+def test_soil_that_arrives_after_the_lip_adds_no_credit(dx):
+    w, ends, shaved, _ = _shaved_wall(dx)
+    for frame in shaved[:-1]:
+        cell = w._cut_cells[w._cut_offsets[frame]]
+        ground = w._values[w._offsets[frame] + cell, 0] + 0.02
+        tip, across = ends[frame]
+        lips = [(tip + [-0.1 * dx * k, 0, 0.4 * dx * k], across) for k in (1, 2)]
+        claim = {cell: 0.001 * _SAND.density * dx**2}
+        later = [(lips[0], {cell: ground}, {}), (lips[1], {cell: ground - 0.001}, claim)]
+        assert not _continued(w, ends, frame + 1, later)
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+@pytest.mark.parametrize("step", [(0, 0, 0), (0, 0, 0.5), (0, 0, 4), (0.01, 0, 0.5)])
+def test_lip_that_stops_moving_forward_drops_its_claim(dx, step):
+    w, ends, shaved, _ = _shaved_wall(dx)
+    for frame in shaved[:-1]:
+        picked = slice(*w._cut_offsets[frame : frame + 2])
+        claim = dict(zip(w._cut_cells[picked], w._cut_kg[picked], strict=True))
+        tip, across = ends[frame]
+        on = (tip + [-0.01 * dx, 0, 0], across)
+        within_a_cell = np.linalg.norm(tip - ends[frame - 1][0]) < dx
+        moving = _continued(w, ends, frame, [(ends[frame], {}, {}), (on, {}, claim)])
+        assert moving == within_a_cell
+        off = (tip + dx * np.array(step), across)
+        for wait in (0, 1, 100):
+            later = [(ends[frame], {}, {}), *[(off, {}, {})] * wait, (off, {}, claim)]
+            assert not _continued(w, ends, frame, later)
+
+
 def test_lip_above_the_soil_never_collects_a_little_in_many_frames():
     n, dx, frames = 40, 0.1, 100
     across = np.array([0.0, 1.0, 0.0])
