@@ -446,6 +446,7 @@ def test_running_ahead_over_clear_steel_never_changes_the_result(grid, monkeypat
             bed.pose.numpy()[:, 1] = np.c_[place, turn]
         for speed in (3.0, 0.3):
             twist = rng.uniform(-speed, speed, (8, 6))
+            twist[::2, :3] *= 50
             for bed in (quick, full):
                 bed.v.numpy()[:, 1] = twist
                 bed.apply()
