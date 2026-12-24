@@ -13,7 +13,7 @@ from hma.world.dig import FPS
 from hma.world.monitor import ContactScreen, Monitor, raise_fault, support
 from hma.world.scenario import Scenario
 from hma.world.sensors import UNREADABLE, Sensors, observe, readable
-from hma.world.terrain import Terrain
+from hma.world.terrain import SOIL, Terrain
 from hma.world.trials import _MAX, _MIN, Trials, _check, _targets
 
 
@@ -78,8 +78,8 @@ def _signals(rows):
 class Worlds:
     """Reset, finish and stop worlds one at a time while step advances all of them.
 
-    step is send, receive and packets in one call. Apart, they let the caller send the next
-    decision before reading the packets of the last one, so the device does not wait.
+    step is send, receive and packets in one call. Apart, they let the device work on one block
+    of worlds while the host reads another, or on the next decision while it reads the last.
 
     A simulation fault ends only that world's attempt. An error of the shared physics step ends
     every attempt. After an attempt ends, its soil stays readable until the next step or reset.
@@ -117,13 +117,10 @@ class Worlds:
         if self._sent is not None:
             raise RuntimeError("Receive the decision in flight first")
 
-    def soil(self, *names):
-        """Start copying the soil after the last step or reset. Call the result to read it.
-
-        Names are height, compaction, inventory and airborne. A later send does not change it.
-        """
-        self._settled()
-        return self._batch.soil(*names)
+    @property
+    def soil(self):
+        """The soil arrays that were asked for with the last decision received, by name."""
+        return self._batch.soil
 
     def _shared(self, operation, *args):
         try:
@@ -193,10 +190,11 @@ class Worlds:
         faults = self.receive()
         return self.packets(), faults
 
-    def send(self, actions):
+    def send(self, actions, *, soil=()):
         """Start one decision and return at once. Refuses the same calls as step.
 
-        Until it is received, only the packets and soil copies of the decision before can be read.
+        soil names the arrays to bring back with it: height, compaction, inventory and airborne.
+        Until it is received, only the packets and soil of the decision before can be read.
         """
         self._settled()
         active = self.active
@@ -209,17 +207,19 @@ class Worlds:
         actions = np.ma.asarray(actions)
         if actions.shape != (self.count, 6):
             raise ValueError(f"Expected targets of shape {(self.count, 6)}")
+        if set(soil) - set(SOIL):
+            raise ValueError(f"Expected soil arrays among {SOIL}")
         issued = np.tile(self._ready, (self.count, 1))
         issued[live] = _targets(actions[live], len(live))
-        self._shared(self._send, live, issued)
+        self._shared(self._send, live, issued, soil)
 
-    def _send(self, live, issued):
+    def _send(self, live, issued, soil):
         self._restore()
         targets = np.clip(issued, _MIN, _MAX)
         for i in live:
             self._worlds[i]._issued.append(issued[i])
             self._worlds[i]._actions.append(targets[i])
-        self._batch.launch(np.repeat(targets[None], self._repeat, axis=0))
+        self._batch.launch(np.repeat(targets[None], self._repeat, axis=0), soil=soil)
         self._sent = live
 
     def receive(self):

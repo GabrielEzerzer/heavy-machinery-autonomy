@@ -148,6 +148,9 @@ def _clear(
             loads[w, j] = 0.0
 
 
+SOIL = "height", "compaction", "inventory", "airborne"
+
+
 class Terrain:
     def __init__(self, model, count, dx, device, soil=SAND):
         from hma.world.avalanche import Avalanche

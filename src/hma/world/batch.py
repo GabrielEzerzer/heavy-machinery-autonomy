@@ -1,7 +1,5 @@
 """CUDA-resident hydraulic cycles with independent inputs and keyframe resets."""
 
-from functools import cache
-
 import mujoco_warp as mjw
 import numpy as np
 import warp as wp
@@ -11,7 +9,7 @@ from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
 from hma.world.clearance import Clearance
 from hma.world.monitor import Monitor, Totals, raise_fault
-from hma.world.terrain import Terrain
+from hma.world.terrain import SOIL, Terrain
 
 wp.set_module_options({"enable_backward": False})
 
@@ -109,8 +107,8 @@ class Batch:
             self.oil = self._samples.view(packed).view(wp.float64)
             self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
             self._report = wp.empty(count, dtype=Report)
-            self._commands = self._end = self._unread = None
-            self._host = {}
+            self._commands = self._end = self._copied = None
+            self._host, self._wanted, self.soil = {}, (), {}
             self.reset()
 
     def reset(self, mask=None):
@@ -245,8 +243,12 @@ class Batch:
         self.launch(commands, valves=valves)
         return self.collect()
 
-    def launch(self, commands, *, valves=False):
-        """Start the block and return at once. Collect it before launching or resetting again."""
+    def launch(self, commands, *, valves=False, soil=()):
+        """Start the block and return at once. Collect it before launching or resetting again.
+
+        soil names arrays to bring to the host with the report: height, compaction, inventory
+        and airborne. Other batches can use the device before this one is collected.
+        """
         data = np.asarray(commands, dtype=np.float64, order="C")
         shape = (self.count, 6, 2) if valves else (self.count, 6)
         if data.shape[1:] != shape or not len(data) or not np.isfinite(data).all():
@@ -260,6 +262,8 @@ class Batch:
             if (angles < lo - LIMIT_TOLERANCE).any() or (angles > hi + LIMIT_TOLERANCE).any():
                 raise ValueError("Expected joint targets within travel")
         data = data.reshape(len(data), self.count, -1)
+        if set(soil) - set(SOIL):
+            raise ValueError(f"Expected soil arrays among {SOIL}")
         with wp.ScopedDevice(self.device):
             buffer = self._commands
             if buffer is None or buffer.shape[2] != data.shape[2] or buffer.shape[0] < len(data):
@@ -273,41 +277,22 @@ class Batch:
             if self._end is None:
                 self._end = self._capture_end()
             wp.capture_launch(self._end)
+            self._wanted = tuple(soil)
+            for name in ("report", *self._wanted):
+                source = self._report
+                if name in SOIL:
+                    source = getattr(self.terrain if name in SOIL[:2] else self.terrain.tool, name)
+                if name not in self._host:
+                    self._host[name] = wp.empty_like(source, device="cpu", pinned=True)
+                wp.copy(self._host[name], source)
+            self._copied = wp.record_event()
 
     def collect(self):
-        """Wait for the launched block and return each world's report."""
-        with wp.ScopedDevice(self.device):
-            self.report = self._report.numpy()
+        """Wait for the launched block alone and return each world's report."""
+        wp.synchronize_event(self._copied)
+        self.report = self._host["report"].numpy().copy()
+        self.soil = {name: self._host[name].numpy().copy() for name in self._wanted}
         return self.report
-
-    def soil(self, *names):
-        """Start copying soil arrays to the host. Call the result to wait for them.
-
-        They hold the soil as it was at this call, even if a later block is already running.
-        """
-        t = self.terrain
-        source = dict(
-            height=t.height,
-            compaction=t.compaction,
-            inventory=t.tool.inventory,
-            airborne=t.tool.airborne,
-        )
-        if self._unread is not None:
-            self._unread()
-        with wp.ScopedDevice(self.device):
-            for name in names:
-                if name not in self._host:
-                    self._host[name] = wp.empty_like(source[name], device="cpu", pinned=True)
-                wp.copy(self._host[name], source[name])
-            copied = wp.record_event()
-
-        @cache
-        def read():
-            wp.synchronize_event(copied)
-            return {name: self._host[name].numpy().copy() for name in names}
-
-        self._unread = read
-        return read
 
     def snapshot(self):
         """Copy the current poses, velocities, actuator torques and oil samples to the host."""

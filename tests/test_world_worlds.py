@@ -16,7 +16,7 @@ from hma.world.gpu_hydraulic import Sample
 from hma.world.material import SAND
 from hma.world.scenario import Scenario
 from hma.world.sensors import vector
-from hma.world.terrain import Terrain
+from hma.world.terrain import SOIL, Terrain
 from hma.world.trials import Trials, read_inputs
 
 READY = np.r_[Scenario(0).commands()[0, :4], 0, 0]
@@ -71,7 +71,7 @@ class Batch:
         for name in ("sin_half_tilt_sq", "longest"):
             self.report[name] = totals[name]
 
-    def launch(self, commands):
+    def launch(self, commands, soil=()):
         """Move the soil and the machines now, as a device may before the host looks again."""
         if self.error is not None:
             raise self.error
@@ -90,10 +90,12 @@ class Batch:
             self.monitor.audit.observe(self.samples, d.overflow)
         shown = getattr(self, "report", None)
         self._gather()
-        self.report, self.running = shown, self.report
+        kept = {name: getattr(t if name in SOIL[:2] else t.tool, name) for name in soil}
+        kept = {name: array.numpy().copy() for name, array in kept.items()}
+        self.report, self.running = shown, (self.report, kept)
 
     def collect(self):
-        self.report = self.running
+        self.report, self.soil = self.running
         return self.report
 
 
@@ -338,7 +340,6 @@ def test_a_decision_in_flight_refuses_everything_that_would_read_past_it(build, 
     for call in (
         env.state,
         lambda: env.send(_targets(2, 1)),
-        lambda: env.soil("height"),
         lambda: env.stop(0),
         lambda: env.finish(0),
         lambda: env.reset({0: JOBS[0]}),
@@ -402,41 +403,46 @@ def test_cuda_worlds_match_single_trials_after_restarts_with_soil_cut_and_fallin
     assert seen == [None] * 3
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
-def test_cuda_soil_and_packets_are_the_same_when_the_next_decision_is_already_running():
-    names = "height", "compaction", "inventory", "airborne"
-    jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 83)]
-    plans = [np.concatenate([(r := job.commands())[:235:6], r[235:345:2]]) for job in jobs]
-    runs = []
-    for ahead in (False, True):
-        env, seen, sent = worlds.Worlds(3, dx=0.1), [], False
-        env.reset(dict(enumerate(jobs)))
-        for step in range(len(plans[0]) - 1):
-            rows = [np.stack([plan[k] for plan in plans]) for k in (step, step + 1)]
-            if not sent:
-                env.send(rows[0])
-            faults = env.receive()
-            soil, state = env.soil(*names), env.state()
+def _turns(envs, plans, soil):
+    """Dig with several blocks. The device starts on the next one while the host reads the last."""
+    seen = [[] for _ in envs]
+    for step in range(len(plans[0][0])):
+        for env, plan, log in zip(envs, plans, seen, strict=True):
+            faults = {}
+            if step:
+                faults = env.receive()
+                packets = {i: _signals(p).tobytes() for i, p in env.packets().items()}
+                ground = [env.soil[name].tobytes() for name in soil]
+                log.append((packets, ground, [a.tobytes() for a in env.state()], faults))
             if step == 70:
-                env.stop(2)
+                env.stop(1)
             if step == 80:
-                assert env.terrain.tool.inventory.numpy()[1, 1] > 1
-                env._batch.d.qpos[1:2].assign(np.full((1, 21), np.nan, np.float32))
-            sent = ahead and step < len(plans[0]) - 2
-            if sent:
-                env.send(rows[1])
-            packets, ground = env.packets(), soil()
-            assert soil() is ground
-            seen.append(
-                (
-                    {i: _signals(p).tobytes() for i, p in packets.items()},
-                    [ground[name].tobytes() for name in names],
-                    [a.tobytes() for a in state],
-                    faults,
-                )
-            )
-        runs.append(seen)
-    plain, early = runs
-    assert [step for step, row in enumerate(plain) if row[3]] == [81]
-    for step, (a, b) in enumerate(zip(plain, early, strict=True)):
-        assert a == b, step
+                assert env.terrain.tool.inventory.numpy()[0, 1] > 1
+                env._batch.d.qpos[:1].assign(np.full((1, 21), np.nan, np.float32))
+            if faults:
+                env.reset({0: Scenario(7, sensor_seed=9)})
+            env.send(np.stack([rows[step] for rows in plan]), soil=soil)
+    for env in envs:
+        env.close()
+    return seen
+
+
+@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+def test_cuda_blocks_that_take_turns_dig_as_each_does_alone():
+    jobs = [[Scenario(s, sensor_seed=s) for s in pair] for pair in ((7, 19), (83, 19))]
+    plans = [
+        [np.concatenate([(r := job.commands())[:235:6], r[235:345:2]]) for job in pair]
+        for pair in jobs
+    ]
+
+    def fresh(k):
+        env = worlds.Worlds(2, dx=0.1)
+        env.reset(dict(enumerate(jobs[k])))
+        return env
+
+    alone = [_turns([fresh(k)], [plans[k]], SOIL)[0] for k in range(2)]
+    together = _turns([fresh(0), fresh(1)], plans, SOIL)
+    assert [[step for step, row in enumerate(log) if row[3]] for log in alone] == [[80], [80]]
+    for a, b in zip(alone, together, strict=True):
+        for step, (one, other) in enumerate(zip(a, b, strict=True)):
+            assert one == other, step
