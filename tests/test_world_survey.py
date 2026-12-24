@@ -4,7 +4,7 @@ import pytest
 from hma.machine.kinematics import SWING_HEIGHT
 from hma.world import survey
 from hma.world.camera import intrinsics, mount
-from hma.world.memory import CELL, CURRENT, DISTURBED, HALF, UNKNOWN, Memory, change
+from hma.world.memory import CELL, CURRENT, DISTURBED, HALF, UNKNOWN, Memory, _by_height, change
 from hma.world.onboard import Exposure, Onboard, Tool, rays
 
 MATRIX, MOUNT = intrinsics(), mount()
@@ -295,3 +295,16 @@ def test_cases_share_the_timing_and_only_the_cut_reaches_the_ground(case):
     if case == "raised":
         assert lowest >= survey.CLEAR_M - 1e-6
         np.testing.assert_allclose(rows[:, 0], cut[:, 0], atol=1e-9)
+
+
+def test_points_sort_as_if_by_column_then_height():
+    random = np.random.default_rng(3)
+    column = random.integers(0, 160_000, 4000).repeat(5)
+    z = random.normal(0, 2, 4000).repeat(5)
+    z[1::5] += 1e-13
+    z[3::5] -= 1e-13
+    mixed = random.permutation(len(z))
+    column, z = column[mixed], z[mixed]
+    for scale in (1, 100):
+        expected = np.lexsort((z * scale, column))
+        np.testing.assert_array_equal(_by_height(column, z * scale), expected)

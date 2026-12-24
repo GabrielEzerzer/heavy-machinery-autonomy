@@ -7,6 +7,7 @@ sensor here observes them. The machine model holds nominal dimensions and no sim
 """
 
 from collections import Counter, deque
+from functools import lru_cache
 from typing import NamedTuple
 
 import mujoco as mj
@@ -44,11 +45,16 @@ class Tool(NamedTuple):
 
 
 def rays(matrix, shape):
-    """Direction of each pixel centre in the optical frame, scaled to unit depth."""
+    """Direction of each pixel centre in the optical frame, scaled to unit depth. Read-only."""
+    return _rays(matrix[0, 0], matrix[1, 1], matrix[0, 2], matrix[1, 2], tuple(shape))
+
+
+@lru_cache(maxsize=4)
+def _rays(fx, fy, cx, cy, shape):
     rows, columns = np.indices(shape)
-    x = (columns + 0.5 - matrix[0, 2]) / matrix[0, 0]
-    y = (rows + 0.5 - matrix[1, 2]) / matrix[1, 1]
-    return np.stack([x, y, np.ones(shape)], axis=-1)
+    out = np.stack([(columns + 0.5 - cx) / fx, (rows + 0.5 - cy) / fy, np.ones(shape)], axis=-1)
+    out.flags.writeable = False
+    return out
 
 
 def _tilt(roll, pitch):
