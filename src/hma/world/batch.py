@@ -7,23 +7,54 @@ import warp as wp
 from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
 from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
-from hma.world.clearance import CLEARANCE_BIT, Clearance
-from hma.world.monitor import Monitor, check_balance
+from hma.world.clearance import Clearance
+from hma.world.monitor import Monitor, Totals, raise_fault
 from hma.world.terrain import Terrain
 
 wp.set_module_options({"enable_backward": False})
 
 
+_NQ, _NV = 21, 20
+
+
+@wp.struct
+class Report:
+    fault: int
+    q: wp.types.vector(_NQ, float)
+    v: wp.types.vector(_NV, float)
+    pressure: gpu.Ports
+    peak: wp.vec2
+    sin_half_tilt_sq: wp.float64
+    longest: int
+
+
 @wp.kernel
 def _collect(
+    q: wp.array2d[float],
+    v: wp.array2d[float],
+    oil: wp.array[gpu.Sample],
     overflow: wp.array[int],
     invalid: wp.array[wp.bool],
     guard: wp.array[int],
     error: wp.array[int],
-    fault: wp.array[int],
+    peak: wp.array2d[float],
+    totals: wp.array[Totals],
+    report: wp.array[Report],
 ):
     w = wp.tid()
-    fault[w] = overflow[w] | guard[w] | error[w] | int(invalid[w])
+    r = Report()
+    r.fault = overflow[w]
+    for i in range(_NQ):
+        r.q[i] = q[w, i]
+    for i in range(_NV):
+        r.v[i] = v[w, i]
+    r.pressure = oil[w].pressure
+    if totals:
+        r.fault = r.fault | guard[w] | error[w] | int(invalid[w])
+        r.peak = wp.vec2(peak[w, 0], peak[w, 1])
+        r.sin_half_tilt_sq = totals[w].sin_half_tilt_sq
+        r.longest = totals[w].longest
+    report[w] = r
 
 
 class Batch:
@@ -34,7 +65,7 @@ class Batch:
     ):
         if type(count) is not int or count < 1:
             raise ValueError("Expected a positive world count")
-        if (model.nq, model.nv, model.nu) != (21, 20, 14) or not model.nkey:
+        if (model.nq, model.nv, model.nu) != (_NQ, _NV, 14) or not model.nkey:
             raise ValueError("Expected a tracked machine model with a starting keyframe")
         if not pumps.AUXILIARY < power <= hydraulic.RATED:
             raise ValueError("Expected shaft power above auxiliaries and within the engine rating")
@@ -75,7 +106,7 @@ class Batch:
             packed = wp.types.vector(hydraulic.SAMPLE.itemsize // 8, wp.float64)
             self.oil = self._samples.view(packed).view(wp.float64)
             self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
-            self._fault = wp.empty(count, dtype=int)
+            self._report = wp.empty(count, dtype=Report)
             self._commands = self._end = None
             self.reset()
 
@@ -103,6 +134,8 @@ class Batch:
                 self.terrain.reset(mask)
             if self.monitor is not None:
                 self.monitor.reset(self.d, self._samples, self._power, key)
+            self._gather()
+            self.report = self._report.numpy()
 
     def record_cuts(self, enabled):
         if enabled != (self.terrain.tool.cut_kg is not None):
@@ -176,22 +209,36 @@ class Batch:
                 self.monitor.observe()
         return capture.graph
 
+    def _gather(self):
+        """Pack what every world reports after a step, so the host needs one transfer."""
+        t, d = self.terrain, self.d
+        soil = [None] * 5
+        if self.monitor is not None:
+            soil = [t.invalid, t.screen.guard, t.tool._flight.error, t.screen.peak]
+            soil.append(self.monitor.totals)
+        inputs = [d.qpos, d.qvel, self._samples, d.overflow, *soil, self._report]
+        wp.launch(_collect, self.count, inputs)
+
     def _capture_end(self):
-        """Check the pose after the last step, gathering every fault into one transfer."""
-        t = self.terrain
+        """Check the pose after the last step before gathering the reports."""
         with wp.ScopedCapture() as capture:
             mjw.kinematics(self.m, self.d)
             self._clearance(self.d)
-            if isinstance(t, Terrain):
-                t.pose_end(self.d)
-                inputs = [self.d.overflow, t.invalid, t.screen.guard, t.tool._flight.error]
-                wp.launch(_collect, self.count, [*inputs, self._fault])
-            else:
-                wp.copy(self._fault, self.d.overflow)
+            if self.monitor is not None:
+                self.terrain.pose_end(self.d)
+            self._gather()
         return capture.graph
 
     def run(self, commands, *, valves=False):
         """Upload one [steps, worlds, 6] target or [steps, worlds, 6, 2] valve block."""
+        if self.advance(commands, valves=valves)["fault"].any():
+            raise_fault(self.d.overflow.numpy(), self.terrain if self.monitor is not None else None)
+
+    def advance(self, commands, *, valves=False):
+        """Take the same block as run. Return each world's report, leaving its faults to the caller.
+
+        The host copy also stays in self.report until the next reset or step.
+        """
         data = np.asarray(commands, dtype=np.float64, order="C")
         shape = (self.count, 6, 2) if valves else (self.count, 6)
         if data.shape[1:] != shape or not len(data) or not np.isfinite(data).all():
@@ -218,17 +265,8 @@ class Batch:
             if self._end is None:
                 self._end = self._capture_end()
             wp.capture_launch(self._end)
-            if self._fault.numpy().any():
-                self._raise_fault()
-
-    def _raise_fault(self):
-        flags = self.d.overflow.numpy()
-        if (flags & CLEARANCE_BIT).any():
-            raise RuntimeError("Insufficient machine clearance. Discard run.")
-        if isinstance(self.terrain, Terrain):
-            self.terrain.check()
-        check_balance(flags)
-        raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
+            self.report = self._report.numpy()
+        return self.report
 
     def snapshot(self):
         """Copy the current poses, velocities, actuator torques and oil samples to the host."""

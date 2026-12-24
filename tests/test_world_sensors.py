@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from hma.world.sensors import Sensors, vector
+from hma.world.sensors import Sensors, observe, vector
 
 
 @pytest.fixture
@@ -128,3 +128,29 @@ def test_bad_tick_or_state_does_not_consume_a_sample(state, tick):
     np.testing.assert_array_equal(vector(sensors.observe(0, *state)), vector(reference))
     with pytest.raises(ValueError, match="tick"):
         sensors.observe(0, *state)
+
+
+@pytest.mark.parametrize("ideal", [False, True])
+def test_batched_worlds_match_single_ones_and_a_refused_call_moves_no_clock(ideal):
+    rng = np.random.default_rng(3)
+    q, v = rng.normal(size=(6, 3, 21)), rng.normal(size=(6, 3, 20))
+    q[:, :, 3:7] /= np.linalg.norm(q[:, :, 3:7], axis=2, keepdims=True)
+    pressure = rng.uniform(-1e4, 35e6, (6, 3, 12))
+    single, batch = (
+        [Sensors(np.random.default_rng(i), ideal=ideal) for i in range(3)] for _ in "ab"
+    )
+    starts = [0, 2, 3]
+    for t in range(6):
+        live = [i for i in range(3) if t >= starts[i]]
+        ticks = [t - starts[i] for i in live]
+        bad = q[t, live].copy()
+        bad[-1, 0] = np.nan
+        with pytest.raises(ValueError, match="finite"):
+            observe([batch[i] for i in live], ticks, bad, v[t, live], pressure[t, live])
+        packets = observe(
+            [batch[i] for i in live], ticks, q[t, live], v[t, live], pressure[t, live]
+        )
+        for i, tick, packet in zip(live, ticks, packets, strict=True):
+            alone = single[i].observe(tick, q[t, i], v[t, i], pressure[t, i].reshape(6, 2))
+            for name, value in alone.items():
+                np.testing.assert_array_equal(packet[name], value)

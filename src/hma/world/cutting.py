@@ -708,19 +708,6 @@ def _cut(
 
 
 @wp.kernel
-def _clear_subcells(
-    mask: wp.array(dtype=wp.bool),
-    subcells: wp.array4d(dtype=float),
-    cut_kg: wp.array3d(dtype=wp.float64),
-):
-    w, i, j, k = wp.tid()
-    if mask[w]:
-        subcells[w, i, j, k] = 0.0
-        if k == 0 and cut_kg:
-            cut_kg[w, i, j] = wp.float64(0.0)
-
-
-@wp.kernel
 def _spill_work(
     state: flight.Flight,
     pose: wp.array2d(dtype=wp.transform),
@@ -921,13 +908,11 @@ class Cutting:
             mask = np.ones(self.count, dtype=bool)
         if mask.shape != (self.count,) or mask.dtype != np.bool_:
             raise ValueError("Expected one boolean per world")
+        for cells in (self._subcells, self.cut_kg):
+            if cells is not None:
+                for w in np.flatnonzero(mask).tolist():
+                    cells[w].zero_()
         selected = wp.array(mask, dtype=wp.bool, device=self.device)
-        wp.launch(
-            _clear_subcells,
-            self._subcells.shape,
-            [selected, self._subcells, self.cut_kg],
-            device=self.device,
-        )
         wp.launch(
             _reset,
             self.count,
