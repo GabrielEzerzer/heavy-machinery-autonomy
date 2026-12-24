@@ -370,8 +370,10 @@ def test_clay_archive_reconstructs_driver_and_rejects_bad_commands(tmp_path):
 def test_depth_is_recorded_only_when_requested(recorded_trial, tmp_path):
     with pytest.raises(ValueError, match="RGB camera"):
         Trials(depth=True)
+    with pytest.raises(ValueError, match="colour, depth"):
+        Trials(camera=True, colour=False)
     config = json.loads(recorded_trial["config"].item())
-    assert "depth" not in config
+    assert "depth" not in config and "colour" not in config
     commands = {
         key: value
         for key, value in recorded_trial.items()
@@ -386,6 +388,17 @@ def test_depth_is_recorded_only_when_requested(recorded_trial, tmp_path):
         if camera and depth is True:
             settings = read_inputs(path)[0]
             assert Trials(**settings).depth
+        else:
+            with pytest.raises(ValueError):
+                read_inputs(path)
+    for depth, colour in ((True, False), (False, False), (True, 0)):
+        config.pop("input_sha256")
+        config |= dict(camera=True, depth=depth, colour=colour)
+        config["input_sha256"] = _binding(config, commands["actions"], commands["claims"])
+        np.savez(path, config=json.dumps(config), **commands)
+        if depth and colour is False:
+            settings = read_inputs(path)[0]
+            assert not Trials(**settings).colour
         else:
             with pytest.raises(ValueError):
                 read_inputs(path)

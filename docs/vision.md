@@ -25,7 +25,7 @@ The first command records three cases on a training site with the same timing an
 
 ## What the camera delivers
 
-Pass `camera=True, depth=True` to `Trials`. Each packet gains `depth_mm`, `depth_time_s`, `camera_matrix` and `camera_pose`. Depth is a 320 × 180 unsigned 16-bit image in millimetres along the optical axis, aligned with RGB, and 0 means no return. It comes from the same exposure as the colour image and arrives two ticks later. A lost frame repeats the previous depth image with its original `depth_time_s` while colour continues. Depth noise has its own random stream, so instruments and colour stay identical with it on or off.
+Pass `camera=True, depth=True` to `Trials`. Each packet gains `depth_mm`, `depth_time_s`, `camera_matrix` and `camera_pose`. Depth is a 320 × 180 unsigned 16-bit image in millimetres along the optical axis, aligned with RGB, and 0 means no return. It comes from the same exposure as the colour image and arrives two ticks later. A lost frame repeats the previous depth image with its original `depth_time_s` while colour continues. Depth noise has its own random stream, so instruments and colour stay identical with it on or off. Add `colour=False` to skip drawing the colour image. The other fields keep the same values, and `camera_time_s` stays the exposure clock.
 
 | Assumption in [depth.py](../src/hma/world/depth.py) | Value |
 | --- | --- |

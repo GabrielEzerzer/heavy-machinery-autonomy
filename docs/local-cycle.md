@@ -34,11 +34,13 @@ python -m hma.local_cycle.replay ../controls/0-demonstrator --mode occluded --se
 
 Repeat for case 1 with the directory prefix `1-`. For case 0 also record and evaluate `noop`, `empty`, `early_spill`, `wrong_pile`, `overcut` and `lift` using matching directory names. Run `python -m hma.local_cycle.gate ../controls` to check the receipts. An incomplete or failed control blocks the pilot. Each recording must also follow the script it is named after. Receipts stay valid across commits until the controller, simulator source, package versions or compiled machine model changes. Review the archived commands, delivered packets, load and view evidence, terminal observation, independent replay and timing for every attempt. Keep stopped runs and use a new directory for corrections. A pilot stopped by a simulator fault keeps the failed attempt on record without learning from it. Pass its last checkpoint to `--resume` to continue with the next assignment.
 
-Physics defaults to CPU. With the GPU extra installed, select `--physics-device cuda:0`
-consistently on controls, evaluate, gate, pilot train and pilot compare. Each device needs
-its own complete control series on the selected revision. Evaluation checks the recorded
-device against the request and receipt while replaying stored states offline. Packet replay
-uses only saved inputs. The learner stays on CPU. Restore and comparison require the same
-physics device, controller, simulator and package versions as the original run.
+The camera draws depth only, since the driver never reads the colour image. Physics runs on the CPU by default. To run it on an NVIDIA card while the learner stays on the CPU, install the extras together and pass `--physics-device cuda:0` to controls, evaluate, gate, pilot train and pilot compare.
+
+```sh
+python -m pip install -e ".[dev,train,gpu]"
+python -m hma.local_cycle.pilot train ../controls ../run --physics-device cuda:0 --blocks 4 --seconds 1800
+```
+
+Each device needs its own complete control series. Evaluation checks the recorded device against the request and receipt while replaying stored states offline. Packet replay uses only saved inputs. Restore and comparison require the same physics device, controller, simulator and package versions as the original run.
 
 The independent evaluator tracks in-patch pickup, held mass above the source and receiver, release over the receiver, flight slots disappearing there and signed compaction-corrected ground change. Its linked quantity is bounded by all of those measurements. Between-sample events, mixed pickup and ambiguous flight limit attribution. A successful demonstration establishes neither learning nor job completion. Keep site 42 out of updates. Use the fixed paired development comparisons without selecting on them. Follow [physical verification](verification.md) before qualification or integration.

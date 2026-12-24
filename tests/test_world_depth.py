@@ -102,6 +102,44 @@ def test_depth_shares_the_delayed_exposure_and_leaves_colour_noise_alone(monkeyp
         assert np.median(packet["depth_mm"]) == pytest.approx(1000 * exposure, rel=0.02)
 
 
+def test_depth_alone_draws_no_colour_and_delivers_the_same_packets(monkeypatch):
+    views = []
+
+    class View:
+        def __init__(self, _):
+            views.append(self)
+
+        def frame(self):
+            return np.zeros((180, 320, 3), np.uint8)
+
+        def range(self):
+            return np.full((180, 320), 3.0)
+
+        def close(self):
+            views.remove(self)
+
+    monkeypatch.setattr(camera, "_CabView", View)
+    monkeypatch.setattr(camera, "_DepthView", View)
+    with pytest.raises(ValueError, match="colour, depth"):
+        camera.Camera(None, None, colour=False)
+    both = camera.Camera(None, np.random.default_rng(5), depth_rng=np.random.default_rng(6))
+    both_packets = [both.observe(tick) for tick in range(70)]
+    both.close()
+    alone = camera.Camera(None, None, depth_rng=np.random.default_rng(6), colour=False)
+    assert len(views) == 1
+    for tick, packet in enumerate(both_packets):
+        del packet["rgb"]
+        lone = alone.observe(tick)
+        assert lone.keys() == packet.keys()
+        for key, value in packet.items():
+            np.testing.assert_array_equal(lone[key], value)
+    alone.close()
+    alone.close()
+    assert not views
+    with pytest.raises(RuntimeError, match="closed"):
+        alone.observe(70)
+
+
 def test_depth_stream_is_separate_and_follows_the_sensor_seed():
     base, other = Scenario(19), Scenario(19, sensor_seed=8)
     draws = [base.rng(stream).random() for stream in (10, 11, 12)]
@@ -126,6 +164,14 @@ def test_rendered_depth_matches_rays_and_keeps_colour_pixels(machine):  # noqa: 
         z = both._range.range()
     finally:
         both.close()
+    alone = camera.Camera(
+        machine, None, ideal=True, depth_rng=np.random.default_rng(0), colour=False
+    )
+    try:
+        for tick, packet in enumerate(packets):
+            np.testing.assert_array_equal(alone.observe(tick)["depth_mm"], packet["depth_mm"])
+    finally:
+        alone.close()
     assert model.vis.quality.offsamples == kept
     for image, packet in zip(colour, packets, strict=True):
         np.testing.assert_array_equal(packet["rgb"], image)
