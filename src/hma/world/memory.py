@@ -26,16 +26,26 @@ def _grow(mask, radius):
     """Dilate a column mask by a disc."""
     n = round(radius / CELL)
     out = np.zeros_like(mask)
-    rows, columns = np.nonzero(mask)
-    if not len(rows):
-        return out
-    for i in range(-n, n + 1):
-        for j in range(-n, n + 1):
-            if i * i + j * j <= n * n:
-                a, b = rows + i, columns + j
-                ok = (a >= 0) & (b >= 0) & (a < mask.shape[0]) & (b < mask.shape[1])
-                out[a[ok], b[ok]] = True
+    disc = np.arange(-n, n + 1)
+    disc = np.argwhere(disc[:, None] ** 2 + disc**2 <= n * n) - n
+    a, b = (np.argwhere(mask)[:, None] + disc).reshape(-1, 2).T
+    ok = (a >= 0) & (b >= 0) & (a < mask.shape[0]) & (b < mask.shape[1])
+    out[a[ok], b[ok]] = True
     return out
+
+
+def _by_height(column, z):
+    """The order of np.lexsort((z, column)), from one key that rounds z by under 1e-11 m."""
+    if not len(z) or np.abs(z).max() > 63:
+        return np.lexsort((z, column))
+    key = (column << 45) | ((z + 64) * 2.0**38).astype(np.int64)
+    order = np.argsort(key)
+    key = key[order]
+    same = key[1:] == key[:-1]
+    tied = np.flatnonzero(np.r_[same, False] | np.r_[False, same])
+    among = order[tied]
+    order[tied] = among[np.lexsort((among, z[among], key[tied]))]
+    return order
 
 
 class Memory:
@@ -43,6 +53,7 @@ class Memory:
         n = round(2 * HALF / CELL)
         shape = (n * n, LAYERS)
         self._n = n
+        self._centre = (np.stack(np.divmod(np.arange(n * n), n), axis=1) + 0.5) * CELL - HALF
         self._z = np.full(shape, np.nan)
         self._var, self._bias = np.zeros(shape), np.zeros(shape)
         self._seen, self._missed = np.zeros(shape, np.int32), np.zeros(shape, np.int32)
@@ -79,7 +90,7 @@ class Memory:
             if self._poured and tool.pitch > EMPTY:
                 self._laden = self._poured = False
             return
-        area = _grow(footprint.reshape(self._n, self._n), reach).ravel()
+        area = np.flatnonzero(_grow(footprint.reshape(self._n, self._n), reach))
         self._withdrawn[area] |= np.isfinite(self._z[area])
         self._anchor[area] = np.nan
 
@@ -103,7 +114,7 @@ class Memory:
         focal, width = exposure.matrix[0, 0], depth.shape[1]
         column, inside = self._columns(points)
         order = np.flatnonzero(inside)
-        order = order[np.lexsort((points[order, 2], column[order]))]
+        order = order[_by_height(column[order], points[order, 2])]
         column, z = column[order], points[order, 2]
         matched = np.zeros_like(self._withdrawn)
         if len(order):
@@ -137,8 +148,8 @@ class Memory:
         layer = gap.argmin(axis=1)
         nearest = gap[np.arange(len(z)), layer]
         gate = np.clip(3 * np.sqrt(self._var[column, layer] + noise), *GATE_M)
-        fresh = nearest >= gate
-        near = np.flatnonzero(~fresh)
+        fresh = np.flatnonzero(nearest >= gate)
+        near = np.flatnonzero(~(nearest >= gate))
         near = near[np.unique(column[near] * LAYERS + layer[near], return_index=True)[1]]
         i = (column[near], layer[near])
         prior = self._var[i] + DRIFT_M2_S * (time_s - self._time[i])
@@ -150,29 +161,31 @@ class Memory:
         settled = (self._seen[i] == ANCHOR_SIGHTINGS) & np.isnan(self._anchor[i])
         self._anchor[i] = np.where(settled, self._z[i], self._anchor[i])
 
-        rank = self._time - 1e3 * (self._seen < CONFIRM) - 1e6 * self._withdrawn
-        rank = np.where(np.isnan(self._z), -1e9, np.where(matched, np.inf, rank))
+        column, z, noise, bias = column[fresh], z[fresh], noise[fresh], bias[fresh]
+        held, place = np.unique(column, return_inverse=True)
+        rank = self._time[held] - 1e3 * (self._seen[held] < CONFIRM) - 1e6 * self._withdrawn[held]
+        rank = np.where(np.isnan(self._z[held]), -1e9, np.where(matched[held], np.inf, rank))
+        left = np.arange(len(fresh))
         for _ in range(LAYERS):
-            _, first = np.unique(np.where(fresh, column, -1), return_index=True)
-            first = first[fresh[first]]
-            if not len(first):
+            if not len(left):
                 break
-            slot = rank[column[first]].argmin(axis=1)
-            open_ = np.isfinite(rank[column[first], slot])
-            fresh[first] = False
-            i = (column[first][open_], slot[open_])
-            chosen = first[open_]
-            self._z[i], self._var[i], self._bias[i] = z[chosen], noise[chosen], bias[chosen]
+            lowest = np.r_[True, np.diff(column[left]) != 0]
+            first, left = left[lowest], left[~lowest]
+            slot = rank[place[first]].argmin(axis=1)
+            open_ = np.isfinite(rank[place[first], slot])
+            first, slot = first[open_], slot[open_]
+            i = (column[first], slot)
+            self._z[i], self._var[i], self._bias[i] = z[first], noise[first], bias[first]
             self._seen[i], self._missed[i], self._time[i] = 1, 0, time_s
             self._withdrawn[i], self._anchor[i] = False, np.nan
-            matched[i], rank[i] = True, np.inf
+            matched[i], rank[place[first], slot] = True, np.inf
 
     def _carve(self, exposure, matched, focal, width):
-        column, layer = np.nonzero(np.isfinite(self._z) & ~matched)
+        column, layer = np.divmod(np.flatnonzero(np.isfinite(self._z) & ~matched), LAYERS)
         if not len(column):
             return
-        centre = (np.stack([column // self._n, column % self._n], axis=1) + 0.5) * CELL - HALF
-        points = np.column_stack([centre, self._z[column, layer]]) - exposure.pose[:, 3]
+        points = np.column_stack([self._centre[column], self._z[column, layer]])
+        points -= exposure.pose[:, 3]
         local = points @ exposure.pose[:, :3]
         ahead = local[:, 2] > 0.1
         local, column, layer = local[ahead], column[ahead], layer[ahead]
@@ -194,9 +207,8 @@ class Memory:
         """Every confirmed surface as x, y, z, standard deviation, last sighting and trust."""
         column, layer = np.nonzero(np.isfinite(self._z) & (self._seen >= CONFIRM))
         i = (column, layer)
-        centre = (np.stack([column // self._n, column % self._n], axis=1) + 0.5) * CELL - HALF
         return {
-            "points": np.column_stack([centre, self._z[i]]),
+            "points": np.column_stack([self._centre[column], self._z[i]]),
             "sigma": np.sqrt(self._var[i] + self._bias[i]),
             "seen_s": self._time[i],
             "current": ~self._withdrawn[i],
