@@ -10,9 +10,11 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import warp as wp
 
 import hma.world.verify as checks
 from hma.world.articulation import sync
+from hma.world.cutting import Cutting
 from hma.world.dig import FPS, Dig, schedule
 from hma.world.drive import RADIUS
 from hma.world.material import SOILS
@@ -583,3 +585,209 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
         assert checks._cut_source(w, tip) == pytest.approx((0, pickup))
         w._cut_cells += 80
         assert checks._cut_source(w, tip)[1] == 0
+
+
+def _shaved_wall(dx=0.025, passes=((0.0078, -0.15), (0.0, -0.02))):
+    """Cut a trench whose edge splits a row of cells, then shave the part still standing."""
+    n, hz = 48, 256
+    tool = Cutting(1, dx, 1 / hz, "cpu")
+    tool.record_cuts(True)
+    height = wp.zeros((1, n, n), dtype=float, device="cpu")
+    compaction = wp.zeros_like(height)
+    pose = wp.zeros((1, 2), dtype=wp.transform, device="cpu")
+    velocity = wp.zeros((1, 2), dtype=wp.spatial_vector, device="cpu")
+    wrench = wp.zeros_like(velocity)
+    pitch = np.radians(215)
+    pose.numpy()[0, 1, 3:] = [0, np.sin(pitch / 2), 0, np.cos(pitch / 2)]
+    ends, steps = [], []
+
+    def place(x, y, z, speed=0):
+        pose.numpy()[0, 1, :3] = [x - 1.23 * np.sin(pitch), y, z - 1.23 * np.cos(pitch)]
+        velocity.numpy()[0, 1, 3] = speed
+        tool.apply(height, compaction, pose, velocity, wrench)
+
+    def keep(x, y, z):
+        ends.append((np.array([x, y, z]), np.array([0.0, 1.0, 0.0])))
+        cut = tool.take_cuts()[0].reshape(-1, round(20 / dx))[:n, :n].ravel()
+        steps.append((height.numpy()[0].ravel().copy(), cut))
+
+    for y, z in passes:
+        for level in (0.3, z):
+            place(0.25, y, level)
+            keep(0.25, y, level)
+        for frame in range(12):
+            for step in range(1, 9):
+                x = 0.25 - (8 * frame + step) / hz
+                place(x, y, z, -1)
+            keep(x, y, z)
+        place(x, y, 0.3)
+        keep(x, y, 0.3)
+    cuts = [np.flatnonzero(cut) for _, cut in steps]
+    w = SimpleNamespace(
+        job=None,
+        soil=_SAND,
+        _dx=dx,
+        height=np.zeros((n, n)),
+        _offsets=np.arange(len(steps) + 1) * n * n,
+        _cells=np.tile(np.arange(n * n), len(steps)),
+        _values=np.concatenate([np.column_stack((h, 0 * h)) for h, _ in steps]),
+        _cut_offsets=np.r_[0, np.cumsum([len(c) for c in cuts])],
+        _cut_cells=np.concatenate(cuts),
+        _cut_kg=np.concatenate([cut[c] for (_, cut), c in zip(steps, cuts, strict=True)]),
+    )
+    shaved = [i for i in range(len(steps) // 2, len(steps)) if len(cuts[i])]
+    means = [steps[i - 1][0][cuts[i]].max() for i in shaved]
+    return w, ends, shaved, means
+
+
+def _samples(cell, n, dx):
+    k = np.arange(16)
+    offset = np.column_stack((k, k % 4 * 4 + 3 - k // 4)) - 7.5
+    return (np.array(divmod(cell, n)) + 0.5 - n / 2) * dx + offset * dx / 16
+
+
+def test_cut_above_cell_mean_needs_standing_soil_under_the_lip():
+    w, ends, shaved, means = _shaved_wall()
+    assert len(shaved) > 5 and max(means) < -0.02 - 0.05
+    assert all(checks._standing_cuts(w, ends))
+
+    def supplied(offset):
+        lips = [(e + offset, s) if i in shaved else (e, s) for i, (e, s) in enumerate(ends)]
+        result = list(checks._standing_cuts(w, lips))
+        return [result[i] for i in shaved]
+
+    assert not any(supplied([0, 0, 0.05]))
+    assert not any(supplied([0, 0.0078, 0]))
+    first, last = w._cut_offsets[[shaved[0], shaved[-1] + 1]]
+    edge, kg = w._cut_cells[first:last].copy(), w._cut_kg.copy()
+    claims = []
+    for i in shaved[1:]:
+        start, end = w._cut_offsets[i : i + 2]
+        w._cut_cells[start] = w._cut_cells[start - 1]
+        w._cut_kg[start:end] = 0
+        w._cut_kg[start] = 0.001 * _SAND.density * w._dx**2
+        lips = [*ends[:i], (ends[i][0] + [0, 0, 0.2], ends[i][1])]
+        claims.append(list(checks._standing_cuts(w, lips))[-1])
+        w._cut_cells[first:last], w._cut_kg[:] = edge, kg
+    assert not any(claims)
+    w._cut_kg[first:last] *= 2
+    assert not any(supplied([0, 0, 0]))
+    w._cut_cells[first:last] = edge + 8
+    w._cut_kg[:] = kg
+    w._cut_kg[:first][np.isin(w._cut_cells[:first], edge + 8)] *= 0.5
+    w._cut_kg[first:last] = 0.003 * _SAND.density * w._dx**2 / 16
+    assert not any(supplied([0, 0, -0.07]))
+    w._cut_offsets = None
+    assert not checks._supplied(enumerate(checks._standing_cuts(w, ends)), shaved[0])
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+@pytest.mark.parametrize("short", [1e-3, 2e-5])
+def test_standing_soil_just_past_the_lip_supplies_nothing(dx, short):
+    edge, pitch, half = -4 * dx * round(0.1 / dx), dx / 16, 0.425
+    passes = ((edge + pitch + half, -0.15), (edge + pitch / 2 + short + half, -0.05))
+    w, ends, shaved, _ = _shaved_wall(dx, passes)
+    assert not shaved
+    n, crossed = len(w.height), 0
+    for frame in range(len(ends) // 2 + 2, len(ends) - 1):
+        for x in range(n):
+            cell = x * n + round(edge / dx) + n // 2
+            _, when = checks._crossings(ends[frame - 1 : frame + 1], _samples(cell, n, dx))
+            if not np.isfinite(when).any():
+                continue
+            crossed += 1
+            assert np.isfinite(when).sum() < 16
+            at = w._cut_offsets[frame]
+            claim = SimpleNamespace(**vars(w))
+            claim._cut_offsets = w._cut_offsets + (np.arange(len(w._cut_offsets)) > frame)
+            claim._cut_cells = np.insert(w._cut_cells, at, cell)
+            claim._cut_kg = np.insert(w._cut_kg, at, 0.003 * _SAND.density * dx**2)
+            assert not list(checks._standing_cuts(claim, ends))[frame]
+    assert crossed
+
+
+def _continued(w, ends, frame, later):
+    """Keep the first frames, then add (lip, heights by cell, pickup by cell) for each later one."""
+    a, b = w._offsets[frame], w._cut_offsets[frame]
+    ground = [h for _, h, _ in later]
+    picked = [kg for *_, kg in later]
+    flat = [z for h in ground for z in h.values()]
+    g = SimpleNamespace(**vars(w))
+    g._offsets = np.r_[w._offsets[: frame + 1], a + np.cumsum([len(h) for h in ground])]
+    g._cells = np.r_[w._cells[:a], np.array([c for h in ground for c in h], int)]
+    g._values = np.vstack([w._values[:a], np.column_stack((flat, np.zeros(len(flat))))])
+    g._cut_offsets = np.r_[w._cut_offsets[: frame + 1], b + np.cumsum([len(k) for k in picked])]
+    g._cut_cells = np.r_[w._cut_cells[:b], np.array([c for k in picked for c in k], int)]
+    g._cut_kg = np.r_[w._cut_kg[:b], [kg for k in picked for kg in k.values()]]
+    return list(checks._standing_cuts(g, [*ends[:frame], *(lip for lip, *_ in later)]))[-1]
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+def test_soil_that_arrives_after_the_lip_adds_no_credit(dx):
+    w, ends, shaved, _ = _shaved_wall(dx)
+    for frame in shaved[:-1]:
+        cell = w._cut_cells[w._cut_offsets[frame]]
+        ground = w._values[w._offsets[frame] + cell, 0] + 0.02
+        tip, across = ends[frame]
+        lips = [(tip + [-0.1 * dx * k, 0, 0.4 * dx * k], across) for k in (1, 2)]
+        claim = {cell: 0.001 * _SAND.density * dx**2}
+        later = [(lips[0], {cell: ground}, {}), (lips[1], {cell: ground - 0.001}, claim)]
+        assert not _continued(w, ends, frame + 1, later)
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+@pytest.mark.parametrize("step", [(0, 0, 0), (0, 0, 0.5), (0, 0, 4), (0.01, 0, 0.5)])
+def test_lip_that_stops_moving_forward_drops_its_claim(dx, step):
+    w, ends, shaved, _ = _shaved_wall(dx)
+    for frame in shaved[:-1]:
+        picked = slice(*w._cut_offsets[frame : frame + 2])
+        claim = dict(zip(w._cut_cells[picked], w._cut_kg[picked], strict=True))
+        tip, across = ends[frame]
+        on = (tip + [-0.01 * dx, 0, 0], across)
+        within_a_cell = np.linalg.norm(tip - ends[frame - 1][0]) < dx
+        moving = _continued(w, ends, frame, [(ends[frame], {}, {}), (on, {}, claim)])
+        assert moving == within_a_cell
+        off = (tip + dx * np.array(step), across)
+        for wait in (0, 1, 100):
+            later = [(ends[frame], {}, {}), *[(off, {}, {})] * wait, (off, {}, claim)]
+            assert not _continued(w, ends, frame, later)
+
+
+def test_lip_above_the_soil_never_collects_a_little_in_many_frames():
+    n, dx, frames = 40, 0.1, 100
+    across = np.array([0.0, 1.0, 0.0])
+    lips = [(np.array([0.5 * np.sin(i / 5), 0.0, 0.3]), across) for i in range(frames)]
+    cells = np.arange(14, 26) * n + 20
+    w = SimpleNamespace(
+        job=None,
+        soil=_SAND,
+        _dx=dx,
+        height=np.zeros((n, n)),
+        _offsets=np.zeros(frames + 1, int),
+        _cells=np.zeros(0, int),
+        _values=np.zeros((0, 2)),
+        _cut_offsets=np.arange(frames + 1) * len(cells),
+        _cut_cells=np.tile(cells, frames),
+        _cut_kg=np.full(frames * len(cells), 1.5e-4),
+    )
+    assert not any(checks._standing_cuts(w, lips))
+
+
+@pytest.mark.parametrize(("soil", "kg"), [(0.0, 0.016), (0.0, 1e-6), (2**-20, 1.0)])
+def test_bed_floor_supplies_no_more_than_the_soil_on_it(soil, kg):
+    n, cell = 40, 820
+    w = SimpleNamespace(
+        job=None,
+        soil=_SAND,
+        _dx=0.1,
+        height=np.zeros((n, n)),
+        _offsets=np.arange(4),
+        _cells=np.full(3, cell),
+        _values=np.array([[soil - 2, 0.01], [soil - 2, 0.01], [-2, 0.009]]),
+        _cut_offsets=np.array([0, 0, 0, 1]),
+        _cut_cells=np.array([cell]),
+        _cut_kg=np.array([kg]),
+    )
+    for z in (0.0, -2.0):
+        ends = [(np.array([x, 0.0, z]), np.array([0.0, 1.0, 0.0])) for x in (0.15, 0.1, 0.0)]
+        assert list(checks._standing_cuts(w, ends)) == [True, True, False]
