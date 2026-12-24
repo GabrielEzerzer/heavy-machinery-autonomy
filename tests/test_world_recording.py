@@ -138,11 +138,16 @@ def test_grams_settling_through_a_balanced_patch_are_not_a_transfer(trace):
     w = Dig(replay=trace)
     impacts = _impacts(w, 1)
     tip = w.data.site("bucket_tip").xpos
-    cells = 100 * len(w.height) + np.array([92, 98, 99, 104])
-    for settled, balanced in ((0.0003, True), (0.002, False)):
-        net = np.array([-settled, -0.05, 0.05, settled])
+    row = np.array([92, 98, 99, 104])
+    for rows, settled, balanced in (
+        ([100], 0.0003, True),
+        ([100], 0.002, False),
+        ([100, 112], 0.0009, False),
+    ):
+        cells = np.concatenate([i * len(w.height) + row for i in rows])
+        net = np.tile([-settled, -0.05, 0.05, settled], len(rows))
         exchange = cells, net, np.zeros_like(net)
-        assert _balanced_transfers(w, tip, exchange, impacts, 0, 0) is balanced
+        assert _balanced_transfers(w, tip, exchange, impacts, 0, 0) == balanced
 
 
 @pytest.mark.parametrize(
