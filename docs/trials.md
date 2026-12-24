@@ -74,7 +74,33 @@ def evaluate(driver, job, archive):
 
 Give the driver only the assignment and sensor packet. The assignment describes the floor, bank slope, receiving zone and tolerances. The initial bed, target raster outside the floor, seed, soil, true pose, forced stops and scoring data belong to the evaluator. For paired tests, reset the driver history too.
 
-A step takes one row per machine. Supply absolute targets in radians for swing within ±π, boom, arm and bucket within [joint travel](world.md#inspect-the-excavator), then left and right belt speeds up to ±5.5 km/h expressed in m/s. The hydraulic circuit follows the targets. Invalid commands raise before advancing. Each step lasts 1/32 s. The default horizon is 2,304 decisions. Batches reset and finish together. Evaluate variable stopping times with one site per run. A batch stop gives no individual stop reason. A dynamics exception invalidates the block. Discard its samples, retain the inputs and reset before continuing. For a suspect lane, use `read_inputs(path)` to recover the constructor settings, jobs, actions and claims. Set `count=1` and replay that lane separately to isolate it.
+A step takes one row per machine. Supply absolute targets in radians for swing within ±π, boom, arm and bucket within [joint travel](world.md#inspect-the-excavator), then left and right belt speeds up to ±5.5 km/h expressed in m/s. The hydraulic circuit follows the targets. Invalid commands raise before advancing. Each step lasts 1/32 s. The default horizon is 2,304 decisions. The sites of a `Trials` batch reset and finish together. Use [`Worlds`](#run-many-sites-at-once) when they stop at different times. A batch stop gives no individual stop reason. A dynamics exception invalidates the block. Discard its samples, retain the inputs and reset before continuing. For a suspect lane, use `read_inputs(path)` to recover the constructor settings, jobs, actions and claims. Set `count=1` and replay that lane separately to isolate it.
+
+## Run many sites at once
+
+Collect training data without cameras through `Worlds`. All sites share each physics step on one CUDA device, but every site has its own job, clock, score and archive, so one can finish or fail while its neighbours keep digging.
+
+```python
+from hma.world.worlds import Worlds
+
+def collect(policy, jobs, decisions, count=32):
+    env = Worlds(count, dx=0.1)
+    try:
+        packets = env.reset({world: next(jobs) for world in range(count)})
+        for _ in range(decisions):
+            packets, faults = env.step(policy(packets))
+            done = [*faults, *(w for w in packets if env.tick[w] == env.horizon)]
+            for world in set(done) - set(faults):
+                env.finish(world)
+            if done:
+                packets |= env.reset({world: next(jobs) for world in done})
+    finally:
+        env.close()
+```
+
+`step` takes one row of targets per world and ignores the rows of idle ones. It returns the packets of the worlds still running, and a reason for each world whose attempt just failed a simulation check. A failed attempt has no score. Discard its samples. An error of the physics step itself ends every attempt and is raised.
+
+`finish(world, claimed=...)` scores one attempt, `stop(*worlds, reason=...)` ends attempts without a score and `save_inputs(world, path)` writes the same archive as a single trial. Read `terrain.height` or `state()` for a reward before the next `step` or `reset` replaces them. `Worlds` stores no per-step trace. Replay an archive in `Trials` with `record=True` to inspect that dig. `Trials` with one site is the reference that a world in a batch has to match.
 
 ## What the controller sees
 

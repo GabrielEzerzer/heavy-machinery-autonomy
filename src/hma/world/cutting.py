@@ -521,6 +521,10 @@ def _cut(
         state.error[w] = 1
         return
     path = paths[w]
+    tip_speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), edge - origin)
+    state.launch[w].cutter = wp.vec3d(path.cutter)
+    state.launch[w].side = wp.vec3d(0.485 * span)
+    state.launch[w].speed = wp.vec3d(tip_speed)
     centre = path.centre
     outlet = wp.transform_vector(bucket, _TIP - _CENTRE)
     opening = edge
@@ -705,19 +709,6 @@ def _cut(
             state.error[w] = 1
     weight = wp.vec3(0.0, 0.0, -_G * float(carried))
     wrench[w, 1] = contact + wp.spatial_vector(wp.cross(centre, weight), weight)
-
-
-@wp.kernel
-def _clear_subcells(
-    mask: wp.array(dtype=wp.bool),
-    subcells: wp.array4d(dtype=float),
-    cut_kg: wp.array3d(dtype=wp.float64),
-):
-    w, i, j, k = wp.tid()
-    if mask[w]:
-        subcells[w, i, j, k] = 0.0
-        if k == 0 and cut_kg:
-            cut_kg[w, i, j] = wp.float64(0.0)
 
 
 @wp.kernel
@@ -921,13 +912,11 @@ class Cutting:
             mask = np.ones(self.count, dtype=bool)
         if mask.shape != (self.count,) or mask.dtype != np.bool_:
             raise ValueError("Expected one boolean per world")
+        for cells in (self._subcells, self.cut_kg):
+            if cells is not None:
+                for w in np.flatnonzero(mask).tolist():
+                    cells[w].zero_()
         selected = wp.array(mask, dtype=wp.bool, device=self.device)
-        wp.launch(
-            _clear_subcells,
-            self._subcells.shape,
-            [selected, self._subcells, self.cut_kg],
-            device=self.device,
-        )
         wp.launch(
             _reset,
             self.count,
