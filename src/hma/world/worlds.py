@@ -50,7 +50,7 @@ class _World(Trials):
 
     def __init__(self, block, i):
         self.__dict__.update(vars(block))
-        self.count = 1
+        self.count, self._index = 1, i
         self._engine = _engine(block._engine, i)
         self._terrain = self._engine.terrain
         self._traces = []
@@ -65,7 +65,8 @@ class _World(Trials):
 
     def fail(self, error):
         """End this attempt alone and return the reason."""
-        self._failed(error)
+        reason = str(error).replace("in worlds [0]", f"in worlds [{self._index}]")
+        self._failed(type(error)(reason))
         self.close()
         return self._attempt["reason"]
 
