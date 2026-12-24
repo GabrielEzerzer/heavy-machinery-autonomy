@@ -7,6 +7,7 @@ sensor here observes them. The machine model holds nominal dimensions and no sim
 """
 
 from collections import Counter, deque
+from functools import lru_cache
 from typing import NamedTuple
 
 import mujoco as mj
@@ -22,6 +23,7 @@ GYRO_JITTER, FORCE_JITTER = 0.012, 0.15
 TILT_GAIN = 0.05
 MAX_AGE_S, MAX_TILT, MAX_TRAVEL_M = 0.25, np.radians(5), 0.05
 MACHINE_MARGIN, BUCKET_MARGIN = 0.06, 0.15
+RUN, SLACK_M, FAR_M = 64, 1e-9, 50.0
 
 
 class Exposure(NamedTuple):
@@ -43,11 +45,16 @@ class Tool(NamedTuple):
 
 
 def rays(matrix, shape):
-    """Direction of each pixel centre in the optical frame, scaled to unit depth."""
+    """Direction of each pixel centre in the optical frame, scaled to unit depth. Read-only."""
+    return _rays(matrix[0, 0], matrix[1, 1], matrix[0, 2], matrix[1, 2], tuple(shape))
+
+
+@lru_cache(maxsize=4)
+def _rays(fx, fy, cx, cy, shape):
     rows, columns = np.indices(shape)
-    x = (columns + 0.5 - matrix[0, 2]) / matrix[0, 0]
-    y = (rows + 0.5 - matrix[1, 2]) / matrix[1, 1]
-    return np.stack([x, y, np.ones(shape)], axis=-1)
+    out = np.stack([(columns + 0.5 - cx) / fx, (rows + 0.5 - cy) / fy, np.ones(shape)], axis=-1)
+    out.flags.writeable = False
+    return out
 
 
 def _tilt(roll, pitch):
@@ -130,21 +137,60 @@ class Onboard:
         self._history.append((time_s, joint, level, moved or np.abs(self._angles).max() > MAX_TILT))
         return Tool(time_s, self.bucket(joint) @ level.T, float(joint[1:].sum()))
 
+    def _inside(self, points, square, k):
+        """Indices of the points inside padded box k. Always pass the whole cloud."""
+        d, m = self._rig.data, self._rig.model
+        i, margin = self._boxes[k], self._margin[k]
+        axes = d.geom_xmat[i].reshape(3, 3)
+        half = m.geom_aabb[i, 3:] + margin
+        centre = d.geom_xpos[i] + axes @ m.geom_aabb[i, :3]
+        near = np.flatnonzero(square - 2 * points @ centre < half @ half - centre @ centre)
+        if not len(near):
+            return near
+        return near[(np.abs((points[near] - centre) @ axes) < half).all(axis=1)]
+
     def _masked(self, points, joint):
+        """Drop runs of neighbouring points that miss a padded box and test only the rest.
+
+        A quick verdict counts only when every coordinate clears the box faces by SLACK_M, far more
+        than float64 rounding can move it within FAR_M. Otherwise _inside decides that box on the
+        whole cloud, because the last bits of a matrix product can depend on how its rows are
+        grouped. Other number types and ranges always take that path.
+        """
         self._rig._place(joint)
         d, m = self._rig.data, self._rig.model
-        mask = np.zeros(len(points), bool)
-        square = np.einsum("ij,ij->i", points, points)
-        for i, margin in zip(self._boxes, self._margin, strict=True):
-            axes = d.geom_xmat[i].reshape(3, 3)
-            half = m.geom_aabb[i, 3:] + margin
-            centre = d.geom_xpos[i] + axes @ m.geom_aabb[i, :3]
-            near = np.flatnonzero(square - 2 * points @ centre < half @ half - centre @ centre)
-            if not len(near):
-                continue
-            inside = (np.abs((points[near] - centre) @ axes) < half).all(axis=1)
-            mask[near[inside]] = True
-        return mask
+        count = len(points)
+        mask = np.zeros((-(-count // RUN), RUN), bool)
+        unsure = range(len(self._boxes))
+        if points.dtype == np.float64 and (
+            points.min(initial=0) > -FAR_M and points.max(initial=0) < FAR_M
+        ):
+            unsure = []
+            tiles = np.empty((3, mask.size))
+            tiles[:, :count] = points.T
+            tiles[:, count:] = points[-1:].T
+            tiles = tiles.reshape(3, *mask.shape)
+            low, high = tiles.min(axis=2), tiles.max(axis=2)
+            axes = d.geom_xmat[self._boxes].reshape(-1, 3, 3).transpose(0, 2, 1)
+            box = m.geom_aabb[self._boxes]
+            half = (box[:, 3:] + self._margin[:, None])[:, :, None]
+            centre = axes @ d.geom_xpos[self._boxes][:, :, None] + box[:, :3, None]
+            gap = np.abs(axes @ ((low + high) / 2) - centre) - np.abs(axes) @ ((high - low) / 2)
+            touched = (gap < half + SLACK_M).all(axis=1)
+            for k in np.flatnonzero(touched.any(axis=1)):
+                rows = np.flatnonzero(touched[k])
+                local = axes[k] @ tiles[:, rows].reshape(3, -1) - centre[k]
+                depth = (half[k] - np.abs(local)).min(axis=0)
+                if (np.abs(depth) <= SLACK_M).any():
+                    unsure.append(k)
+                else:
+                    mask[rows] |= (depth > 0).reshape(-1, RUN)
+        mask = mask.reshape(-1)
+        if len(unsure):
+            square = np.einsum("ij,ij->i", points, points)
+            for k in unsure:
+                mask[self._inside(points, square, k)] = True
+        return mask[:count]
 
     def _exposure(self, packet):
         time_s = packet["depth_time_s"]
