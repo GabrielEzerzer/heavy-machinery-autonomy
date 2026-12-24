@@ -613,10 +613,12 @@ class Avalanche:
 
     def reset(self, mask=None):
         if mask is None:
+            self._dirty_ceiling.fill_(1)
             self.clock.zero_()
             return
         if not isinstance(mask, np.ndarray) or mask.shape != self.clock.shape or mask.dtype != bool:
             raise ValueError("Expected one boolean per world")
+        self._dirty_ceiling.fill_(1)
         wp.launch(
             _reset,
             self.clock.shape,
