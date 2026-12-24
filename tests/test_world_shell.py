@@ -414,6 +414,46 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
             assert a.numpy().tobytes() == b.numpy().tobytes()
 
 
+def test_skipping_clear_steel_never_changes_the_result(grid):
+    rng = np.random.default_rng(5)
+    quick, full = Bed(grid, 8), Bed(grid, 8)
+    full.shell._boxes[0].fill_(-100.0)
+    full.shell._boxes[1].fill_(100.0)
+    full.shell._groups[1].fill_(100.0)
+    n = quick.h.shape[1]
+    x = grid[1] * (np.arange(n) - (n - 1) / 2)
+    tilt = rng.uniform(-0.5, 0.5, (8, 2, 1, 1))
+    ground = tilt[:, 0] * x[:, None] + tilt[:, 1] * x + rng.uniform(-0.1, 0.1, (8, n, n))
+    quick.h.assign(ground)
+    full.h.assign(ground)
+    skipped = 0
+    for _ in range(4):
+        turn = rng.normal(size=(8, 4))
+        turn /= np.linalg.norm(turn, axis=1, keepdims=True)
+        place = rng.uniform([-1, -1, -0.6], [1, 1, 1.2], (8, 3))
+        place[:2, 0] += 9.5
+        place[:, 2] += tilt[:, 0, 0, 0] * place[:, 0] + tilt[:, 1, 0, 0] * place[:, 1]
+        for bed in (quick, full):
+            bed.pose.numpy()[:, 1] = np.c_[place, turn]
+        for speed in (3.0, 0.3):
+            twist = rng.uniform(-speed, speed, (8, 6))
+            for bed in (quick, full):
+                bed.v.numpy()[:, 1] = twist
+                bed.apply()
+            for a, b in (
+                (quick.h, full.h),
+                (quick.c, full.c),
+                (quick.f, full.f),
+                (quick.shell.stored, full.shell.stored),
+            ):
+                assert a.numpy().tobytes() == b.numpy().tobytes()
+            counts = [bed.shell.bed.chunk_count.numpy().sum() for bed in (quick, full)]
+            assert counts[0] <= counts[1]
+            skipped += counts[1] - counts[0]
+    assert quick.f.numpy().any()
+    assert skipped > 0
+
+
 @pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
 def test_cuda_graph_matches_cpu(grid):
     cpu = Bed(grid, 3)
