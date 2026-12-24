@@ -58,7 +58,11 @@ def _collect(
 
 
 class Batch:
-    """Advance tracked machines together. A terrain hook enqueues its kernels during capture."""
+    """Advance tracked machines together. A terrain hook enqueues its kernels during capture.
+
+    Every batch has its own stream, so the device can run the blocks of several at once. Outside
+    launch and collect all of its work is finished, and its arrays can be read on any stream.
+    """
 
     def __init__(
         self, model, count, *, device="cuda:0", terrain=None, power=hydraulic.RATED, priority=None
@@ -90,7 +94,8 @@ class Batch:
             raise ValueError("Terrain must match the model, timestep, device and world count")
         if terrain is None and model.nhfield:
             raise ValueError("The digging model requires terrain")
-        with wp.ScopedDevice(self.device):
+        self._stream = wp.Stream(self.device)
+        with wp.ScopedStream(self._stream):
             self._clearance = Clearance(model).cuda()
             self.m = mjw.put_model(model)
             self.m.opt.deterministic = mjw.DeterminismType.CONTACTS | mjw.DeterminismType.CONSTRAINT
@@ -118,7 +123,7 @@ class Batch:
             not isinstance(mask, np.ndarray) or mask.shape != (self.count,) or mask.dtype != bool
         ):
             raise ValueError("Expected a boolean reset mask with one entry per world")
-        with wp.ScopedDevice(self.device):
+        with wp.ScopedStream(self._stream):
             keys = np.zeros(self.count, np.int32)
             if mask is not None:
                 keys[~mask] = -1
@@ -270,7 +275,7 @@ class Batch:
         data = data.reshape(len(data), self.count, -1)
         if set(soil) - set(SOIL):
             raise ValueError(f"Expected soil arrays among {SOIL}")
-        with wp.ScopedDevice(self.device):
+        with wp.ScopedStream(self._stream):
             buffer = self._commands
             if buffer is None or buffer.shape[2] != data.shape[2] or buffer.shape[0] < len(data):
                 buffer = wp.empty(data.shape, dtype=wp.float64)
@@ -304,7 +309,7 @@ class Batch:
 
     def snapshot(self):
         """Copy the current poses, velocities, actuator torques and oil samples to the host."""
-        with wp.ScopedDevice(self.device):
+        with wp.ScopedStream(self._stream):
             q, v, ctrl = (
                 a.numpy().astype(np.float64) for a in (self.d.qpos, self.d.qvel, self.d.ctrl)
             )
