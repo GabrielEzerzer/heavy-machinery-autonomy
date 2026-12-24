@@ -917,5 +917,8 @@ class Shell:
             bed.has_stored.zero_()
             args = [selected, self.stored, bed.has_stored, bed.chunk_stored]
             wp.launch(_reset, bed.chunk_stored.shape, args, device=device)
-        for scratch in (bed.flow, bed.depth, bed.relief, bed.out, bed.gain):
-            scratch.zero_()
+        scratch = [bed.flow, bed.depth, bed.relief, bed.out, bed.gain]
+        if self.work is not None:
+            scratch.append(self.work.hits)
+        for array in scratch:
+            array.zero_()

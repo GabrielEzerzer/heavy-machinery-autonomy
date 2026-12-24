@@ -367,9 +367,21 @@ def test_lifting_clear_or_resetting_leaves_nothing_for_the_next_step(grid):
 
 
 @pytest.mark.parametrize("mask", [None, [True, False]])
-@pytest.mark.parametrize("prior, stop", [(0, None), (1, "_contact"), (0, "_push"), (0, "_commit")])
+@pytest.mark.parametrize(
+    "parallel, prior, stop",
+    [
+        (False, 0, None),
+        (False, 1, "_contact"),
+        (False, 0, "_push"),
+        (False, 0, "_commit"),
+        (True, 0, None),
+        (True, 1, "_rank"),
+        (True, 0, "_push"),
+        (True, 0, "_commit"),
+    ],
+)
 def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
-    grid, monkeypatch, prior, stop, mask
+    grid, monkeypatch, parallel, prior, stop, mask
 ):
     from hma.world import shell
 
@@ -380,7 +392,7 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
             raise KeyboardInterrupt
         return launch(kernel, *args, **kwargs)
 
-    used, fresh = Bed(grid, 2), Bed(grid, 2)
+    used, fresh = (Bed(grid, 2, parallel=parallel) for _ in range(2))
     used.v.numpy()[:, 1, 3:] = [0, 1, -0.5]
     for _ in range(prior):
         used.apply()
@@ -392,12 +404,16 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
             used.apply()
     if stop in ("_push", "_commit"):
         assert used.shell.bed.flow.numpy().any(axis=(1, 2, 3)).all()
+    if stop == "_rank":
+        assert used.shell.work.hits.numpy().any(axis=(1, 2)).all()
     energy = used.shell.stored.numpy().copy()
     assert energy.any(axis=1).all()
     chosen = np.array([True, True] if mask is None else mask)
     energy[chosen] = 0
     used.shell.reset(None if mask is None else chosen)
     np.testing.assert_array_equal(used.shell.stored.numpy(), energy)
+    if parallel:
+        assert not used.shell.work.hits.numpy().any()
     fresh.h.assign(used.h)
     fresh.c.assign(used.c)
     for z, velocity in ((3, [1, 0, -0.5]), (0.75, [0, 0, 0.1]), (0.75, [1, 0, -0.5])):
