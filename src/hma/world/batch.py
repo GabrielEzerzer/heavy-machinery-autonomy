@@ -1,5 +1,7 @@
 """CUDA-resident hydraulic cycles with independent inputs and keyframe resets."""
 
+from functools import cache
+
 import mujoco_warp as mjw
 import numpy as np
 import warp as wp
@@ -107,7 +109,8 @@ class Batch:
             self.oil = self._samples.view(packed).view(wp.float64)
             self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
             self._report = wp.empty(count, dtype=Report)
-            self._commands = self._end = None
+            self._commands = self._end = self._unread = None
+            self._host = {}
             self.reset()
 
     def reset(self, mask=None):
@@ -239,6 +242,11 @@ class Batch:
 
         The host copy also stays in self.report until the next reset or step.
         """
+        self.launch(commands, valves=valves)
+        return self.collect()
+
+    def launch(self, commands, *, valves=False):
+        """Start the block and return at once. Collect it before launching or resetting again."""
         data = np.asarray(commands, dtype=np.float64, order="C")
         shape = (self.count, 6, 2) if valves else (self.count, 6)
         if data.shape[1:] != shape or not len(data) or not np.isfinite(data).all():
@@ -265,8 +273,41 @@ class Batch:
             if self._end is None:
                 self._end = self._capture_end()
             wp.capture_launch(self._end)
+
+    def collect(self):
+        """Wait for the launched block and return each world's report."""
+        with wp.ScopedDevice(self.device):
             self.report = self._report.numpy()
         return self.report
+
+    def soil(self, *names):
+        """Start copying soil arrays to the host. Call the result to wait for them.
+
+        They hold the soil as it was at this call, even if a later block is already running.
+        """
+        t = self.terrain
+        source = dict(
+            height=t.height,
+            compaction=t.compaction,
+            inventory=t.tool.inventory,
+            airborne=t.tool.airborne,
+        )
+        if self._unread is not None:
+            self._unread()
+        with wp.ScopedDevice(self.device):
+            for name in names:
+                if name not in self._host:
+                    self._host[name] = wp.empty_like(source[name], device="cpu", pinned=True)
+                wp.copy(self._host[name], source[name])
+            copied = wp.record_event()
+
+        @cache
+        def read():
+            wp.synchronize_event(copied)
+            return {name: self._host[name].numpy().copy() for name in names}
+
+        self._unread = read
+        return read
 
     def snapshot(self):
         """Copy the current poses, velocities, actuator torques and oil samples to the host."""

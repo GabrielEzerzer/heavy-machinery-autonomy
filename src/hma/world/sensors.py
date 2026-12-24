@@ -17,7 +17,7 @@ _BIAS = _channels(0.0015, 0.002, 50_000, 0.003, 0.05)
 _NOISE = _channels(0.0005, 0.005, 20_000, 0.002, 0.03)
 _STEP = _channels(0.001, 0.002, 10_000, 0.001, 0.01)
 _SCALE = np.repeat([np.pi, 30, 1, 4, 35e6, 1, 9.81], [4, 2, 4, 2, 12, 3, 3])
-_STATE = "Expected a finite tracked state, unit quaternion and twelve pressures"
+UNREADABLE = "Expected a finite tracked state, unit quaternion and twelve pressures"
 _SIGNALS = ("joint", "track", "velocity", "pressure", "gyro", "specific_force")
 
 
@@ -45,8 +45,17 @@ class Sensors:
         """
         q, v, pressure = (np.asarray(a, dtype=float) for a in (q, v, pressure))
         if q.shape != (21,) or v.shape != (20,) or pressure.shape != (6, 2):
-            raise ValueError(_STATE)
+            raise ValueError(UNREADABLE)
         return observe([self], [tick], q[None], v[None], pressure[None])[0]
+
+
+def readable(q, v, pressure):
+    """Whether each world has a finite state and a unit quaternion."""
+    q, v, pressure = (np.asarray(a, dtype=float) for a in (q, v, pressure))
+    finite = np.logical_and.reduce([np.isfinite(a).all(axis=1) for a in (q, v, pressure)])
+    unit = np.zeros(len(q), bool)
+    unit[finite] = abs((q[finite, 3:7] ** 2).sum(axis=1) - 1) <= 1e-4
+    return unit
 
 
 def observe(sensors, ticks, q, v, pressure):
@@ -60,9 +69,8 @@ def observe(sensors, ticks, q, v, pressure):
     count = len(sensors)
     q, v, pressure = (np.asarray(a, dtype=float) for a in (q, v, pressure))
     pressure = pressure.reshape(count, 12)
-    finite = all(np.isfinite(a).all() for a in (q, v, pressure))
-    if not finite or (abs((q[:, 3:7] ** 2).sum(axis=1) - 1) > 1e-4).any():
-        raise ValueError(_STATE)
+    if not readable(q, v, pressure).all():
+        raise ValueError(UNREADABLE)
 
     felt, noise = np.empty((count, 3)), np.zeros((count, _BIAS.size))
     rotation, bias = np.empty(9), np.zeros_like(noise)

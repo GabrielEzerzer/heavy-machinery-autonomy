@@ -100,7 +100,7 @@ def collect(policy, jobs, decisions, count=32):
 
 `step` takes one row of targets per world and ignores the rows of idle ones. It returns the packets of the worlds still running, and a reason for each world whose attempt just failed a simulation check. A failed attempt has no score. Discard its samples. An error of the physics step itself ends every attempt and is raised.
 
-`finish(world, claimed=...)` scores one attempt, `stop(*worlds, reason=...)` ends attempts without a score and `save_inputs(world, path)` writes the same archive as a single trial. Read `terrain.height` or `state()` for a reward before the next `step` or `reset` replaces them. `Worlds` stores no per-step trace. Replay an archive in `Trials` with `record=True` to inspect that dig. `Trials` with one site is the reference that a world in a batch has to match.
+`finish(world, claimed=...)` scores one attempt, `stop(*worlds, reason=...)` ends attempts without a score and `save_inputs(world, path)` writes the same archive as a single trial. Read `terrain.height` or `state()` for a reward before the next `step` or `reset` replaces them. To keep the device busy, split `step` into `send`, `receive` and `packets`. After `receive`, end the attempts that should stop, call `soil(...)` for the arrays you need and `send` the next decision. Then read `packets` and the soil copy while it runs. They still describe the decision that was received. `Worlds` stores no per-step trace. Replay an archive in `Trials` with `record=True` to inspect that dig. `Trials` with one site is the reference that a world in a batch has to match.
 
 ## What the controller sees
 
