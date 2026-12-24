@@ -11,6 +11,6 @@ Use the [engineering diagrams](../../design/direction.md#trace-a-missed-trench) 
 | States to verdict | [Trace](world/recording.py) → [event checks](world/verify.py) and [score](world/scoring.py) | [Missing and damaged evidence](../../tests/test_world_recording.py) |
 | Commands to a fresh run | [read_inputs](world/trials.py) → [experiment](world/experiment.py) | [Replay the same site](../../docs/trials.md#run-the-same-site-twice) |
 
-`world` runs V2. [Geometry](machine/kinematics.py), [ratings](machine/cylinders.py), [lift charts](machine/statics.py) and [assets](machine/assets/) are shared. [Study hydraulics](hydraulics/), [instruction checks](task/) and [training](train/) belong to V1. The [machine demo](machine/demo.py) and [timing command](machine/throughput.py) use those hydraulics.
+[world](world/) runs the simulation. [machine](machine/) holds its [geometry](machine/kinematics.py), [ratings](machine/cylinders.py), [lift chart](machine/statics.py), [mass budgets](machine/mass.py) and [source model](machine/assets/). [The machine](../../docs/machine.md) gives their sources.
 
 [Planning and skills](../../design/direction.md#who-decides-what-happens-next) are proposed. The [interrupted pour](world/challenge.py) is a feedback test.

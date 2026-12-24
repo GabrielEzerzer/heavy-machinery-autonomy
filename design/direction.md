@@ -2,9 +2,9 @@
 
 Give an excavator a target surface, a work boundary and a destination for displaced material. It must finish the job on an unfamiliar site without an operator choosing its moves. A trench has to reach the specified depth along its length. A truck has to receive the requested material. Grading has to leave the specified surface.
 
-These are design goals. [V1](../docs/results.md) measured propping and turning in simulation. Nothing here establishes performance or safety on a real excavator.
+These are design goals. [V1](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/blob/v1.0.0/docs/results.md) measured propping and turning in simulation. Nothing here establishes performance or safety on a real excavator.
 
-Physical and mathematical correctness comes first, followed by autonomy, local computing performance, scientific understanding and presentation. Reconsider each V1 component from its physical assumptions and replace it where the evidence warrants. Suspended loads are outside the scope of V2.
+Physical and mathematical correctness comes first, followed by autonomy, local computing performance, scientific understanding and presentation. Suspended loads are outside the scope of V2.
 
 ## Trace a missed trench
 
@@ -14,17 +14,14 @@ A driver can exhaust its commands, leave a ridge and claim a finish. Start with 
 
 ```mermaid
 flowchart LR
-    Data["machine · ratings and kinematics"] --> V2["world · excavation"]
-    Mesh["machine · assets and mass"] --> V2
-    Data --> Study["V1 · hydraulics and task"]
-    Mesh --> Study
-    Study --> Runs["V1 · training and demos"]
-    V2 --> Chart["stability.chart"]
+    Data["machine · ratings and kinematics"] --> World["world · excavation"]
+    Mesh["machine · assets and mass"] --> World
+    World --> Chart["stability.chart"]
 ```
 
-[Joint geometry](../src/hma/machine/kinematics.py), [swing ratings](../src/hma/machine/cylinders.py), [lift ratings](../src/hma/machine/statics.py) and [assets with attribution](../src/hma/machine/assets/) belong to the shared machine. V2 uses them in [articulation](../src/hma/world/articulation.py), [transmission](../src/hma/world/transmission.py) and the [lift chart](../src/hma/world/stability.py). Check both [support lines](../tests/test_world_stability.py) and [study capacity lookups](../tests/test_task_body.py) after a rating change.
+[Joint geometry](../src/hma/machine/kinematics.py), [swing ratings](../src/hma/machine/cylinders.py), [lift ratings](../src/hma/machine/statics.py) and [assets with attribution](../src/hma/machine/assets/) belong to the machine. The world uses them in [articulation](../src/hma/world/articulation.py), [transmission](../src/hma/world/transmission.py) and the [lift chart](../src/hma/world/stability.py). Check the [support lines](../tests/test_world_stability.py) and [digging forces](../tests/test_machine_cylinders.py) after a rating change.
 
-The [machine demo](../src/hma/machine/demo.py) and [timing command](../src/hma/machine/throughput.py) still use V1 hydraulics. [Import isolation](../tests/test_smoke.py) covers the V2 entry points and chart. [Removing V1](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/182) also requires a clean installation, replay against the intact build and a retrievable final working study revision.
+The propping and turning study, with its own hydraulics, training and instruction parser, is kept at [v1.0.0](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/tree/v1.0.0). Nothing here depends on it.
 
 ### What the driver can see
 
@@ -85,7 +82,7 @@ If the bucket tips but the receiving pile stays small, inspect `carried_kg` and 
 3. **Do the commands reproduce the states?** [Run the stored actions again](../docs/trials.md#run-the-same-site-twice). Look for `trace_compared: true` and `first_different_channel: null` in the [rerun](../src/hma/world/experiment.py). The [trial tests](../tests/test_world_trials.py) distinguish a command-only run from a recording with missing signals. Save inputs before reset. Check `original_attempt` for the batch outcome and any recorded cause. A rerun cannot recover a missing original score.
 4. **Can a previous check be reused?** [Qualification](../src/hma/world/qualify.py) checks the machine assets and compiled model before reusing a report. The [resume tests](../tests/test_world_recording.py) change a mesh by 1 mm and interrupt a measurement. An [unfinished attempt](../docs/verification.md#reproduce-a-disagreement) keeps its failure reason when available and prevents a retry in the same directory.
 
-When changing a capability, trace its callers and affected claims, update this map and run a control and a counterexample. Apply the [checks for that change](../docs/verification.md#choose-a-check). Before moving code, check source and asset coverage. The source digest visits only top-level Python files under `world`, `machine` and `hydraulics`.
+When changing a capability, trace its callers and affected claims, update this map and run a control and a counterexample. Apply the [checks for that change](../docs/verification.md#choose-a-check). Before moving code, check source and asset coverage. The source digest visits only top-level Python files under `world` and `machine`.
 
 ## Who decides what happens next?
 
@@ -106,7 +103,9 @@ The job specifies the result in a site coordinate frame. The first experiment as
 
 Give the controller the job tolerances. Keep the simulator's true terrain, poses, soil properties, machine parameters, seed and verdict out of its inputs. An independent scorer can read them. Label any training or diagnostic run with privileged information and evaluate the final system without it.
 
-The architecture is open. Before implementation, compare an end-to-end learned policy with a planner that delegates skills to separate controllers. The proposed planner works as follows.
+The intended division has three parts. A policy trained locally completes the whole dig, carry and deposit inside an assigned patch. A planner for the machine chooses the patch, the standing position and the next view. A site coordinator assigns work and space between machines. Policies receive only what onboard sensors have delivered so far and the map built from it. All three run against the one monitored simulator described above. None has been demonstrated yet.
+
+The design inside each part is open. Before implementation, compare an end-to-end learned policy with a planner that delegates skills to separate controllers. The proposed planner works as follows.
 
 1. **Survey.** Estimate pose, terrain height, obstacles and clearance around the arm and counterweight. Record how recently each patch was seen and how uncertain it is. An unseen patch still needs inspection.
 2. **Choose.** Compare reachable cuts, dump sites and standing positions. Account for travel, clearance, stability and a route out. Choose when to look again, turn the upper structure or move the tracks.

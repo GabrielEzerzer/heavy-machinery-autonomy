@@ -106,7 +106,7 @@ python -m hma.world.verify ../candidate.npz
 python -m hma.world --scene dig --replay ../candidate.npz
 ```
 
-The report identifies the exact recording by SHA-256. Keep it with the producing revision, device, package versions, settings and commands. The archive stores the model signature, commands, device and versions. The model signature identifies machine geometry and dynamics. The source digest covers Python files in the world, machine and hydraulics packages. Create a fresh recording after changing that code.
+The report identifies the exact recording by SHA-256. Keep it with the producing revision, device, package versions, settings and commands. The archive stores the model signature, commands, device and versions. The model signature identifies machine geometry and dynamics. The source digest covers Python files in the world and machine packages. Create a fresh recording after changing that code.
 
 Use the same commands and material for the previous accepted case and a finer integration step. For example, on CUDA run the following from the project root.
 

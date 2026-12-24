@@ -1,22 +1,18 @@
+"""Bucket-tip kinematics against the converted source model and the ZX120's listed envelope."""
+
 import math
 
 import mujoco
 import numpy as np
 import pytest
 
-from hma.machine import (
-    JOINT_LIMITS,
-    JOINT_NAMES,
-    TIP_SITE,
-    forward_kinematics,
-    inverse_kinematics,
-    load_scene,
-    machine_prefix,
-)
+from hma.machine import JOINT_LIMITS, JOINT_NAMES, forward_kinematics, inverse_kinematics
+from hma.machine.model import MACHINE_XML
 
 LISTED_REACH = 8.27
 LISTED_REACH_AT_GROUND = 8.14
 LISTED_DEPTH = 5.57
+SOURCE_LIMITS_DEG = {"boom": (-70.0, 44.0), "arm": (30.0, 152.0), "bucket": (-33.0, 143.0)}
 
 
 def random_poses(n: int, seed: int = 0) -> np.ndarray:
@@ -26,16 +22,23 @@ def random_poses(n: int, seed: int = 0) -> np.ndarray:
     return np.stack(cols, axis=1)
 
 
-def test_forward_kinematics_matches_mujoco_tip_site():
-    model = load_scene(1, weld=True)
+def test_forward_kinematics_matches_the_source_tip_site():
+    model = mujoco.MjModel.from_xml_path(str(MACHINE_XML))
     data = mujoco.MjData(model)
-    prefix = machine_prefix(0)
     for q in random_poses(50):
         for name, value in zip(JOINT_NAMES, q, strict=True):
-            data.qpos[model.joint(prefix + name).qposadr[0]] = value
+            data.joint(name).qpos[0] = value
         mujoco.mj_forward(model, data)
         position, _ = forward_kinematics(q)
-        np.testing.assert_allclose(data.site(prefix + TIP_SITE).xpos, position, atol=1e-9)
+        np.testing.assert_allclose(data.site("bucket_tip").xpos, position, atol=1e-9)
+
+
+def test_joint_limits_match_the_source():
+    model = mujoco.MjModel.from_xml_path(str(MACHINE_XML))
+    for name, degrees in SOURCE_LIMITS_DEG.items():
+        np.testing.assert_allclose(np.degrees(model.joint(name).range), degrees, atol=1e-6)
+        np.testing.assert_allclose(model.joint(name).range, JOINT_LIMITS[name], atol=1e-12)
+    assert not model.joint("swing").limited[0]
 
 
 def tip_in_front(q: np.ndarray) -> bool:

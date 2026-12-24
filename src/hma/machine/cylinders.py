@@ -7,7 +7,6 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import njit
 
 from hma.machine import kinematics
 
@@ -33,85 +32,9 @@ ROD = {"boom": 0.070, "arm": 0.080, "bucket": 0.070}
 COUNT = {"boom": 2, "arm": 1, "bucket": 1}
 CYLINDER_JOINTS = ("boom", "arm", "bucket")
 MAIN_RELIEF = 34.3e6
-PORT_RELIEF = {"boom": (37.3e6, 37.3e6), "arm": (37.3e6, 39.2e6), "bucket": (37.3e6, 39.2e6)}
 SWING_TORQUE = 34.0e3
 SWING_RELIEF = 32.3e6
 SWING_SPEED = 13.7 * 2.0 * math.pi / 60.0
-
-
-SEAL_TEST_ROD = 0.040
-SEAL_PRESSURE = np.array([6.3e6, 11.0e6, 16.0e6])
-SEAL_SPEED = np.array([0.05, 0.15, 0.30, 0.45])
-ROD_SEAL = np.array([[740.0, 1085.0, 1195.0], [630.0, 920.0, 990.0],
-                     [650.0, 905.0, 950.0], [660.0, 890.0, 930.0]])
-PISTON_SEAL = np.array([[120.0, 190.0, 285.0], [145.0, 195.0, 265.0],
-                        [200.0, 245.0, 310.0], [210.0, 255.0, 315.0]])
-SEAL_TABLES = np.stack([ROD_SEAL, PISTON_SEAL])
-SEAL_SHARE = 0.5
-SEAL_SCALES = SEAL_SHARE * np.array([[COUNT[j] * ROD[j] / SEAL_TEST_ROD for j in CYLINDER_JOINTS],
-                                     [COUNT[j] * BORE[j] / SEAL_TEST_ROD for j in CYLINDER_JOINTS]])
-_SPEED_INDEX = np.arange(len(SEAL_SPEED), dtype=float)
-_PRESSURE_INDEX = np.arange(len(SEAL_PRESSURE), dtype=float)
-_FIRST_STEP = SEAL_PRESSURE[1] - SEAL_PRESSURE[0]
-_LAST_STEP = SEAL_PRESSURE[-1] - SEAL_PRESSURE[-2]
-
-
-@njit(cache=True, error_model="numpy")
-def _interp(x, xp):
-    if x != x:
-        return x
-    last = xp.shape[0] - 1
-    if x < xp[0]:
-        return 0.0
-    if x >= xp[last]:
-        return float(last)
-    j = 0
-    while xp[j + 1] <= x:
-        j += 1
-    if xp[j] == x:
-        return float(j)
-    slope = 1.0 / (xp[j + 1] - xp[j])
-    value = slope * (x - xp[j]) + j
-    if value != value:
-        value = slope * (x - xp[j + 1]) + (j + 1)
-    return value
-
-
-@njit(cache=True, error_model="numpy")
-def _seal(head, rod, speed, speeds, pressures, tables, scales, first_step, last_step, out):
-    columns = scales.shape[1]
-    for k in range(out.shape[0]):
-        i = _interp(abs(speed[k]), speeds)
-        i0 = min(max(int(i), 0), speeds.shape[0] - 2)
-        a = i - i0
-        total = 0.0
-        for kind in range(2):
-            p = rod[k] if kind == 0 else abs(head[k] - rod[k])
-            below, above = p - pressures[0], p - pressures[-1]
-            below = below if below <= 0.0 or below != below else 0.0
-            above = above if above >= 0.0 or above != above else 0.0
-            j = _interp(p, pressures) + below / first_step + above / last_step
-            j0 = min(max(int(math.floor(j)), 0), pressures.shape[0] - 2)
-            b = j - j0
-            table = tables[kind]
-            low = table[i0, j0] * (1 - b) + table[i0, j0 + 1] * b
-            high = table[i0 + 1, j0] * (1 - b) + table[i0 + 1, j0 + 1] * b
-            force = low + a * (high - low)
-            force = force if force >= 0.0 or force != force else 0.0
-            term = scales[kind, k % columns] * force
-            total = term if kind == 0 else total + term
-        out[k] = total
-
-
-def seal_friction(head, rod, speed) -> np.ndarray:
-    head, rod, speed = np.broadcast_arrays(np.asarray(head, float), np.asarray(rod, float),
-                                           np.asarray(speed, float))
-    if head.shape[-1:] != (SEAL_SCALES.shape[1],):
-        raise ValueError(f"the last axis must hold the {SEAL_SCALES.shape[1]} cylinders")
-    out = np.empty(head.shape)
-    _seal(head.ravel(), rod.ravel(), speed.ravel(), SEAL_SPEED, SEAL_PRESSURE, SEAL_TABLES,
-          SEAL_SCALES, _FIRST_STEP, _LAST_STEP, out.reshape(-1))
-    return out
 
 
 def areas(joint: str) -> tuple[float, float]:
@@ -169,12 +92,3 @@ def cylinder_length(joint: str, q) -> tuple[np.ndarray, np.ndarray]:
     rel = x - fixed.reshape(2, *([1] * q.ndim))
     length = np.hypot(rel[0], rel[1])
     return length, (rel[0] * dx[0] + rel[1] * dx[1]) / length
-
-
-def joint_torque_limits(joint: str, q, pressure_push, pressure_pull) -> tuple[np.ndarray, ...]:
-    _, lever = cylinder_length(joint, q)
-    bore, annulus = areas(joint)
-    push = np.asarray(pressure_push, float) * bore * np.abs(lever)
-    pull = np.asarray(pressure_pull, float) * annulus * np.abs(lever)
-    extend_positive = lever > 0
-    return np.where(extend_positive, push, pull), np.where(extend_positive, pull, push)

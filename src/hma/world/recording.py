@@ -12,7 +12,7 @@ import numpy as np
 def provenance(device):
     root = Path(__file__).resolve().parent
     digest = hashlib.sha256()
-    for directory in (root, root.parent / "machine", root.parent / "hydraulics"):
+    for directory in (root, root.parent / "machine"):
         for path in sorted(directory.glob("*.py")):
             name = path.relative_to(root.parent).as_posix()
             digest.update(name.encode() + b"\0" + path.read_text(encoding="utf-8").encode())
