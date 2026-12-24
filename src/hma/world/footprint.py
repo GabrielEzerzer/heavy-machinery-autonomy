@@ -14,11 +14,19 @@ from hma.world.material import SAND
 _DEPTH = 2.0
 _DAMPING = 1.8e5
 _SHEAR_DAMPING = 7.0e4
+_WIDTH = 8
 
 
 @wp.func
 def _bounded(value: wp.vec3, limit: float):
     return value * wp.min(1.0, limit / wp.max(1.0e-12, wp.length(value)))
+
+
+@wp.struct
+class _Cell:
+    wrench: wp.spatial_vector
+    area: float
+    pull: float
 
 
 @wp.kernel
@@ -36,10 +44,11 @@ def _patch(
     friction: float,
     cohesion: float,
     history: wp.array3d(dtype=wp.vec4),
-    rows: wp.array3d(dtype=wp.spatial_vector),
-    drive: wp.array2d(dtype=wp.vec2),
+    width: int,
+    sides: wp.array3d(dtype=wp.int8),
+    cells: wp.array3d(dtype=_Cell),
 ):
-    w, row = wp.tid()
+    w, row, lane = wp.tid()
     centre = wp.transform_get_translation(pose[w, 0])
     q = wp.transform_get_rotation(pose[w, 0])
     normal = wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))
@@ -57,17 +66,15 @@ def _patch(
         for i in range(ROLLERS):
             belt[side] += v[w, 10 + ROLLERS * side + i] * (RADIUS / float(ROLLERS))
 
-    left = wp.spatial_vector()
-    right = wp.spatial_vector()
-    traction = wp.vec2()
     n = height.shape[1]
-    span = rows.shape[1]
+    span = cells.shape[1]
     ix = int(wp.floor(centre[0] / dx + 0.5 * float(n))) - span // 2 + row
     start = int(wp.floor(centre[1] / dx + 0.5 * float(n))) - span // 2
     a = (ix % span + span) % span
     x = (float(ix) + 0.5 - 0.5 * float(n)) * dx - centre[0]
-    for iy in range(start, start + span):
+    for iy in range(start + lane * width, start + wp.min(span, (lane + 1) * width)):
         b = (iy % span + span) % span
+        sides[w, row, iy - start] = wp.int8(-1)
         previous = history[w, a, b]
         history[w, a, b] = wp.vec4()
         if ix >= 0 and ix < n and iy >= 0 and iy < n and vertical[2] > 1.0e-8:
@@ -137,12 +144,35 @@ def _patch(
             shear = -_bounded(k / weight * stretch + _SHEAR_DAMPING * slip, limit)
             area = cover * dx * dx
             force = area * (shear + pressure * axis)
-            traction[index] += area * wp.dot(shear, tangent)
-            wrench = wp.spatial_vector(moment + wp.cross(r, force), edge + force)
-            if index == 0:
-                left += wrench
-            else:
-                right += wrench
+            cell = _Cell()
+            cell.wrench = wp.spatial_vector(moment + wp.cross(r, force), edge + force)
+            cell.area = area
+            cell.pull = wp.dot(shear, tangent)
+            cells[w, row, iy - start] = cell
+            sides[w, row, iy - start] = wp.int8(index)
+
+
+@wp.kernel
+def _sum(
+    sides: wp.array3d(dtype=wp.int8),
+    cells: wp.array3d(dtype=_Cell),
+    rows: wp.array3d(dtype=wp.spatial_vector),
+    drive: wp.array2d(dtype=wp.vec2),
+):
+    w, row = wp.tid()
+    left = wp.spatial_vector()
+    right = wp.spatial_vector()
+    traction = wp.vec2()
+    for col in range(sides.shape[2]):
+        index = int(sides[w, row, col])
+        if index < 0:
+            continue
+        cell = cells[w, row, col]
+        traction[index] += cell.area * cell.pull
+        if index == 0:
+            left += cell.wrench
+        else:
+            right += cell.wrench
     drive[w, row] = traction
     rows[w, row, 0] = left
     rows[w, row, 1] = right
@@ -188,6 +218,9 @@ class Footprint:
         self.dx, self.dt = dx, dt
         self.soil = soil
         self.history = wp.zeros((count, span, span), dtype=wp.vec4, device=device)
+        self.width = _WIDTH if wp.get_device(device).is_cuda else span
+        self.sides = wp.empty((count, span, span), dtype=wp.int8, device=device)
+        self.cells = wp.empty((count, span, span), dtype=_Cell, device=device)
         self.rows = wp.empty((count, span, 2), dtype=wp.spatial_vector, device=device)
         self.drive = wp.empty((count, span), dtype=wp.vec2, device=device)
         self.loads = wp.empty((count, 2), dtype=float, device=device)
@@ -207,7 +240,7 @@ class Footprint:
         soil = self.soil
         wp.launch(
             _patch,
-            dim=self.rows.shape[:2],
+            dim=(*self.drive.shape, math.ceil(self.drive.shape[1] / self.width)),
             inputs=[
                 height,
                 compaction,
@@ -222,9 +255,16 @@ class Footprint:
                 soil.friction,
                 soil.cohesion,
                 self.history,
-                self.rows,
-                self.drive,
+                self.width,
+                self.sides,
+                self.cells,
             ],
+            device=self.rows.device,
+        )
+        wp.launch(
+            _sum,
+            dim=self.drive.shape,
+            inputs=[self.sides, self.cells, self.rows, self.drive],
             device=self.rows.device,
         )
         wp.launch(

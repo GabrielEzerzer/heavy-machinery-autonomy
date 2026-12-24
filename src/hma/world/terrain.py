@@ -188,7 +188,7 @@ class Terrain:
             self.invalid = wp.zeros(count, dtype=wp.bool)
             self.screen = ContactScreen(self)
             self.payload = Payload(count, dt, self.device)
-            self.slopes = Avalanche(count, dx, dt, self.device, soil)
+            self.slopes = Avalanche(count, dx, dt, self.device, soil, self.bounds)
             if self.device.is_cpu:
                 self._v = wp.empty((1, model.nv), dtype=float)
                 self._f = wp.empty_like(self._v)
@@ -274,12 +274,15 @@ class Terrain:
             ],
         )
 
-    def check_end(self, d):
+    def pose_end(self, d):
         if self.device.is_cpu:
             self._pose_cpu(d)
         else:
             self._motion(d)
         self._check_pose()
+
+    def check_end(self, d):
+        self.pose_end(d)
         if self.device.is_cuda:
             self.check()
 

@@ -11,6 +11,20 @@ from hma.world.clearance import CLEARANCE_BIT, Clearance
 from hma.world.monitor import Monitor, check_balance
 from hma.world.terrain import Terrain
 
+wp.set_module_options({"enable_backward": False})
+
+
+@wp.kernel
+def _collect(
+    overflow: wp.array[int],
+    invalid: wp.array[wp.bool],
+    guard: wp.array[int],
+    error: wp.array[int],
+    fault: wp.array[int],
+):
+    w = wp.tid()
+    fault[w] = overflow[w] | guard[w] | error[w] | int(invalid[w])
+
 
 class Batch:
     """Advance tracked machines together. A terrain hook enqueues its kernels during capture."""
@@ -61,7 +75,8 @@ class Batch:
             packed = wp.types.vector(hydraulic.SAMPLE.itemsize // 8, wp.float64)
             self.oil = self._samples.view(packed).view(wp.float64)
             self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
-            self._commands = None
+            self._fault = wp.empty(count, dtype=int)
+            self._commands = self._end = None
             self.reset()
 
     def reset(self, mask=None):
@@ -161,6 +176,20 @@ class Batch:
                 self.monitor.observe()
         return capture.graph
 
+    def _capture_end(self):
+        """Check the pose after the last step, gathering every fault into one transfer."""
+        t = self.terrain
+        with wp.ScopedCapture() as capture:
+            mjw.kinematics(self.m, self.d)
+            self._clearance(self.d)
+            if isinstance(t, Terrain):
+                t.pose_end(self.d)
+                inputs = [self.d.overflow, t.invalid, t.screen.guard, t.tool._flight.error]
+                wp.launch(_collect, self.count, [*inputs, self._fault])
+            else:
+                wp.copy(self._fault, self.d.overflow)
+        return capture.graph
+
     def run(self, commands, *, valves=False):
         """Upload one [steps, worlds, 6] target or [steps, worlds, 6, 2] valve block."""
         data = np.asarray(commands, dtype=np.float64, order="C")
@@ -186,16 +215,20 @@ class Batch:
             self._cursor.zero_()
             for _ in range(len(data)):
                 wp.capture_launch(self._graph)
-            mjw.kinematics(self.m, self.d)
-            self._clearance(self.d)
-            flags = self.d.overflow.numpy()
-            if (flags & CLEARANCE_BIT).any():
-                raise RuntimeError("Insufficient machine clearance. Discard run.")
-            if isinstance(self.terrain, Terrain):
-                self.terrain.check_end(self.d)
-            if flags.any():
-                check_balance(flags)
-                raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
+            if self._end is None:
+                self._end = self._capture_end()
+            wp.capture_launch(self._end)
+            if self._fault.numpy().any():
+                self._raise_fault()
+
+    def _raise_fault(self):
+        flags = self.d.overflow.numpy()
+        if (flags & CLEARANCE_BIT).any():
+            raise RuntimeError("Insufficient machine clearance. Discard run.")
+        if isinstance(self.terrain, Terrain):
+            self.terrain.check()
+        check_balance(flags)
+        raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
 
     def snapshot(self):
         """Copy the current poses, velocities, actuator torques and oil samples to the host."""

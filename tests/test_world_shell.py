@@ -343,6 +343,77 @@ def test_withdrawal_spends_only_compression_work_and_reset_is_local(grid):
         bed.shell.reset(np.array([1, 0]))
 
 
+def test_lifting_clear_or_resetting_leaves_nothing_for_the_next_step(grid):
+    used, fresh = Bed(grid, 2), Bed(grid, 2)
+    used.v.numpy()[:, 1, 3:] = [0, 1, -0.5]
+    used.apply()
+    assert used.h.numpy().any(axis=(1, 2)).all()
+    assert used.shell.stored.numpy().any(axis=1).all()
+    used.h.zero_()
+    used.c.zero_()
+    used.shell.reset(np.array([False, True]))
+    for z in (3, 0.75):
+        for bed in (used, fresh):
+            bed.pose.numpy()[0, 1, 2] = z
+            bed.v.numpy()[:, 1, 3:] = [1, 0, -0.5]
+            bed.apply()
+        for a, b in (
+            (used.h, fresh.h),
+            (used.c, fresh.c),
+            (used.f, fresh.f),
+            (used.shell.stored, fresh.shell.stored),
+        ):
+            assert a.numpy().tobytes() == b.numpy().tobytes()
+
+
+@pytest.mark.parametrize("mask", [None, [True, False]])
+@pytest.mark.parametrize("prior, stop", [(0, None), (1, "_contact"), (0, "_push"), (0, "_commit")])
+def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
+    grid, monkeypatch, prior, stop, mask
+):
+    from hma.world import shell
+
+    launch = wp.launch
+
+    def interrupted(kernel, *args, **kwargs):
+        if kernel is getattr(shell, stop):
+            raise KeyboardInterrupt
+        return launch(kernel, *args, **kwargs)
+
+    used, fresh = Bed(grid, 2), Bed(grid, 2)
+    used.v.numpy()[:, 1, 3:] = [0, 1, -0.5]
+    for _ in range(prior):
+        used.apply()
+    if stop is None:
+        used.apply()
+    else:
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr(wp, "launch", interrupted)
+            used.apply()
+    if stop in ("_push", "_commit"):
+        assert used.shell.bed.flow.numpy().any(axis=(1, 2, 3)).all()
+    energy = used.shell.stored.numpy().copy()
+    assert energy.any(axis=1).all()
+    chosen = np.array([True, True] if mask is None else mask)
+    energy[chosen] = 0
+    used.shell.reset(None if mask is None else chosen)
+    np.testing.assert_array_equal(used.shell.stored.numpy(), energy)
+    fresh.h.assign(used.h)
+    fresh.c.assign(used.c)
+    for z, velocity in ((3, [1, 0, -0.5]), (0.75, [0, 0, 0.1]), (0.75, [1, 0, -0.5])):
+        for bed in (used, fresh):
+            bed.pose.numpy()[~chosen, 1, 2] = z
+            bed.v.numpy()[:, 1, 3:] = velocity
+            bed.apply()
+        for a, b in (
+            (used.h, fresh.h),
+            (used.c, fresh.c),
+            (used.f, fresh.f),
+            (used.shell.stored, fresh.shell.stored),
+        ):
+            assert a.numpy().tobytes() == b.numpy().tobytes()
+
+
 @pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
 def test_cuda_graph_matches_cpu(grid):
     cpu = Bed(grid, 3)
