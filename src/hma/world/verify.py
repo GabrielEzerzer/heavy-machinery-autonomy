@@ -14,6 +14,7 @@ from hma.world.dig import FPS, Dig, schedule
 from hma.world.drive import RADIUS
 from hma.world.recording import read_provenance
 
+_SETTLED_KG = 0.001
 _RUNNERS = ("bucket_runner_1", "bucket_runner_2", "bucket_runner_3")
 
 
@@ -236,15 +237,15 @@ def _components(labels, stride):
         yield group
 
 
-def _balanced_patches(x, y, width, change, nearby=None):
+def _balanced_patches(x, y, width, change, nearby=None, moved=0.0):
     stride = int(y.max() // width) + 3
     labels, index = np.unique((x // width) * stride + y // width, return_inverse=True)
     net = np.bincount(index, weights=change)
     sources = set() if nearby is None else set(index[nearby])
-    return all(
-        not sources.isdisjoint(group) or abs(net[group].sum()) <= 1e-5
-        for group in _components(labels, stride)
-    )
+    errors = [
+        abs(net[group].sum()) for group in _components(labels, stride) if sources.isdisjoint(group)
+    ]
+    return max(errors, default=0) <= 1e-5 or sum(errors) <= 2 * moved
 
 
 def _local_balance(w, tip, ids, net, impacts, lip):
@@ -254,7 +255,8 @@ def _local_balance(w, tip, ids, net, impacts, lip):
     changed = np.abs(net) > 1e-8 / max(1, len(net))
     if not changed.any():
         return True
-    height = net / (w.soil.density * w._dx**2)
+    unit = w.soil.density * w._dx**2
+    height = net / unit
     max_push_m = 0.30 + 0.85 / 4
     width = int(np.ceil(max_push_m / w._dx))
     if not _balanced_patches(x[changed], y[changed], width, height[changed]):
@@ -286,7 +288,9 @@ def _local_balance(w, tip, ids, net, impacts, lip):
             return False
     if residual <= 1e-5:
         changed[isolated] = False
-    return not changed.any() or _balanced_patches(x[changed], y[changed], width, height[changed])
+    return not changed.any() or _balanced_patches(
+        x[changed], y[changed], width, height[changed], moved=_SETTLED_KG / unit
+    )
 
 
 def _balanced_transfers(w, tip, exchange, impacts, cut, land):
