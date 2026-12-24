@@ -181,7 +181,7 @@ class Dig:
         self.height[:] = terrain.height.numpy()[0]
         self.compaction[:] = terrain.compaction.numpy()[0]
         self.inventory[:] = terrain.tool.inventory.numpy()[0]
-        packets = terrain.tool.particles.numpy()[0]
+        ((packets, _),) = self._air = terrain.tool.packets()
         self.particles = packets[packets[:, 3] > 0]
         if not np.isclose(self.airborne, terrain.tool.airborne.numpy()[0], atol=1e-6, rtol=0):
             raise RuntimeError("Airborne soil inventory mismatch")
@@ -252,10 +252,18 @@ class Dig:
     def step(self, count=1):
         if type(count) is not int or count < 1:
             raise ValueError("Expected a positive number of frames")
+        if not self.finished:
+            self._advance(count)
+            self._show()
+
+    def _show(self):
+        if self.batch is not None:
+            sync(self.model, self.data)
+        update_surface(self.model, self.height)
+
+    def _advance(self, count):
         before = self.index
         self.index = min(before + count, len(self.commands))
-        if self.index == before:
-            return
         if self._frames is not None:
             self._restore(before)
         else:
@@ -265,11 +273,11 @@ class Dig:
             else:
                 self.batch.run(commands[:, None, :])
             self._sample()
-        sync(self.model, self.data)
+        if self.batch is None:
+            sync(self.model, self.data)
         if self._frames is None and self.batch is None:
             self._clearance.check(self.data)
             self.terrain.check_end(self.data)
-        update_surface(self.model, self.height)
 
     def record_cuts(self, enabled):
         if self.batch is None:
@@ -297,14 +305,13 @@ class Dig:
                     self.wrench,
                     self.height,
                     self.compaction,
-                    t.particles.numpy()[0],
-                    t._flight.velocity.numpy()[0],
-                    t.cut_kg.numpy()[0],
+                    *self._air[0],
+                    *t.take_cuts(),
                 )
-                t.cut_kg.zero_()
                 if self.finished:
                     break
-                self.step()
+                self._advance(1)
+            self._show()
         finally:
             self.record_cuts(False)
         summary = {k: v[0].item() for k, v in self.monitor.read().items()}

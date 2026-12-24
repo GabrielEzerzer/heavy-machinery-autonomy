@@ -351,23 +351,13 @@ class Trials:
             t = self._terrain
             raw = [
                 a.numpy()
-                for a in (
-                    t.tool.inventory,
-                    t.tracks.loads,
-                    t.wrench,
-                    t.height,
-                    t.compaction,
-                    t.tool.particles,
-                    t.tool._flight.velocity,
-                    t.tool.cut_kg,
-                )
+                for a in (t.tool.inventory, t.tracks.loads, t.wrench, t.height, t.compaction)
             ]
+            soil, cuts = t.tool.packets(), t.tool.take_cuts()
             for i, trace in enumerate(self._traces):
-                inv, loads, wrench, h, c, air, vel, cut = (a[i] for a in raw)
-                trace.append(
-                    q[i], v[i], ctrl[i], oil[i], inv, loads, wrench[1], h, c, air, vel, cut
-                )
-            t.tool.cut_kg.zero_()
+                inv, loads, wrench, h, c = (a[i] for a in raw)
+                air, cut = soil[i], cuts[i]
+                trace.append(q[i], v[i], ctrl[i], oil[i], inv, loads, wrench[1], h, c, *air, cut)
             self._signals.append(np.stack([np.r_[p["timestamp"], vector(p)] for p in packets]))
         return packets
 
