@@ -9,7 +9,7 @@ import numpy as np
 
 from hma.extraction.feedback import Patch
 from hma.local_cycle.driver import CALIBRATION, task
-from hma.local_cycle.environment import digest, write
+from hma.local_cycle.environment import PHYSICS_DEVICES, digest, matches_trace, write
 from hma.local_cycle.evidence import Receiver
 from hma.world.dig import FPS, Dig
 from hma.world.verify import _impacts, verify
@@ -110,7 +110,7 @@ def local(world, patch, zone, assigned):
     )
 
 
-def evaluate(path):
+def evaluate(path, *, physics_device="cpu"):
     report = json.loads((path / "result.json").read_text())
     if report["status"] != "terminated" or any(
         digest(path / name) != wanted for name, wanted in report["sha256"].items()
@@ -118,6 +118,8 @@ def evaluate(path):
         raise ValueError("Incomplete or changed attempt")
     trial = path / "trial.npz"
     replay = verify(trial)
+    if not matches_trace(report["reference"], replay, physics_device):
+        raise ValueError("Recording and requested physics provenance disagree")
     world = Dig(replay=trial)
     case = report["case"]
     patch, zone = task(world.job.specification(), case["practice"])
@@ -146,4 +148,5 @@ def evaluate(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    evaluate(parser.parse_args().path)
+    parser.add_argument("--physics-device", choices=PHYSICS_DEVICES, default="cpu")
+    evaluate(**vars(parser.parse_args()))

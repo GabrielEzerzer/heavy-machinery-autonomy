@@ -7,7 +7,7 @@ from time import monotonic
 import numpy as np
 
 from hma.local_cycle.driver import DECISIONS, DUMP_DEG, RATE, carry
-from hma.local_cycle.environment import Cycle, write
+from hma.local_cycle.environment import PHYSICS_DEVICES, Cycle, write
 from hma.world.dig import FPS, _target
 
 CONTROLS = ("demonstrator", "noop", "empty", "early_spill", "wrong_pile", "overcut", "lift")
@@ -91,7 +91,7 @@ def main():
     parser.add_argument("--case", type=int, choices=range(len(CASES)), default=0)
     parser.add_argument("--name", choices=CONTROLS, default="demonstrator")
     parser.add_argument("--seconds", type=int, required=True)
-    parser.add_argument("--physics-device", choices=("cpu", "cuda:0"), default="cpu")
+    parser.add_argument("--physics-device", choices=PHYSICS_DEVICES, default="cpu")
     args = parser.parse_args()
     run(args.path, CASES[args.case], args.name, args.seconds, args.physics_device)
 

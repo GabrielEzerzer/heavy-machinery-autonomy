@@ -9,7 +9,15 @@ import numpy as np
 
 from hma.extraction.feedback import Patch
 from hma.local_cycle.controls import CASES, CONTROLS, demonstration
-from hma.local_cycle.environment import CONTROLLER_SCHEMA, controller_digest, digest, write
+from hma.local_cycle.environment import (
+    CONTROLLER_SCHEMA,
+    PHYSICS_DEVICES,
+    check_device,
+    controller_digest,
+    digest,
+    matches_trace,
+    write,
+)
 from hma.world.articulation import articulated_model
 from hma.world.cycle import _signature
 from hma.world.recording import provenance
@@ -17,10 +25,10 @@ from hma.world.recording import provenance
 DX, HZ = 0.1, 256
 
 
-def identity():
+def identity(physics_device="cpu"):
     model = articulated_model(tracks=True, soil_dx=DX)
     model.opt.timestep = 1 / HZ
-    reference = provenance("cpu")
+    reference = provenance(check_device(physics_device))
     del reference["revision"]
     return dict(
         controller=controller_digest(), controller_schema=CONTROLLER_SCHEMA,
@@ -78,8 +86,8 @@ def check_control(name, onboard, truth):
     return False
 
 
-def verify_controls(root):
-    config = identity()
+def verify_controls(root, *, physics_device="cpu"):
+    config = identity(physics_device)
     receipts = {}
     for i, case in enumerate(CASES):
         for name in CONTROLS if i == 0 else ("demonstrator",):
@@ -93,6 +101,7 @@ def verify_controls(root):
                 or not same_source(row, audit, config) or row["dx"] != DX
                 or row["hz"] != HZ or row["ideal"] or not audit["valid"]
                 or audit["receipt_sha256"] != key
+                or not matches_trace(row["reference"], audit["replay"], physics_device)
                 or any(digest(path / file) != sha for file, sha in row["sha256"].items())
                 or audit["replay"]["sha256"] != row["sha256"]["trial.npz"]
                 or not check_control(name, row["result"], audit["local"])
@@ -117,5 +126,7 @@ def verify_controls(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    root = parser.parse_args().root
-    write(root / "controls.json", verify_controls(root))
+    parser.add_argument("--physics-device", choices=PHYSICS_DEVICES, default="cpu")
+    args = parser.parse_args()
+    controls = verify_controls(args.root, physics_device=args.physics_device)
+    write(args.root / "controls.json", controls)

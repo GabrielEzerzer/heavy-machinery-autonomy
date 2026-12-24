@@ -129,6 +129,7 @@ def _read_inputs(path):
             jobs = [Scenario(**params) for params in config.pop("jobs")]
             digest = config.pop("site_sha256")
             depth = config.pop("depth", False)
+            colour = config.pop("colour", True)
             actions, claims = data["actions"], data["claims"]
             has_trace = _has_trace(data, len(jobs), len(actions), declared)
             attempt = _read_attempt(config, schema, has_trace)
@@ -164,6 +165,8 @@ def _read_inputs(path):
         or type(config["ideal"]) is not bool
         or type(depth) is not bool
         or (depth and not config["camera"])
+        or type(colour) is not bool
+        or not (colour or depth)
         or not isinstance(config["expected_model"], str)
         or digest != _identity(jobs, config["dx"])
         or actions.ndim != 3
@@ -180,6 +183,8 @@ def _read_inputs(path):
     config.update(count=len(jobs), material=jobs[0].material)
     if depth:
         config["depth"] = True
+    if not colour:
+        config["colour"] = False
     return _Archive(
         (config, jobs, actions, claims), device if has_trace else None, recorded_rule, attempt
     )
@@ -215,6 +220,7 @@ class Trials:
         ideal=False,
         camera=False,
         depth=False,
+        colour=True,
         horizon=72 * FPS,
         expected_model=None,
     ):
@@ -226,9 +232,11 @@ class Trials:
             raise ValueError("Expected known soil and one world for CPU or RGB")
         if depth and not camera:
             raise ValueError("Depth requires the RGB camera")
+        if not (colour or depth):
+            raise ValueError("Expected colour, depth or both from the camera")
         self.count, self.device, self.material = count, device, material
         self.dx, self.hz, self.horizon = dx, hz, horizon
-        self.ideal, self.camera, self.depth = ideal, camera, depth
+        self.ideal, self.camera, self.depth, self.colour = ideal, camera, depth, colour
         self.scene, self.soil = "dig", SOILS[material]
         self._camera = None
         self._active = False
@@ -310,6 +318,7 @@ class Trials:
                 jobs[0].rng(11),
                 ideal=self.ideal,
                 depth_rng=jobs[0].rng(12) if self.depth else None,
+                colour=self.colour,
             )
         obs = self._observe()
         self._active = True
@@ -471,6 +480,8 @@ class Trials:
         )
         if self.depth:
             config["depth"] = True
+        if not self.colour:
+            config["colour"] = False
         actions = np.asarray(self._actions, dtype=float).reshape(-1, self.count, 6)
         config["input_sha256"] = _binding(config, actions, self._claims)
         evidence = {}

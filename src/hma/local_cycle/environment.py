@@ -26,6 +26,21 @@ from hma.world.trials import Trials
 
 CONTROLLER_SCHEMA = "utf8-lf-v2"
 SITES = (7, 19, 42)
+PHYSICS_DEVICES = ("cpu", "cuda:0")
+
+
+def check_device(physics_device):
+    if physics_device not in PHYSICS_DEVICES:
+        raise ValueError("Unsupported physics device")
+    return physics_device
+
+
+def matches_trace(reference, replay, physics_device):
+    return (
+        reference.get("device") == check_device(physics_device)
+        and all(reference.get(key) and reference[key] == replay.get(key)
+                for key in ("device", "revision", "versions", "source_sha256"))
+    )
 
 
 def digest(path):
@@ -56,6 +71,8 @@ def graphics(camera):
         return None
     result = {}
     for name, view in (("rgb", camera._view), ("depth", camera._range)):
+        if view is None:
+            continue
         with view.gl.as_current():
             result[name] = [
                 glGetString(key).decode() for key in (GL_VENDOR, GL_RENDERER, GL_VERSION)
@@ -74,8 +91,9 @@ class Cycle(gym.Env):
         self.active = False
         self.trial_s = self.map_s = 0.0
         self.world = Trials(
-            count=1, device=physics_device, dx=dx, hz=hz, horizon=CALIBRATION + DECISIONS,
-            camera=True, depth=True, ideal=False,
+            count=1, device=check_device(physics_device), dx=dx, hz=hz,
+            horizon=CALIBRATION + DECISIONS,
+            camera=True, depth=True, colour=False, ideal=False,
         )
 
     @property
@@ -109,7 +127,7 @@ class Cycle(gym.Env):
                 self.depth_times.append(packet["depth_time_s"])
                 self.depth.append(packet["depth_mm"])
             self.packets.append({
-                k: v for k, v in packet.items() if k not in ("rgb", "depth_mm")
+                k: v for k, v in packet.items() if k != "depth_mm"
             })
             self.driver.receive(packet)
         finally:
@@ -141,7 +159,7 @@ class Cycle(gym.Env):
         self.meta = dict(
             case=case, patch=asdict(patch), zone=asdict(zone), dx=self.world.dx, hz=self.world.hz,
             calibration_ticks=CALIBRATION, decisions=DECISIONS, fps=FPS, ideal=False,
-            camera=True, depth=True, reference=provenance(self.world.device),
+            camera=True, depth=True, colour=False, reference=provenance(self.world.device),
             controller=controller_digest(), controller_schema=CONTROLLER_SCHEMA,
             controller_raw_sha256=controller_digest(raw=True),
             reward=dict(approach=APPROACH, retained=RETAINED, loss=LOSS, limit=LIMIT,

@@ -1,4 +1,4 @@
-"""RGB view from the front of the cab, with optional depth of the same exposure.
+"""Colour view from the front of the cab, depth of the same exposure, or both.
 Mount, optics and sensor errors are assumed.
 """
 
@@ -125,11 +125,15 @@ class Camera:
     """Sample at 16 Hz with one frame of delay. Ideal mode samples every tick without delay.
 
     A depth generator adds a depth image of each exposure. A dropped depth frame repeats the last
-    one with its own source time while colour continues.
+    one with its own source time while colour continues. Depth alone skips drawing the colour image
+    and keeps the same clock and depth noise.
     """
 
-    def __init__(self, world, rng, *, ideal=False, depth_rng=None):
-        self._view = _CabView(world)
+    def __init__(self, world, rng, *, ideal=False, depth_rng=None, colour=True):
+        if not colour and depth_rng is None:
+            raise ValueError("Expected colour, depth or both")
+        self._closed = False
+        self._view = _CabView(world) if colour else None
         self._rng = rng
         self._ideal = ideal
         self._frames = deque(maxlen=1 if ideal else 2)
@@ -149,16 +153,18 @@ class Camera:
 
     def observe(self, tick):
         """Return the last delivered exposure, holding the reset image during startup."""
-        if self._view is None:
+        if self._closed:
             raise RuntimeError("Camera is closed")
         if type(tick) is not int or tick != self._tick:
             raise ValueError(f"Expected camera tick {self._tick}")
         if self.exposing:
-            rgb = self._view.frame()
-            if not self._ideal:
-                noise = self._rng.normal(0, 2, rgb.shape)
-                rgb = np.clip(np.rint(rgb + noise), 0, 255).astype(np.uint8)
-            frame = {"rgb": rgb, "camera_time_s": tick / FPS}
+            frame = {"camera_time_s": tick / FPS}
+            if self._view is not None:
+                rgb = self._view.frame()
+                if not self._ideal:
+                    noise = self._rng.normal(0, 2, rgb.shape)
+                    rgb = np.clip(np.rint(rgb + noise), 0, 255).astype(np.uint8)
+                frame["rgb"] = rgb
             if self._depth is not None:
                 frame.update(self._depth.expose(self._range.range(), tick / FPS))
             self._frames.append(frame)
@@ -169,9 +175,10 @@ class Camera:
         }
 
     def close(self):
-        if self._view is not None:
-            self._view.close()
-            self._view = None
-            if self._range is not None:
-                self._range.close()
-            self._frames.clear()
+        if self._closed:
+            return
+        self._closed = True
+        for view in (self._view, self._range):
+            if view is not None:
+                view.close()
+        self._frames.clear()

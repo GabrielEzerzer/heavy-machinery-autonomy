@@ -72,7 +72,7 @@ def test_a_run_continues_past_a_simulator_fault(tmp_path, monkeypatch):
         path = first = None
         total = trial_s = map_s = 0.0
 
-        def __init__(self, deadline):
+        def __init__(self, deadline, physics_device):
             pass
 
         def reset(self, *, seed=None, options=None):
@@ -95,8 +95,8 @@ def test_a_run_continues_past_a_simulator_fault(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(pilot, "Cycle", Stub)
-    monkeypatch.setattr(pilot, "identity", lambda: "same")
-    monkeypatch.setattr(pilot, "verify_controls", lambda root: {})
+    monkeypatch.setattr(pilot, "identity", lambda device: "same")
+    monkeypatch.setattr(pilot, "verify_controls", lambda root, physics_device: {})
     (tmp_path / "controls.json").write_text("{}")
     with pytest.raises(RuntimeError, match="Hydraulic"):
         pilot.train(tmp_path / "a", tmp_path, 900, 3)
