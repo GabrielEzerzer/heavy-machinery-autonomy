@@ -9,7 +9,6 @@ from time import monotonic
 import gymnasium as gym
 import numpy as np
 
-from hma.extraction.reach import SITES
 from hma.local_cycle.driver import (
     CALIBRATION,
     DECISIONS,
@@ -26,6 +25,7 @@ from hma.world.scenario import Scenario
 from hma.world.trials import Trials
 
 CONTROLLER_SCHEMA = "utf8-lf-v2"
+SITES = (7, 19, 42)
 
 
 def digest(path):

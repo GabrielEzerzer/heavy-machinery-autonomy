@@ -16,6 +16,7 @@ from hma.local_cycle.driver import (
     DECISIONS,
     RATE,
     SIZE,
+    Driver,
     MarginReference,
     calibration,
     carry,
@@ -127,6 +128,17 @@ def test_swing_bounded_without_track_commands():
     for action in (np.ones(3), np.ones(5), np.full(4, np.nan), np.full(4, 1.01)):
         with pytest.raises(ValueError):
             targets(q, action)
+
+
+def test_inward_target_brakes_before_the_house():
+    joint = np.array([-0.185, -0.488, 2.376, 1.557])
+    driver = Driver()
+    driver.samples.append(dict(joint=joint))
+    driver.goal, driver.blocked = 1, None
+    driver.command = np.r_[joint + [0, 0.014, 0.043, -0.025], 0, 0]
+    command = driver.move(np.zeros(4))
+    assert driver.blocked == "machine_clearance"
+    np.testing.assert_array_equal(command, np.r_[joint, 0, 0])
 
 
 @pytest.mark.parametrize("case", CASES)

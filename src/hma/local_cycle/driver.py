@@ -5,8 +5,7 @@ from dataclasses import astuple, replace
 import numpy as np
 
 from hma.extraction.control import HIGH, LOW, READY, ROW
-from hma.extraction.exercise import assignment
-from hma.extraction.feedback import measure, weigh
+from hma.extraction.feedback import Patch, measure, weigh
 from hma.extraction.skill import Attempt
 from hma.local_cycle.evidence import CLEAR_M, Receiver, Sample, Transfer, deposit, potential
 from hma.machine.kinematics import BOOM_PIVOT, forward_kinematics
@@ -20,6 +19,19 @@ GRID = 6
 SIZE = 23 + ROW * FPS + 2 * GRID**2 * 9
 CALIBRATION = 14 * FPS
 DESTINATION_TICK = round(7.5 * FPS)
+
+
+def assignment(spec):
+    return Patch(
+        np.radians(spec["swing_deg"]),
+        spec["near_m"],
+        spec["far_m"],
+        spec["side_offset_m"],
+        spec["width_m"],
+        -spec["floor_m"],
+        spec["grade_tolerance_m"],
+        spec["grade_tolerance_m"],
+    )
 
 
 def task(spec, practice):
@@ -206,7 +218,7 @@ class Driver(Attempt):
         except RuntimeError:
             self.blocked = "machine_clearance"
             self.command = self.hold()
-        self.issued_for = self.goal.identifier
+        self.issued_for = self.goal
         return self.command.copy()
 
     def update_evidence(self):
@@ -282,7 +294,7 @@ class Driver(Attempt):
             self.transfer.release is not None,
         ]
         grid = surfaces(self.grid, self.before, self.view, patch.depth_m, self.tick / FPS)
-        obs = np.r_[head, history(self.control, self.goal.identifier) / 8, grid / GRID]
+        obs = np.r_[head, history(self.control, self.goal) / 8, grid / GRID]
         obs = obs.astype(np.float32)
         if obs.shape != (SIZE,) or not np.isfinite(obs).all():
             raise ValueError("Invalid local observation")
