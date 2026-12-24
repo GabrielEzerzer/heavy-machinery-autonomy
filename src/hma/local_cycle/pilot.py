@@ -102,18 +102,20 @@ def train(path, controls, seconds, blocks, seed=17, resume=None):
     if resume:
         old = read(resume.parent / "run.json")
         parent = old["checkpoints"][-1]
-        if (old["config"] != config or old["status"] != "complete"
+        if (old["config"] != config or old["status"] not in ("complete", "stopped")
                 or resume.name != parent["file"] or digest(resume) != parent["sha256"]):
             raise ValueError("Incompatible checkpoint")
-        block, used = parent["block"], old["charged_s"]
+        block, used = old["next"], old["charged_s"]
     if seconds + used > MAX_SECONDS:
         raise ValueError("Campaign wall budget")
     path.mkdir(parents=True)
     record = dict(config=config, parent=parent, blocks=blocks, seconds=seconds,
-                  status="running", checkpoints=[], attempts=[])
+                  status="running", next=block, checkpoints=[], attempts=[])
 
     def publish():
-        record.update(wall_s=monotonic() - start, charged_s=used + seconds)
+        wall = monotonic() - start
+        spent = seconds if record["status"] == "running" else min(seconds, wall)
+        record.update(wall_s=wall, charged_s=used + spent)
         tmp = path / "run.tmp"
         tmp.write_text(json.dumps(record, indent=2, allow_nan=False))
         tmp.replace(path / "run.json")
@@ -131,7 +133,12 @@ def train(path, controls, seconds, blocks, seed=17, resume=None):
             attempt = dict(case=case, start_s=monotonic() - start)
             record["attempts"].append(attempt)
             publish()
-            rows, reason = episode(model, env, case, path / case["id"], learn=True)
+            try:
+                rows, reason = episode(model, env, case, path / case["id"], learn=True)
+            except RuntimeError as error:
+                attempt["stopped"] = str(error)
+                record["next"] = i + 1
+                raise
             env.check_time()
             attempt.update(reason=reason, decisions=len(rows), reward=env.total,
                            first_supported=env.first, trial_s=env.trial_s, map_s=env.map_s,
@@ -141,6 +148,7 @@ def train(path, controls, seconds, blocks, seed=17, resume=None):
             attempt["update_s"] = monotonic() - update_start
             env.check_time()
             record["checkpoints"].append(checkpoint(model, path, i + 1))
+            record["next"] = i + 1
             publish()
             print(json.dumps(attempt, allow_nan=False), flush=True)
         record["status"] = "complete"

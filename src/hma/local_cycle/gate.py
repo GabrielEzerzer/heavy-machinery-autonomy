@@ -5,15 +5,26 @@ import json
 from importlib.metadata import version
 from pathlib import Path
 
-from hma.local_cycle.controls import CASES, CONTROLS
+import numpy as np
+
+from hma.extraction.feedback import Patch
+from hma.local_cycle.controls import CASES, CONTROLS, demonstration
 from hma.local_cycle.environment import CONTROLLER_SCHEMA, controller_digest, digest, write
+from hma.world.articulation import articulated_model
+from hma.world.cycle import _signature
 from hma.world.recording import provenance
+
+DX, HZ = 0.1, 256
 
 
 def identity():
+    model = articulated_model(tracks=True, soil_dx=DX)
+    model.opt.timestep = 1 / HZ
+    reference = provenance("cpu")
+    del reference["revision"]
     return dict(
         controller=controller_digest(), controller_schema=CONTROLLER_SCHEMA,
-        reference=provenance("cpu"),
+        reference=reference, model=_signature(model),
         packages={name: version(name) for name in ("torch", "stable_baselines3", "gymnasium")},
     )
 
@@ -22,11 +33,23 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def same_controller(row, config):
+def same_source(row, audit, config):
+    recorded = {key: row["reference"].get(key) for key in config["reference"]}
     return (
         row.get("controller_schema") == config["controller_schema"] == CONTROLLER_SCHEMA
         and row["controller"] == config["controller"]
+        and recorded == config["reference"]
+        and audit["replay"]["model_sha256"] == config["model"]
     )
+
+
+def follows_script(name, patch, moves):
+    script = demonstration(patch, name)[: len(moves)]
+    commands = np.array([move["command"][:4] for move in moves])
+    if commands.shape != script.shape or not np.allclose(commands, script, rtol=0, atol=1e-6):
+        return False
+    normal = demonstration(patch, "demonstrator")[: len(moves)]
+    return name != "overcut" or not np.allclose(commands, normal, rtol=0, atol=1e-6)
 
 
 def check_control(name, onboard, truth):
@@ -67,13 +90,13 @@ def verify_controls(root):
             key = digest(path / "result.json")
             if (
                 row["status"] != "terminated" or row["case"] != dict(case, id=name)
-                or not same_controller(row, config)
-                or row["reference"] != config["reference"] or row["dx"] != 0.1
-                or row["hz"] != 256 or row["ideal"] or not audit["valid"]
+                or not same_source(row, audit, config) or row["dx"] != DX
+                or row["hz"] != HZ or row["ideal"] or not audit["valid"]
                 or audit["receipt_sha256"] != key
                 or any(digest(path / file) != sha for file, sha in row["sha256"].items())
                 or audit["replay"]["sha256"] != row["sha256"]["trial.npz"]
                 or not check_control(name, row["result"], audit["local"])
+                or not follows_script(name, Patch(**row["patch"]), read(path / "actions.json"))
             ):
                 raise ValueError(f"Unverified control {sub}")
             receipts[sub] = dict(report=key, evaluation=digest(path / "evaluation.json"))
