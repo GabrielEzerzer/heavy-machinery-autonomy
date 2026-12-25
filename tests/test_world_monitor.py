@@ -142,6 +142,54 @@ def test_unsupported_berm_contact_is_rejected(part, i, j, height):
     w.step()
 
 
+def _every_sample(screen, height, pose, dx):
+    """The deepest overlap of each link with every sample tested, none skipped."""
+    points, first, parts = (screen._inputs[i].numpy() for i in (3, 4, 7))
+    owner = np.repeat(parts, np.diff(first))
+    edge = height.shape[0] - 1
+    depths = {}
+    for part in range(1, 5):
+        (x, y, z, s), p = pose[part, 3:].astype(float), points[owner == part].astype(float)
+        axis = np.array([x, y, z])
+        p = pose[part, :3] + p + 2 * np.cross(axis, np.cross(axis, p) + s * p)
+        u, v = np.clip(p[:, :2] / dx + 0.5 * edge, 0, edge).T
+        i, j = np.minimum(u.astype(int), edge - 1), np.minimum(v.astype(int), edge - 1)
+        low = height[i, j] + (u - i) * (height[i + 1, j] - height[i, j])
+        high = height[i, j + 1] + (u - i) * (height[i + 1, j + 1] - height[i, j + 1])
+        depths[part] = (low + (v - j) * (high - low) - p[:, 2]).max()
+    return depths
+
+
+@pytest.mark.parametrize("ground", ["flat", "slope", "heap"])
+@pytest.mark.parametrize("part", [1, 2, 3, 4])
+def test_skipping_clear_steel_never_misses_a_touch(ground, part):
+    w = Dig(device="cpu", dx=0.1)
+    terrain, screen = w.terrain, w.terrain.screen
+    grid = (np.arange(200) - 99.5) * 0.1
+    x, y = np.meshgrid(grid, grid, indexing="ij")
+    rng = np.random.default_rng(part)
+    for _ in range(6):
+        pose = np.zeros((5, 7), np.float32)
+        pose[:, 2], pose[:, 6] = 50, 1
+        turn = rng.normal(size=4)
+        pose[part] = [*rng.uniform(-3, 3, 2), 0, *(turn / np.linalg.norm(turn))]
+        height = np.zeros((200, 200), np.float32)
+        if ground == "slope":
+            height[:] = 0.6 * x - 0.4 * y
+        elif ground == "heap":
+            height[:] = 1.5 * np.exp(-((x - pose[part, 0]) ** 2 + (y - pose[part, 1]) ** 2))
+        rest = _every_sample(screen, height, pose, 0.1)[part]
+        for sink in (-0.01, -1e-4, 1e-4, 0.01):
+            pose[part, 2] = rest - sink
+            terrain.height.numpy()[0], terrain.pose.numpy()[0] = height, pose
+            screen.peak.zero_()
+            screen.guard.zero_()
+            screen.observe()
+            peak, guard = screen.peak.numpy()[0, 1], int(screen.guard.numpy()[0])
+            assert guard == (1 << (part - 2) if part > 1 and sink > 0 else 0)
+            assert peak == pytest.approx(max(sink, 0) if part == 1 else 0, abs=2e-5)
+
+
 def test_contact_and_audit_masked_reset():
     import warp as wp
 
