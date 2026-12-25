@@ -162,7 +162,7 @@ def _drop(dx, dt):
     args = [air, height, wp.float64(dx)]
     for i, row in enumerate(trace):
         if i:
-            wp.launch(flight.advance, (1, 1), [*args, wp.float64(dt)])
+            wp.launch(flight.advance, (1, 1), [*args, wp.float64(dt), 1])
         row[:3], row[3:6], row[6] = packet[:3], velocity, packet[3]
         if air.error.numpy()[0] or air.count.numpy()[0] != int(i == len(trace) - 1):
             raise RuntimeError(f"Unexpected flight termination at step {i}")

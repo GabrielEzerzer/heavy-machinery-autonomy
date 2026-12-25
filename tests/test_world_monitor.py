@@ -254,14 +254,14 @@ def test_soil_that_no_kernel_reports_is_caught_when_the_bed_is_weighed(sign):
 def test_soil_that_a_kernel_loses_or_gains_is_caught_in_the_same_step(monkeypatch, sign):
     env, audit, commands = _dig(2)
     env.step(commands[0])
-    slopes, seen = env._terrain.slopes.apply, []
+    slopes, seen = env._terrain.slopes.relax, []
 
     def leak(*args):
         slopes(*args)
         audit.change.numpy()[0] += sign * 0.05
         seen.append(env.data.time)
 
-    monkeypatch.setattr(env._terrain.slopes, "apply", leak)
+    monkeypatch.setattr(env._terrain.slopes, "relax", leak)
     with pytest.raises(RuntimeError, match="substep soil mass"):
         env.step(commands[1])
     assert len(seen) == 1
