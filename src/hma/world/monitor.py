@@ -14,6 +14,8 @@ wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 _MASS = 1 << 28
 _ENERGY = 1 << 27
 _WORK = 1 << 26
+_BLOCK = 32
+_CLEAR = 1.0e-3
 
 
 def check_balance(flags):
@@ -325,34 +327,72 @@ class Audit:
         )
 
 
+@wp.func
+def _reached(h: wp.array3d[float], pose: wp.transform, c: wp.vec3, e: wp.vec3, dx: float, w: int):
+    """Whether any soil a sample in the box can read may stand above the lowest point of the box."""
+    turn = wp.quat_to_matrix(wp.transform_get_rotation(pose))
+    p = wp.transform_point(pose, c)
+    reach = wp.vec3(
+        wp.dot(wp.abs(turn[0]), e) + _CLEAR,
+        wp.dot(wp.abs(turn[1]), e) + _CLEAR,
+        wp.dot(wp.abs(turn[2]), e) + _CLEAR,
+    )
+    n = h.shape[1]
+    edge = float(n - 1)
+    x, y = p[0] / dx + 0.5 * edge, p[1] / dx + 0.5 * edge
+    top = wp.min(int(wp.clamp(x - reach[0] / dx, 0.0, edge)), n - 2)
+    left = wp.min(int(wp.clamp(y - reach[1] / dx, 0.0, edge)), n - 2)
+    bottom = wp.min(int(wp.clamp(x + reach[0] / dx, 0.0, edge)), n - 2) + 1
+    right = wp.min(int(wp.clamp(y + reach[1] / dx, 0.0, edge)), n - 2) + 1
+    low = p[2] - reach[2]
+    for i in range(top, bottom + 1):
+        for j in range(left, right + 1):
+            if not h[w, i, j] <= low:
+                return True
+    return False
+
+
 @wp.kernel
 def _overlap(
     dx: float,
     h: wp.array3d[float],
     pose: wp.array2d[wp.transform],
     points: wp.array[wp.vec3],
+    first: wp.array[int],
+    centre: wp.array[wp.vec3],
+    half: wp.array[wp.vec3],
     parts: wp.array[int],
     runners: int,
     peak: wp.array2d[float],
     guard: wp.array[int],
 ):
-    w, k = wp.tid()
-    part = parts[k]
-    p = wp.transform_point(pose[w, part], points[k])
+    w, b = wp.tid()
+    part = parts[b]
+    link = pose[w, part]
+    if not _reached(h, link, centre[b], half[b], dx, w):
+        return
     n = h.shape[1]
-    x = wp.clamp(p[0] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
-    y = wp.clamp(p[1] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
-    if k < runners:
-        nearest = h[w, int(x + 0.5), int(y + 0.5)]
-        if nearest > p[2]:
-            wp.atomic_max(peak, w, 0, nearest - p[2])
-    i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
-    a = wp.lerp(h[w, i, j], h[w, i + 1, j], x - float(i))
-    b = wp.lerp(h[w, i, j + 1], h[w, i + 1, j + 1], x - float(i))
-    depth = wp.lerp(a, b, y - float(j)) - p[2]
-    if depth > 0.0:
+    nearest = wp.float32(0.0)
+    deepest = wp.float32(0.0)
+    for k in range(first[b], first[b + 1]):
+        p = wp.transform_point(link, points[k])
+        x = wp.clamp(p[0] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
+        y = wp.clamp(p[1] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
+        if b < runners:
+            level = h[w, int(x + 0.5), int(y + 0.5)] - p[2]
+            if level > nearest:
+                nearest = level
+        i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
+        low = wp.lerp(h[w, i, j], h[w, i + 1, j], x - float(i))
+        high = wp.lerp(h[w, i, j + 1], h[w, i + 1, j + 1], x - float(i))
+        depth = wp.lerp(low, high, y - float(j)) - p[2]
+        if depth > deepest:
+            deepest = depth
+    if nearest > 0.0:
+        wp.atomic_max(peak, w, 0, nearest)
+    if deepest > 0.0:
         if part == 1:
-            wp.atomic_max(peak, w, 1, depth)
+            wp.atomic_max(peak, w, 1, deepest)
         else:
             wp.atomic_or(guard, w, 1 << (part - 2))
 
@@ -382,8 +422,20 @@ def _house(geom, spacing):
     return geom.pos + np.vstack(surfaces)
 
 
+def _blocks(points):
+    """Halve the samples along their longest side until every block is small."""
+    if len(points) <= _BLOCK:
+        return [points]
+    points = points[np.argsort(points[:, np.ptp(points, axis=0).argmax()], kind="stable")]
+    half = -(-len(points) // (2 * _BLOCK)) * _BLOCK
+    return _blocks(points[:half]) + _blocks(points[half:])
+
+
 class ContactScreen:
-    """Screen bucket faces and unsupported links against the bed before each soil update."""
+    """Screen bucket faces and unsupported links against the bed before each soil update.
+
+    Neighbouring samples share a box, and a box that is clear of the soil below it is skipped.
+    """
 
     def __init__(self, terrain):
         from hma.world.shell import _triangles
@@ -394,22 +446,32 @@ class ContactScreen:
             for parts in (("runner",), ("shell", "cheek"))
         )
         groups = [
-            np.vstack((runners, walls)),
+            runners,
+            walls,
             _surface(link_triangles("arm"), dx),
             _surface(link_triangles("boom"), dx),
             _house(terrain.model.geom("house_guard"), dx),
         ]
-        parts = np.repeat(np.arange(1, 5, dtype=np.int32), [len(g) for g in groups])
+        groups = [_blocks(np.unique(g.astype(np.float32), axis=0)) for g in groups]
+        parts = np.repeat(np.array([1, 1, 2, 3, 4], np.int32), [len(g) for g in groups])
+        blocks = [block for g in groups for block in g]
+        low, high = (np.array([f(b, axis=0) for b in blocks], float) for f in (np.min, np.max))
+        first = np.r_[0, np.cumsum([len(b) for b in blocks])].astype(np.int32)
         self.peak = wp.zeros((terrain.count, 2), dtype=float, device=terrain.device)
         self.guard = wp.zeros(terrain.count, dtype=int, device=terrain.device)
-        self._shape = terrain.count, len(parts)
+        self._shape = terrain.count, len(blocks)
+        vectors = np.vstack(blocks), 0.5 * (low + high), 0.5 * (high - low)
+        points, centre, half = (wp.array(a, wp.vec3, device=terrain.device) for a in vectors)
         self._inputs = [
             dx,
             terrain.height,
             terrain.pose,
-            wp.array(np.vstack(groups), dtype=wp.vec3, device=terrain.device),
+            points,
+            wp.array(first, dtype=int, device=terrain.device),
+            centre,
+            half,
             wp.array(parts, dtype=int, device=terrain.device),
-            len(runners),
+            len(groups[0]),
             self.peak,
             self.guard,
         ]
