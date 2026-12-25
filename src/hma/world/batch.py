@@ -9,7 +9,7 @@ from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
 from hma.world.clearance import Clearance
 from hma.world.monitor import Monitor, Totals, raise_fault
-from hma.world.terrain import Terrain
+from hma.world.terrain import SOIL, Terrain
 
 wp.set_module_options({"enable_backward": False})
 
@@ -58,7 +58,11 @@ def _collect(
 
 
 class Batch:
-    """Advance tracked machines together. A terrain hook enqueues its kernels during capture."""
+    """Advance tracked machines together. A terrain hook enqueues its kernels during capture.
+
+    Every batch has its own stream, so the device can run the blocks of several at once. Outside
+    launch and collect all of its work is finished, and its arrays can be read on any stream.
+    """
 
     def __init__(
         self, model, count, *, device="cuda:0", terrain=None, power=hydraulic.RATED, priority=None
@@ -90,7 +94,8 @@ class Batch:
             raise ValueError("Terrain must match the model, timestep, device and world count")
         if terrain is None and model.nhfield:
             raise ValueError("The digging model requires terrain")
-        with wp.ScopedDevice(self.device):
+        self._stream = wp.Stream(self.device)
+        with wp.ScopedStream(self._stream):
             self._clearance = Clearance(model).cuda()
             self.m = mjw.put_model(model)
             self.m.opt.deterministic = mjw.DeterminismType.CONTACTS | mjw.DeterminismType.CONSTRAINT
@@ -107,7 +112,9 @@ class Batch:
             self.oil = self._samples.view(packed).view(wp.float64)
             self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
             self._report = wp.empty(count, dtype=Report)
-            self._commands = self._end = None
+            self._commands = self._end = self._copied = None
+            self._host, self._wanted, self.soil = {}, (), {}
+            self._running = False
             self.reset()
 
     def reset(self, mask=None):
@@ -116,7 +123,7 @@ class Batch:
             not isinstance(mask, np.ndarray) or mask.shape != (self.count,) or mask.dtype != bool
         ):
             raise ValueError("Expected a boolean reset mask with one entry per world")
-        with wp.ScopedDevice(self.device):
+        with wp.ScopedStream(self._stream):
             keys = np.zeros(self.count, np.int32)
             if mask is not None:
                 keys[~mask] = -1
@@ -136,6 +143,11 @@ class Batch:
                 self.monitor.reset(self.d, self._samples, self._power, key)
             self._gather()
             self.report = self._report.numpy()
+
+    def __del__(self):
+        """Let a block in flight end before the memory it writes to is freed."""
+        if getattr(self, "_running", False):
+            wp.synchronize_event(self._copied)
 
     def record_cuts(self, enabled):
         if enabled != (self.terrain.tool.cut_kg is not None):
@@ -239,6 +251,15 @@ class Batch:
 
         The host copy also stays in self.report until the next reset or step.
         """
+        self.launch(commands, valves=valves)
+        return self.collect()
+
+    def launch(self, commands, *, valves=False, soil=()):
+        """Start the block and return at once. Collect it before launching or resetting again.
+
+        soil names arrays to bring to the host with the report: height, compaction, inventory
+        and airborne. Other batches can use the device before this one is collected.
+        """
         data = np.asarray(commands, dtype=np.float64, order="C")
         shape = (self.count, 6, 2) if valves else (self.count, 6)
         if data.shape[1:] != shape or not len(data) or not np.isfinite(data).all():
@@ -252,7 +273,9 @@ class Batch:
             if (angles < lo - LIMIT_TOLERANCE).any() or (angles > hi + LIMIT_TOLERANCE).any():
                 raise ValueError("Expected joint targets within travel")
         data = data.reshape(len(data), self.count, -1)
-        with wp.ScopedDevice(self.device):
+        if set(soil) - set(SOIL):
+            raise ValueError(f"Expected soil arrays among {SOIL}")
+        with wp.ScopedStream(self._stream):
             buffer = self._commands
             if buffer is None or buffer.shape[2] != data.shape[2] or buffer.shape[0] < len(data):
                 buffer = wp.empty(data.shape, dtype=wp.float64)
@@ -265,12 +288,28 @@ class Batch:
             if self._end is None:
                 self._end = self._capture_end()
             wp.capture_launch(self._end)
-            self.report = self._report.numpy()
+            self._wanted = tuple(soil)
+            for name in ("report", *self._wanted):
+                source = self._report
+                if name in SOIL:
+                    source = getattr(self.terrain if name in SOIL[:2] else self.terrain.tool, name)
+                if name not in self._host:
+                    self._host[name] = wp.empty_like(source, device="cpu", pinned=True)
+                wp.copy(self._host[name], source)
+            self._copied = wp.record_event()
+            self._running = True
+
+    def collect(self):
+        """Wait for the launched block alone and return each world's report."""
+        wp.synchronize_event(self._copied)
+        self._running = False
+        self.report = self._host["report"].numpy().copy()
+        self.soil = {name: self._host[name].numpy().copy() for name in self._wanted}
         return self.report
 
     def snapshot(self):
         """Copy the current poses, velocities, actuator torques and oil samples to the host."""
-        with wp.ScopedDevice(self.device):
+        with wp.ScopedStream(self._stream):
             q, v, ctrl = (
                 a.numpy().astype(np.float64) for a in (self.d.qpos, self.d.qvel, self.d.ctrl)
             )

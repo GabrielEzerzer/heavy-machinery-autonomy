@@ -12,8 +12,8 @@ from hma.world.cutting import Cutting
 from hma.world.dig import FPS
 from hma.world.monitor import ContactScreen, Monitor, raise_fault, support
 from hma.world.scenario import Scenario
-from hma.world.sensors import Sensors, observe
-from hma.world.terrain import Terrain
+from hma.world.sensors import UNREADABLE, Sensors, measure, observe, readable, signals
+from hma.world.terrain import SOIL, Terrain
 from hma.world.trials import _MAX, _MIN, Trials, _check, _targets
 
 
@@ -71,8 +71,15 @@ class _World(Trials):
         return self._attempt["reason"]
 
 
+def _signals(rows):
+    return rows["q"], rows["v"], rows["pressure"]
+
+
 class Worlds:
     """Reset, finish and stop worlds one at a time while step advances all of them.
+
+    step is send, receive and packets in one call. Apart, they let the device work on one block
+    of worlds while the host reads another, or on the next decision while it reads the last.
 
     A simulation fault ends only that world's attempt. An error of the shared physics step ends
     every attempt. After an attempt ends, its soil stays readable until the next step or reset.
@@ -90,6 +97,7 @@ class Worlds:
         self._ready = np.r_[block.model.key_qpos[0, 7:11], 0, 0]
         self._repeat = block.hz // FPS
         self._material = block.material
+        self._sent = self._due = None
 
     @property
     def active(self):
@@ -101,13 +109,24 @@ class Worlds:
 
     def state(self):
         """Positions and velocities of every world after the last step or reset."""
+        self._settled()
         report = self._batch.report
         return report["q"].astype(float), report["v"].astype(float)
+
+    def _settled(self):
+        if self._sent is not None:
+            raise RuntimeError("Receive the decision in flight first")
+
+    @property
+    def soil(self):
+        """The soil arrays that were asked for with the last decision received, by name."""
+        return self._batch.soil
 
     def _shared(self, operation, *args):
         try:
             return operation(*args)
         except BaseException as error:
+            self._sent = self._due = None
             for world in self._worlds:
                 if world._active:
                     world._failed(error)
@@ -125,6 +144,7 @@ class Worlds:
 
     def reset(self, jobs):
         """Start one attempt per {world: scenario} and return their first packets."""
+        self._settled()
         jobs = dict(jobs)
         if not jobs or any(
             not isinstance(i, int | np.integer)
@@ -144,26 +164,25 @@ class Worlds:
         for i, job in jobs.items():
             self._parked[i] = False
             self._worlds[i].begin(job)
-        return self._observe(list(jobs), {})
+        return self._observe(*self._sample(list(jobs), {}))
 
-    def _observe(self, live, faults):
-        worlds, r = [self._worlds[i] for i in live], self._batch.report[live]
+    def _sample(self, live, faults):
+        """Fail the worlds whose state cannot be read. Keep what the others need for a packet."""
+        good = readable(*_signals(self._batch.report[live]))
+        for i in np.array(live, int)[~good].tolist():
+            faults[i] = self._worlds[i].fail(ValueError(UNREADABLE))
+        live = [i for i in live if i not in faults]
+        worlds = [self._worlds[i] for i in live]
+        sensors, ticks = [w._sensors[0] for w in worlds], [w.tick for w in worlds]
+        return live, sensors, ticks, self._batch.report[live]
 
-        def read(chosen):
-            sensors = [w._sensors[0] for w in worlds[chosen]]
-            ticks = [w.tick for w in worlds[chosen]]
-            return observe(sensors, ticks, *(r[k][chosen] for k in ("q", "v", "pressure")))
+    @staticmethod
+    def _observe(live, sensors, ticks, rows):
+        return dict(zip(live, observe(sensors, ticks, *_signals(rows)), strict=True))
 
-        try:
-            return dict(zip(live, read(slice(None)), strict=True))
-        except ValueError:
-            packets = {}
-        for k, i in enumerate(live):
-            try:
-                (packets[i],) = read(slice(k, k + 1))
-            except ValueError as error:
-                faults[i] = worlds[k].fail(error)
-        return packets
+    @staticmethod
+    def _measure(live, sensors, ticks, rows):
+        return live, signals(*measure(sensors, ticks, *_signals(rows)))
 
     def step(self, actions):
         """Advance every active world by one decision. Return packets and faults keyed by world.
@@ -171,6 +190,17 @@ class Worlds:
         Take one row of targets per world and ignore the rows of idle ones. Refuse the whole
         call before anything moves if no world is active, one is spent or a target is invalid.
         """
+        self.send(actions)
+        faults = self.receive()
+        return self.packets(), faults
+
+    def send(self, actions, *, soil=()):
+        """Start one decision and return at once. Refuses the same calls as step.
+
+        soil names the arrays to bring back with it: height, compaction, inventory and airborne.
+        Until it is received, only the packets and soil of the decision before can be read.
+        """
+        self._settled()
         active = self.active
         live = np.flatnonzero(active).tolist()
         if not live:
@@ -181,17 +211,35 @@ class Worlds:
         actions = np.ma.asarray(actions)
         if actions.shape != (self.count, 6):
             raise ValueError(f"Expected targets of shape {(self.count, 6)}")
+        if set(soil) - set(SOIL):
+            raise ValueError(f"Expected soil arrays among {SOIL}")
         issued = np.tile(self._ready, (self.count, 1))
         issued[live] = _targets(actions[live], len(live))
-        return self._shared(self._step, live, issued)
+        self._shared(self._send, live, issued, soil)
 
-    def _step(self, live, issued):
+    def _send(self, live, issued, soil):
         self._restore()
         targets = np.clip(issued, _MIN, _MAX)
         for i in live:
             self._worlds[i]._issued.append(issued[i])
             self._worlds[i]._actions.append(targets[i])
-        report = self._batch.advance(np.repeat(targets[None], self._repeat, axis=0))
+        self._batch.launch(np.repeat(targets[None], self._repeat, axis=0), soil=soil)
+        self._sent = live
+
+    def receive(self):
+        """Wait for the decision that was sent and return its faults.
+
+        Worlds can then finish, stop or reset as after a step, before or after packets is called.
+        """
+        if self._sent is None:
+            raise RuntimeError("Send a decision first")
+        if self._due is not None:
+            raise RuntimeError("Read the packets of the decision before first")
+        return self._shared(self._receive)
+
+    def _receive(self):
+        live, report = self._sent, self._batch.collect()
+        self._sent = None
         self._parked &= report["fault"] == 0
         faults = {}
         for i in np.flatnonzero(report["fault"]).tolist():
@@ -212,7 +260,28 @@ class Worlds:
             for k, i in enumerate(live):
                 self._judge(i, faults, _check, {n: v[k : k + 1] for n, v in held.items()})
             live = [i for i in live if i not in faults]
-        return self._observe(live, faults), faults
+        self._due = self._sample(live, faults)
+        return faults
+
+    def packets(self):
+        """Return the packets of the last received decision once, keyed by world.
+
+        A world that was reset since then still has the last packet of the attempt before.
+        """
+        if self._due is None:
+            raise RuntimeError("Receive a decision first")
+        due, self._due = self._due, None
+        return self._shared(self._observe, *due)
+
+    def readings(self):
+        """What packets would return, as the worlds read and one array per signal, a row for each.
+
+        Faster than packets with many worlds. Call one of the two for each decision.
+        """
+        if self._due is None:
+            raise RuntimeError("Receive a decision first")
+        due, self._due = self._due, None
+        return self._shared(self._measure, *due)
 
     def _judge(self, i, faults, check, *args):
         try:
@@ -222,16 +291,25 @@ class Worlds:
 
     def finish(self, world, *, claimed=False):
         """End one attempt and return its private score."""
+        self._settled()
         return self._worlds[world].finish(claimed=np.array([claimed]))[0]
 
     def stop(self, *worlds, reason=None):
         """End attempts without scoring them."""
+        self._settled()
         for i in worlds:
             self._worlds[i].close(reason=reason)
 
     def save_inputs(self, world, path):
         """Save one attempt as a single trial, which replays alone."""
+        self._settled()
         self._worlds[world].save_inputs(path)
 
     def close(self, *, reason=None):
+        """End every attempt. A decision in flight is waited for and dropped."""
+        if self._sent is not None:
+            self._sent = None
+            self._parked[:] = False
+            self._shared(self._batch.collect)
+        self._due = None
         self.stop(*range(self.count), reason=reason)
