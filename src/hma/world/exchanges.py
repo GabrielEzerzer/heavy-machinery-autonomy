@@ -168,7 +168,7 @@ def _drop(dx, dt):
             raise RuntimeError(f"Unexpected flight termination at step {i}")
     incoming = packet[3] * (0.5 * (velocity @ velocity) + _G * packet[2])
     absorbed = packet[3] * velocity
-    wp.launch(flight.land, 1, [*args, wp.float64(scale), wp.zeros_like(height)])
+    wp.launch(flight.land, 1, [*args, wp.float64(scale), wp.zeros_like(height), None])
     if air.error.numpy()[0] or air.live.numpy()[0] or air.airborne.numpy()[0] or packet[3]:
         raise RuntimeError("Incomplete impact")
     h = height.numpy().astype(float)

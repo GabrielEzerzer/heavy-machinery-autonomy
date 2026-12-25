@@ -14,6 +14,8 @@ wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 _MASS = 1 << 28
 _ENERGY = 1 << 27
 _WORK = 1 << 26
+_BLOCK = 32
+_CLEAR = 1.0e-3
 
 
 def check_balance(flags):
@@ -244,23 +246,10 @@ def _mass(h: wp.array3d[float], c: wp.array3d[float], total: wp.array[F]):
     wp.atomic_add(total, w, value)
 
 
-@wp.kernel
-def _audit(
-    kg_per_m: F,
-    dt: F,
-    oil: wp.array[Sample],
-    inv: wp.array2d[F],
-    air: wp.array[F],
-    ground: wp.array[F],
-    initial: wp.array[F],
-    stored: wp.array[F],
-    flags: wp.array[int],
-):
-    w = wp.tid()
-    s = oil[w]
-    residual = (s.shaft - s.loss) * dt - s.work - (s.stored - stored[w])
-    stored[w] = s.stored
-    mass = (ground[w] - initial[w]) * kg_per_m + inv[w, 1] + air[w]
+@wp.func
+def _balance(moved: F, inv: wp.array2d[F], air: wp.array[F], w: int):
+    """The fault flag of a world whose bed, bucket, spill and airborne soil do not add up."""
+    mass = moved + inv[w, 1] + air[w]
     ledger = inv[w, 0] - inv[w, 1] - inv[w, 2] - inv[w, 3]
     limit = wp.max(F(0.1), F(0.001) * inv[w, 0])
     if (
@@ -269,60 +258,130 @@ def _audit(
         or wp.abs(mass) > limit
         or wp.abs(ledger) > limit
     ):
-        flags[w] = flags[w] | _MASS
+        return _MASS
+    return 0
+
+
+@wp.kernel
+def _weigh(
+    kg_per_m: F,
+    inv: wp.array2d[F],
+    air: wp.array[F],
+    ground: wp.array[F],
+    initial: wp.array[F],
+    change: wp.array[F],
+    flags: wp.array[int],
+):
+    w = wp.tid()
+    change[w] = ground[w] - initial[w]
+    flags[w] = flags[w] | _balance(change[w] * kg_per_m, inv, air, w)
+
+
+@wp.kernel
+def _audit(
+    kg_per_m: F,
+    dt: F,
+    oil: wp.array[Sample],
+    inv: wp.array2d[F],
+    air: wp.array[F],
+    change: wp.array[F],
+    stored: wp.array[F],
+    flags: wp.array[int],
+):
+    w = wp.tid()
+    s = oil[w]
+    residual = (s.shaft - s.loss) * dt - s.work - (s.stored - stored[w])
+    stored[w] = s.stored
+    flags[w] = flags[w] | _balance(change[w] * kg_per_m, inv, air, w)
     tolerance = F(0.02) * s.shaft * dt + F(1e-6)
     if wp.abs(residual) > tolerance or wp.abs(residual - s.residual) > F(1e-6):
         flags[w] = flags[w] | _ENERGY
 
 
 @wp.kernel
-def _restart(key: wp.array[int], oil: wp.array[Sample], initial: wp.array[F], stored: wp.array[F]):
+def _restart(
+    key: wp.array[int],
+    oil: wp.array[Sample],
+    initial: wp.array[F],
+    change: wp.array[F],
+    stored: wp.array[F],
+):
     w = wp.tid()
     if key[w] >= 0:
         initial[w] = F(0.0)
+        change[w] = F(0.0)
         stored[w] = oil[w].stored
 
 
 class Audit:
-    """Reconstruct the balance at every physics step, including steps hidden by a graph."""
+    """Reconstruct the balance at every physics step, including steps hidden by a graph.
 
-    def __init__(self, terrain):
+    Every kernel that writes to the bed adds what it changed, which is all a step weighs on CUDA.
+    end weighs the whole bed after the last step of a launch, so soil that changed in any other way
+    and is still wrong is caught there. On the CPU every step weighs the whole bed.
+    """
+
+    def __init__(self, terrain, whole=None):
         self.terrain = terrain
+        self.whole = terrain.device.is_cpu if whole is None else whole
         self.ground = wp.empty(terrain.count, dtype=F, device=terrain.device)
         self.initial = wp.empty_like(self.ground)
         self.stored = wp.empty_like(self.ground)
+        self.change = wp.zeros_like(self.ground)
+        for writer in (terrain.tracks, terrain.tool, terrain.shell, terrain.slopes):
+            writer.change = self.change
 
     def restart(self, oil, key):
         if key is None:
             key = wp.zeros(1, dtype=int, device="cpu")
-        wp.launch(
-            _restart, len(key), [key, oil, self.initial, self.stored], device=self.terrain.device
-        )
+        args = [key, oil, self.initial, self.change, self.stored]
+        wp.launch(_restart, len(key), args, device=self.terrain.device)
 
     def reset(self, height, stored):
         self.initial.assign(height.sum(axis=(1, 2), dtype=float))
+        self.change.zero_()
         self.stored.assign(np.asarray(stored, dtype=float).reshape(-1).copy())
 
     def observe(self, oil, flags):
         t = self.terrain
+        if self.whole:
+            self.end(flags)
+        soil = [t.tool.inventory, t.tool.airborne, self.change]
+        args = [t.tool._kg_per_m, F(t.dt), oil, *soil, self.stored, flags]
+        wp.launch(_audit, t.count, args, device=t.device)
+
+    def end(self, flags):
+        """Weigh the whole bed and correct the sum that the steps carry on from."""
+        t = self.terrain
         self.ground.zero_()
         wp.launch(_mass, (t.count, 2048), [t.height, t.compaction, self.ground], device=t.device)
-        wp.launch(
-            _audit,
-            t.count,
-            [
-                t.tool._kg_per_m,
-                F(t.dt),
-                oil,
-                t.tool.inventory,
-                t.tool.airborne,
-                self.ground,
-                self.initial,
-                self.stored,
-                flags,
-            ],
-            device=t.device,
-        )
+        soil = [t.tool.inventory, t.tool.airborne, self.ground, self.initial, self.change]
+        wp.launch(_weigh, t.count, [t.tool._kg_per_m, *soil, flags], device=t.device)
+
+
+@wp.func
+def _reached(h: wp.array3d[float], pose: wp.transform, c: wp.vec3, e: wp.vec3, dx: float, w: int):
+    """Whether any soil a sample in the box can read may stand above the lowest point of the box."""
+    turn = wp.quat_to_matrix(wp.transform_get_rotation(pose))
+    p = wp.transform_point(pose, c)
+    reach = wp.vec3(
+        wp.dot(wp.abs(turn[0]), e) + _CLEAR,
+        wp.dot(wp.abs(turn[1]), e) + _CLEAR,
+        wp.dot(wp.abs(turn[2]), e) + _CLEAR,
+    )
+    n = h.shape[1]
+    edge = float(n - 1)
+    x, y = p[0] / dx + 0.5 * edge, p[1] / dx + 0.5 * edge
+    top = wp.min(int(wp.clamp(x - reach[0] / dx, 0.0, edge)), n - 2)
+    left = wp.min(int(wp.clamp(y - reach[1] / dx, 0.0, edge)), n - 2)
+    bottom = wp.min(int(wp.clamp(x + reach[0] / dx, 0.0, edge)), n - 2) + 1
+    right = wp.min(int(wp.clamp(y + reach[1] / dx, 0.0, edge)), n - 2) + 1
+    low = p[2] - reach[2]
+    for i in range(top, bottom + 1):
+        for j in range(left, right + 1):
+            if not h[w, i, j] <= low:
+                return True
+    return False
 
 
 @wp.kernel
@@ -331,28 +390,41 @@ def _overlap(
     h: wp.array3d[float],
     pose: wp.array2d[wp.transform],
     points: wp.array[wp.vec3],
+    first: wp.array[int],
+    centre: wp.array[wp.vec3],
+    half: wp.array[wp.vec3],
     parts: wp.array[int],
     runners: int,
     peak: wp.array2d[float],
     guard: wp.array[int],
 ):
-    w, k = wp.tid()
-    part = parts[k]
-    p = wp.transform_point(pose[w, part], points[k])
+    w, b = wp.tid()
+    part = parts[b]
+    link = pose[w, part]
+    if not _reached(h, link, centre[b], half[b], dx, w):
+        return
     n = h.shape[1]
-    x = wp.clamp(p[0] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
-    y = wp.clamp(p[1] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
-    if k < runners:
-        nearest = h[w, int(x + 0.5), int(y + 0.5)]
-        if nearest > p[2]:
-            wp.atomic_max(peak, w, 0, nearest - p[2])
-    i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
-    a = wp.lerp(h[w, i, j], h[w, i + 1, j], x - float(i))
-    b = wp.lerp(h[w, i, j + 1], h[w, i + 1, j + 1], x - float(i))
-    depth = wp.lerp(a, b, y - float(j)) - p[2]
-    if depth > 0.0:
+    nearest = wp.float32(0.0)
+    deepest = wp.float32(0.0)
+    for k in range(first[b], first[b + 1]):
+        p = wp.transform_point(link, points[k])
+        x = wp.clamp(p[0] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
+        y = wp.clamp(p[1] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
+        if b < runners:
+            level = h[w, int(x + 0.5), int(y + 0.5)] - p[2]
+            if level > nearest:
+                nearest = level
+        i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
+        low = wp.lerp(h[w, i, j], h[w, i + 1, j], x - float(i))
+        high = wp.lerp(h[w, i, j + 1], h[w, i + 1, j + 1], x - float(i))
+        depth = wp.lerp(low, high, y - float(j)) - p[2]
+        if depth > deepest:
+            deepest = depth
+    if nearest > 0.0:
+        wp.atomic_max(peak, w, 0, nearest)
+    if deepest > 0.0:
         if part == 1:
-            wp.atomic_max(peak, w, 1, depth)
+            wp.atomic_max(peak, w, 1, deepest)
         else:
             wp.atomic_or(guard, w, 1 << (part - 2))
 
@@ -382,8 +454,20 @@ def _house(geom, spacing):
     return geom.pos + np.vstack(surfaces)
 
 
+def _blocks(points):
+    """Halve the samples along their longest side until every block is small."""
+    if len(points) <= _BLOCK:
+        return [points]
+    points = points[np.argsort(points[:, np.ptp(points, axis=0).argmax()], kind="stable")]
+    half = -(-len(points) // (2 * _BLOCK)) * _BLOCK
+    return _blocks(points[:half]) + _blocks(points[half:])
+
+
 class ContactScreen:
-    """Screen bucket faces and unsupported links against the bed before each soil update."""
+    """Screen bucket faces and unsupported links against the bed before each soil update.
+
+    Neighbouring samples share a box, and a box that is clear of the soil below it is skipped.
+    """
 
     def __init__(self, terrain):
         from hma.world.shell import _triangles
@@ -394,22 +478,32 @@ class ContactScreen:
             for parts in (("runner",), ("shell", "cheek"))
         )
         groups = [
-            np.vstack((runners, walls)),
+            runners,
+            walls,
             _surface(link_triangles("arm"), dx),
             _surface(link_triangles("boom"), dx),
             _house(terrain.model.geom("house_guard"), dx),
         ]
-        parts = np.repeat(np.arange(1, 5, dtype=np.int32), [len(g) for g in groups])
+        groups = [_blocks(np.unique(g.astype(np.float32), axis=0)) for g in groups]
+        parts = np.repeat(np.array([1, 1, 2, 3, 4], np.int32), [len(g) for g in groups])
+        blocks = [block for g in groups for block in g]
+        low, high = (np.array([f(b, axis=0) for b in blocks], float) for f in (np.min, np.max))
+        first = np.r_[0, np.cumsum([len(b) for b in blocks])].astype(np.int32)
         self.peak = wp.zeros((terrain.count, 2), dtype=float, device=terrain.device)
         self.guard = wp.zeros(terrain.count, dtype=int, device=terrain.device)
-        self._shape = terrain.count, len(parts)
+        self._shape = terrain.count, len(blocks)
+        vectors = np.vstack(blocks), 0.5 * (low + high), 0.5 * (high - low)
+        points, centre, half = (wp.array(a, wp.vec3, device=terrain.device) for a in vectors)
         self._inputs = [
             dx,
             terrain.height,
             terrain.pose,
-            wp.array(np.vstack(groups), dtype=wp.vec3, device=terrain.device),
+            points,
+            wp.array(first, dtype=int, device=terrain.device),
+            centre,
+            half,
             wp.array(parts, dtype=int, device=terrain.device),
-            len(runners),
+            len(groups[0]),
             self.peak,
             self.guard,
         ]
