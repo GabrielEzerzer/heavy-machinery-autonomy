@@ -246,7 +246,10 @@ class Terrain:
         self.tool.aim(self.pose, self.velocity)
         self.slopes.tick()
         wp.capture_if(self.idle.any, on_true=self._bucket)
-        self.slopes.relax(self.height, self.compaction, self.pose)
+        if self.slopes.period == 1:
+            self._slide()
+        else:
+            wp.capture_if(self.slopes.due, on_true=self._slide)
 
     def _bucket(self):
         """All that the bucket and its soil do in a step. Nothing here changes an idle site."""
@@ -257,7 +260,12 @@ class Terrain:
         self.payload.apply(
             self.pose, self.velocity, self.tool.inventory, self.wrench, flight=self.tool._flight
         )
-        self.slopes.steel(self.height, self.pose, self.shell.points)
+
+    def _slide(self):
+        """Move the slopes, held back by the bucket's steel. Nothing here changes before a turn."""
+        steel = dict(height=self.height, pose=self.pose, points=self.shell.points)
+        wp.capture_if(self.idle.any, on_true=self.slopes.steel, **steel)
+        self.slopes.relax(self.height, self.compaction, self.pose)
 
     def check(self):
         invalid = np.flatnonzero(self.invalid.numpy())

@@ -61,11 +61,13 @@ def _tick(
     has_ceiling: wp.array(dtype=int),
     window_max: wp.array(dtype=float),
     dirty_count: wp.array(dtype=int),
+    due: wp.array(dtype=int),
 ):
     w = wp.tid()
     c = (clock[w] + 1) % period
     clock[w] = c
     if c == 0:
+        due[0] = 1
         has_ceiling[w] = 0
         window_max[w] = -wp.inf
         dirty_count[w] = 0
@@ -491,6 +493,7 @@ class Avalanche:
         self._has_ceiling = wp.zeros(count, dtype=int, device=self.device)
         self._dirty_ceiling = wp.zeros(count, dtype=int, device=self.device)
         self.busy = wp.ones(count, dtype=int, device=self.device)
+        self.due = wp.zeros(1, dtype=int, device=self.device)
         self._window_max = wp.full(count, value=-wp.inf, dtype=float, device=self.device)
         self._dummy_pose = wp.zeros((count, 2), dtype=wp.transform, device=self.device)
         nrows = (n + _BLOCK - 1) // _BLOCK
@@ -514,12 +517,10 @@ class Avalanche:
         self.relax(height, compaction, pose)
 
     def tick(self):
-        wp.launch(
-            _tick,
-            self.clock.shape,
-            [self.clock, self.period, self._has_ceiling, self._window_max, self._dirty_count],
-            device=self.device,
-        )
+        """Advance every clock. Steel and relax have work only once a world is due."""
+        args = [self.clock, self.period, self._has_ceiling, self._window_max]
+        args += [self._dirty_count, self.due]
+        wp.launch(_tick, self.clock.shape, args, device=self.device)
 
     def steel(self, height, pose, points):
         """Hold back the soil under the bucket's steel."""
@@ -563,7 +564,7 @@ class Avalanche:
         )
 
     def relax(self, height, compaction, pose=None):
-        """Let slopes above repose run."""
+        """Let slopes above repose run, which ends the turn of every world that was due."""
         count, h_rows, h_cols = height.shape
         with_pose = 1 if pose is not None else 0
         active_pose = self._dummy_pose if pose is None else pose
@@ -643,6 +644,7 @@ class Avalanche:
                 ],
                 device=self.device,
             )
+        self.due.zero_()
 
     def reset(self, mask=None):
         if mask is None:

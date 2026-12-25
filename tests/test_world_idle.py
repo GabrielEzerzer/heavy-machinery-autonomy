@@ -104,6 +104,7 @@ class Pair:
     def step(self, pose, velocity):
         """Return which sites were idle and which arrays now differ."""
         states = []
+        self.terrains[1].slopes.due.fill_(1)
         for t, v, f in zip(self.terrains, self.applied[:2], self.applied[2:], strict=True):
             t.pose.assign(pose)
             t.velocity.assign(velocity)
@@ -175,6 +176,21 @@ def test_digging_beside_driving_changes_nothing(model, device):
     assert cut > 200 and dumped > 50 and held == 0
     assert idle[-20:, 0].any() and not idle[:, 0].all()
     assert idle[:, 1].mean() > 0.8
+
+
+def test_sites_restarted_at_different_steps_keep_their_own_slope_turns(model, device):
+    bed = [_heaps(), _heaps(4)]
+    pair = Pair(model, bed, device)
+    still = _motion(model, TUCKED[None])
+    for step in range(1, 12):
+        if step == 4:
+            for t in pair.terrains:
+                t.reset(np.array([True, False]))
+                t.height.assign(np.asarray(bed))
+        behind = pair.terrains[0].height.numpy()[:, :60].copy()
+        pair.run(still, still)
+        moved = (pair.terrains[0].height.numpy()[:, :60] != behind).any(axis=(1, 2))
+        assert moved.tolist() == [step == 11, step == 8]
 
 
 def test_travel_with_a_load_is_never_idle(model, device):
