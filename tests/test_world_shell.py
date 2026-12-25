@@ -497,3 +497,34 @@ def test_cuda_graph_matches_cpu(grid):
             for bed in (cpu, gpu):
                 bed.shell.reset(np.array([True, False, False]))
             cpu.v.numpy()[:, 1] *= -1
+
+
+@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+def test_cuda_contact_does_not_depend_on_the_rows_it_gets(grid, monkeypatch):
+    from hma.world import shell
+
+    beds = []
+    for pool in (shell._POOL, shell._POOL, 300, 0):
+        monkeypatch.setattr(shell, "_POOL", pool)
+        monkeypatch.setattr(shell, "_ROWS", 0)
+        beds.append(Bed(grid, 8, "cuda:0"))
+    rng = np.random.default_rng(5)
+    ground = rng.uniform(-0.1, 0.1, beds[0].h.shape)
+    turn = rng.normal(size=(8, 4))
+    pose = np.zeros((8, 2, 7))
+    pose[:, 1, 3:] = turn / np.linalg.norm(turn, axis=1, keepdims=True)
+    pose[:, 1, 2] = np.linspace(0, 1.4, 8)
+    for bed in beds:
+        bed.h.assign(ground)
+        bed.pose.assign(pose)
+    for _ in range(3):
+        twist = np.zeros((8, 2, 6))
+        twist[:, 1] = rng.uniform(-3, 3, (8, 6))
+        for bed in beds:
+            bed.v.assign(twist)
+            bed.apply()
+        for name in ("h", "c", "f"):
+            assert len({getattr(bed, name).numpy().tobytes() for bed in beds}) == 1
+        assert len({bed.shell.stored.numpy().tobytes() for bed in beds}) == 1
+        placed = [(bed.shell._work.base.numpy() >= 0).sum() for bed in beds]
+        assert placed[0] == placed[1] > placed[2] >= placed[3] == 0
