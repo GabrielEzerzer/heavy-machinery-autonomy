@@ -50,6 +50,7 @@ class Batch:
         self.monitor.audit.stored.fill_(np.nan)
         self.force = wp.zeros((count, model.nv), dtype=float, device="cpu")
         self.sent, self.resets, self.error = [], [], None
+        self.running, self.waits = None, []
 
     def reset(self, mask):
         self.resets.append(np.flatnonzero(mask).tolist())
@@ -96,7 +97,12 @@ class Batch:
 
     def collect(self):
         self.report, self.soil = self.running
+        self.running = None
         return self.report
+
+    def wait(self):
+        self.waits.append(self.running is not None)
+        self.running = None
 
 
 @pytest.fixture
@@ -366,6 +372,40 @@ def test_a_decision_in_flight_refuses_everything_that_would_read_past_it(build, 
     with pytest.raises(TypeError):
         env.close()
     assert not env.active.any()
+    env.close()
+    assert list(env.reset({0: JOBS[0]})) == [0]
+
+
+def test_step_refuses_unread_packets_before_anything_moves(build):
+    env = build(1)
+    env.reset({0: JOBS[0]})
+    env.send(_targets(1, 0))
+    env.receive()
+    with pytest.raises(RuntimeError, match="Read the packets"):
+        env.step(_targets(1, 1))
+    assert len(env._batch.sent) == 1 and env.tick.tolist() == [1]
+    assert list(env.packets()) == [0]
+    env.step(_targets(1, 1))
+    assert len(env._batch.sent) == 2 and env.tick.tolist() == [2]
+
+
+def _interrupt(*args):
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("unrecorded", [False, True])
+def test_an_error_in_packets_waits_for_the_decision_in_flight(build, monkeypatch, unrecorded):
+    env = build(1)
+    env.reset({0: JOBS[0]})
+    env.send(_targets(1, 0))
+    env.receive()
+    env.send(_targets(1, 1))
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(env, "_observe", _interrupt)
+        if unrecorded:
+            patch.setattr(env._worlds[0], "_failed", _interrupt)
+        env.packets()
+    assert env._batch.waits == [True] and env.active.any() == unrecorded
     env.close()
     assert list(env.reset({0: JOBS[0]})) == [0]
 
