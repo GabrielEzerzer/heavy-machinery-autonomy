@@ -72,10 +72,13 @@ def _tick(
 
 
 @wp.kernel
-def _reset(clock: wp.array(dtype=int), mask: wp.array(dtype=wp.bool)):
+def _reset(
+    clock: wp.array(dtype=int), dirty_ceiling: wp.array(dtype=int), mask: wp.array(dtype=wp.bool)
+):
     w = wp.tid()
     if mask[w]:
         clock[w] = 0
+        dirty_ceiling[w] = 1
 
 
 @wp.kernel
@@ -89,10 +92,11 @@ def _prep_ceiling(
     dx: float,
     dirty_ceiling: wp.array(dtype=int),
     window_max: wp.array(dtype=float),
+    busy: wp.array(dtype=int),
     lanes: int,
 ):
     w, lane = wp.tid()
-    if clock[w] != 0:
+    if clock[w] != 0 or busy[w] == 0:
         return
     side = ceiling.shape[1]
     if dirty_ceiling[w] != 0:
@@ -486,6 +490,7 @@ class Avalanche:
         self.ceiling = wp.full((count, side, side), value=wp.inf, dtype=float, device=self.device)
         self._has_ceiling = wp.zeros(count, dtype=int, device=self.device)
         self._dirty_ceiling = wp.zeros(count, dtype=int, device=self.device)
+        self.busy = wp.ones(count, dtype=int, device=self.device)
         self._window_max = wp.full(count, value=-wp.inf, dtype=float, device=self.device)
         self._dummy_pose = wp.zeros((count, 2), dtype=wp.transform, device=self.device)
         nrows = (n + _BLOCK - 1) // _BLOCK
@@ -503,51 +508,64 @@ class Avalanche:
         self._commit_lanes = 512 if self._is_cuda else 1
 
     def apply(self, height, compaction, pose=None, points=None):
-        count, h_rows, h_cols = height.shape
+        self.tick()
+        if pose is not None:
+            self.steel(height, pose, points)
+        self.relax(height, compaction, pose)
+
+    def tick(self):
         wp.launch(
             _tick,
             self.clock.shape,
             [self.clock, self.period, self._has_ceiling, self._window_max, self._dirty_count],
             device=self.device,
         )
+
+    def steel(self, height, pose, points):
+        """Hold back the soil under the bucket's steel."""
+        count, h_rows, h_cols = height.shape
+        wp.launch(
+            _prep_ceiling,
+            (count, self._prep_lanes),
+            [
+                self.clock,
+                height,
+                self.ceiling,
+                pose,
+                self._lo,
+                self._hi,
+                self.dx,
+                self._dirty_ceiling,
+                self._window_max,
+                self.busy,
+                self._prep_lanes,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            _steel,
+            (count, self._steel_lanes),
+            [
+                self.clock,
+                self.ceiling,
+                pose,
+                points,
+                self._lo,
+                self._hi,
+                self.dx,
+                h_rows,
+                h_cols,
+                self._window_max,
+                self._has_ceiling,
+                self._steel_lanes,
+            ],
+            device=self.device,
+        )
+
+    def relax(self, height, compaction, pose=None):
+        """Let slopes above repose run."""
+        count, h_rows, h_cols = height.shape
         with_pose = 1 if pose is not None else 0
-        if pose is not None:
-            wp.launch(
-                _prep_ceiling,
-                (count, self._prep_lanes),
-                [
-                    self.clock,
-                    height,
-                    self.ceiling,
-                    pose,
-                    self._lo,
-                    self._hi,
-                    self.dx,
-                    self._dirty_ceiling,
-                    self._window_max,
-                    self._prep_lanes,
-                ],
-                device=self.device,
-            )
-            wp.launch(
-                _steel,
-                (count, self._steel_lanes),
-                [
-                    self.clock,
-                    self.ceiling,
-                    pose,
-                    points,
-                    self._lo,
-                    self._hi,
-                    self.dx,
-                    h_rows,
-                    h_cols,
-                    self._window_max,
-                    self._has_ceiling,
-                    self._steel_lanes,
-                ],
-                device=self.device,
-            )
         active_pose = self._dummy_pose if pose is None else pose
         if self._is_cuda:
             nrows = (h_rows + _BLOCK - 1) // _BLOCK
@@ -633,10 +651,6 @@ class Avalanche:
             return
         if not isinstance(mask, np.ndarray) or mask.shape != self.clock.shape or mask.dtype != bool:
             raise ValueError("Expected one boolean per world")
-        self._dirty_ceiling.fill_(1)
-        wp.launch(
-            _reset,
-            self.clock.shape,
-            [self.clock, wp.array(mask, dtype=wp.bool, device=self.device)],
-            device=self.device,
-        )
+        selected = wp.array(mask, dtype=wp.bool, device=self.device)
+        args = [self.clock, self._dirty_ceiling, selected]
+        wp.launch(_reset, self.clock.shape, args, device=self.device)
