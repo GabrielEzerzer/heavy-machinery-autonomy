@@ -216,6 +216,7 @@ def _cell(
     commit: bool,
     cut_kg: wp.array3d(dtype=wp.float64),
     kg_per_m: wp.float64,
+    uneven: wp.array(dtype=float),
 ):
     out = _Cell()
     span = lip.span
@@ -240,6 +241,7 @@ def _cell(
     depth = wp.float64(0.0)
     scoop = wp.float64(0.0)
     total = wp.float64(0.0)
+    peak = wp.float32(-2.0)
     spill = wp.vec2d()
     extra = wp.vec2d()
     for k in range(subcells.shape[3] - 1):
@@ -249,6 +251,7 @@ def _cell(
             if commit:
                 subcells[w, i, j, k] = local
         total += wp.float64(local)
+        peak = wp.max(peak, local)
         sample = _sample(point, dx, k)
         start = wp.cross(sample - old_edge, old_span)[2]
         end = wp.cross(sample - edge, span)[2]
@@ -291,6 +294,7 @@ def _cell(
         height[w, i, j] = level
         subcells[w, i, j, _SAMPLES] = level
         compaction[w, i, j] = left
+        uneven[w] = wp.max(uneven[w], peak - level)
     amount = wp.float64(top) - wp.float64(level)
     amount += wp.float64(shortening) - wp.float64(left)
     if commit and cut_kg:
@@ -317,6 +321,7 @@ def _sweep(
     commit: bool,
     cut_kg: wp.array3d(dtype=wp.float64),
     kg_per_m: wp.float64,
+    uneven: wp.array(dtype=float),
     cells: wp.array3d(dtype=_Cell),
     pass_id: int,
 ):
@@ -345,6 +350,7 @@ def _sweep(
                 commit,
                 cut_kg,
                 kg_per_m,
+                uneven,
             )
         if cell.invalid != 0:
             error[w] = 1
@@ -368,6 +374,7 @@ def _aim(
     advance: wp.array(dtype=_Advance),
     dx: float,
     dt: float,
+    busy: wp.array(dtype=int),
     paths: wp.array(dtype=_Path),
 ):
     w = wp.tid()
@@ -390,6 +397,14 @@ def _aim(
     path.travel = edge - path.old_edge
     rotation = 0.5 * _WIDTH * wp.length(span - path.old_span)
     motion = wp.length(path.travel) + rotation
+    if busy[w] == 0:
+        if not path.has_previous or motion > _TIE:
+            placed[w] = bucket
+        if path.has_previous and motion > _TIE:
+            advance[w] = _Advance()
+            advance[w].start = bucket
+        paths[w] = _Path()
+        return
     path.local = prior.work > 0.0 and motion < dx / float(_SAMPLES)
     across = wp.abs(wp.cross(path.travel, span)[2]) + rotation
     held = wp.length_sq(twist) == 0.0 or across <= _TIE
@@ -425,6 +440,7 @@ def _measure(
     dx: float,
     cut_kg: wp.array3d(dtype=wp.float64),
     kg_per_m: wp.float64,
+    uneven: wp.array(dtype=float),
     paths: wp.array(dtype=_Path),
     cells: wp.array3d(dtype=_Cell),
 ):
@@ -452,6 +468,7 @@ def _measure(
             False,
             cut_kg,
             kg_per_m,
+            uneven,
         )
 
 
@@ -503,10 +520,14 @@ def _cut(
     soil: _Soil,
     state: flight.Flight,
     cut_kg: wp.array3d(dtype=wp.float64),
+    busy: wp.array(dtype=int),
+    uneven: wp.array(dtype=float),
     paths: wp.array(dtype=_Path),
     cells: wp.array3d(dtype=_Cell),
 ):
     w = wp.tid()
+    if busy[w] == 0:
+        return
     dx = float(cell)
     state.launch[w] = flight.Launch()
     if state.error[w] != 0:
@@ -569,6 +590,7 @@ def _cut(
             False,
             cut_kg,
             kg_per_m,
+            uneven,
             cells,
             0,
         )
@@ -591,6 +613,7 @@ def _cut(
                 False,
                 cut_kg,
                 kg_per_m,
+                uneven,
                 cells,
                 1,
             )
@@ -633,6 +656,7 @@ def _cut(
                     True,
                     cut_kg,
                     kg_per_m,
+                    uneven,
                     cells,
                     0,
                 )
@@ -739,9 +763,11 @@ def _reset(
     inventory: wp.array2d(dtype=wp.float64),
     previous: wp.array(dtype=wp.transform),
     advance: wp.array(dtype=_Advance),
+    uneven: wp.array(dtype=float),
 ):
     w = wp.tid()
     if mask[w]:
+        uneven[w] = 0.0
         for i in range(4):
             inventory[w, i] = wp.float64(0.0)
         previous[w] = wp.transform(wp.vec3(), wp.quat(0.0, 0.0, 0.0, 0.0))
@@ -797,6 +823,8 @@ class Cutting:
         n = round(20 / dx)
         self._subcells = wp.zeros((count, n, n, _SAMPLES + 1), dtype=float, device=self.device)
         self.cut_kg = None
+        self.busy = wp.ones(count, dtype=int, device=self.device)
+        self.uneven = wp.zeros(count, dtype=float, device=self.device)
         self._paths = wp.zeros(count, dtype=_Path, device=self.device)
         side = math.ceil(_WIDTH / math.sqrt(2) / dx) + 4 if self.device.is_cuda else 0
         self._cells = wp.zeros((count, 2, side**2), dtype=_Cell, device=self.device)
@@ -818,18 +846,22 @@ class Cutting:
             raise ValueError("Expected matching square soil grids per world")
         if n > self._subcells.shape[1]:
             raise ValueError("Soil grid exceeds the 20 m bed")
-        wp.launch(
-            _aim,
-            self.count,
-            [pose, velocity, self._previous, self._advance, self.dx, self.dt, self._paths],
-            device=self.device,
-        )
+        self.aim(pose, velocity)
+        self.cut(height, compaction, pose, velocity, wrench)
+
+    def aim(self, pose, velocity):
+        """Follow the lip. For a site that is not busy this is all a step does."""
+        args = [pose, velocity, self._previous, self._advance, self.dx, self.dt, self.busy]
+        wp.launch(_aim, self.count, [*args, self._paths], device=self.device)
+
+    def cut(self, height, compaction, pose, velocity, wrench):
+        """Cut, load, spill and pour with the lip as aimed, and move the soil in the air."""
         if self.device.is_cuda:
             soil = [height, compaction, self._subcells, pose, self._previous, self.dx]
             wp.launch(
                 _measure,
                 self._cells.shape,
-                [*soil, self.cut_kg, self._kg_per_m, self._paths, self._cells],
+                [*soil, self.cut_kg, self._kg_per_m, self.uneven, self._paths, self._cells],
                 device=self.device,
             )
         wp.launch(
@@ -851,6 +883,8 @@ class Cutting:
                 self._soil,
                 self._flight,
                 self.cut_kg,
+                self.busy,
+                self.uneven,
                 self._paths,
                 self._cells,
             ],
@@ -858,8 +892,9 @@ class Cutting:
         )
 
         args = [self._flight, height, wp.float64(self.dx)]
-        packets = self.particles.shape[:2]
-        wp.launch(flight.advance, packets, [*args, wp.float64(self.dt)], device=self.device)
+        lanes = min(flight.LANES, self.particles.shape[1])
+        moves = [*args, wp.float64(self.dt), lanes]
+        wp.launch(flight.advance, (self.count, lanes), moves, device=self.device)
         wp.launch(flight.land, self.count, [*args, self._kg_per_m, compaction], device=self.device)
         wp.launch(
             _spill_work,
@@ -920,7 +955,7 @@ class Cutting:
         wp.launch(
             _reset,
             self.count,
-            [selected, self.inventory, self._previous, self._advance],
+            [selected, self.inventory, self._previous, self._advance, self.uneven],
             device=self.device,
         )
         packets = self.particles.shape[:2]

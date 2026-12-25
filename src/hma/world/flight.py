@@ -19,6 +19,7 @@ _TIE = 2e-6
 _PUSH = wp.constant(F(0.02 * 0.5 * FRONT["bucket"]))
 _REACH = wp.constant(F(0.015))
 STREAMS = 10
+LANES = 256
 
 
 @wp.struct
@@ -145,9 +146,8 @@ def contact(
     return dt, 0
 
 
-@wp.kernel
-def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
-    w, k = wp.tid()
+@wp.func
+def _fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k: int):
     mass = state.particles[w, k, 3]
     if mass == F(0.0):
         return
@@ -168,6 +168,15 @@ def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
     if result < 0:
         index = wp.atomic_add(state.count, w, 1)
         state.hits[w, index] = k
+
+
+@wp.kernel
+def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, lanes: int):
+    w, lane = wp.tid()
+    if state.live[w] == 0:
+        return
+    for k in range(lane, state.particles.shape[1], lanes):
+        _fly(state, height, dx, dt, w, k)
 
 
 @wp.func

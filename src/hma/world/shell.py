@@ -54,6 +54,7 @@ class _Bed:
     near: wp.array2d(dtype=int)
     chunks: wp.array3d(dtype=int)
     chunk_count: wp.array2d(dtype=int)
+    busy: wp.array(dtype=int)
 
 
 @wp.struct
@@ -179,16 +180,20 @@ def _upper(
     dx: float,
     bed: _Bed,
 ):
-    w, lane = wp.tid()
+    w, u = wp.tid()
+    if bed.busy[w] == 0:
+        return
     side = bed.flow.shape[1]
     n = height.shape[1]
     start = _start(pose[w, 1], dx, n, side)
+    i = start[0] + u
+    if i < 0 or i >= n:
+        return
     top = wp.float32(-_DEPTH)
-    for k in range(lane, side * side, bed.rise.shape[1]):
-        i, j = start[0] + k // side, start[1] + k % side
-        if 0 <= i and i < n and 0 <= j and j < n:
-            top = wp.max(top, height[w, i, j])
-    wp.atomic_max(bed.upper, w, top)
+    for j in range(wp.max(0, start[1]), wp.min(n, start[1] + side)):
+        top = wp.max(top, height[w, i, j])
+    if top > bed.upper[w]:
+        wp.atomic_max(bed.upper, w, top)
 
 
 @wp.kernel
@@ -916,6 +921,7 @@ class Shell:
         bed.rise = wp.zeros(self.partial.shape, dtype=float, device=device)
         bed.upper = wp.empty(count, dtype=float, device=device)
         bed.active = wp.zeros(count, dtype=int, device=device)
+        bed.busy = wp.ones(count, dtype=int, device=device)
         bed.moved = wp.zeros(count, dtype=int, device=device)
         bed.has_stored = wp.zeros(count, dtype=int, device=device)
         bed.next_stored = wp.zeros(count, dtype=int, device=device)
@@ -947,7 +953,7 @@ class Shell:
         bed = self.bed
         count = self.partial.shape[0]
         wp.launch(_prep_upper, count, [bed], device=device)
-        wp.launch(_upper, self.partial.shape, [height, pose, self.dx, bed], device=device)
+        wp.launch(_upper, bed.flow.shape[:2], [height, pose, self.dx, bed], device=device)
         wp.launch(_classify, count, [pose, self._lo, self._hi, bed], device=device)
         wp.launch(_tops, bed.top.shape, [height, pose, self.dx, bed], device=device)
         boxes = [*self._boxes, *self._groups, self.dx, self.dt, bed]
