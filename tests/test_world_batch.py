@@ -183,3 +183,32 @@ def test_same_step_forces_validation_and_overflow():
     batch.d.overflow.assign(np.array([0, 1], np.int32))
     with pytest.raises(RuntimeError, match="overflow"):
         batch.run(commands)
+
+
+def test_a_launch_that_fails_half_way_waits_for_what_it_started(monkeypatch):
+    import warp as wp
+
+    from hma.world.batch import Batch
+
+    world = Cycle(device="cpu", hydraulic=True)
+    batch, fresh = Batch(world.model, 1), Batch(world.model, 1)
+    commands = _block(world, 256)[:, None]
+    waited, synchronize = [], wp.synchronize_stream
+
+    def full(*args, **kwargs):
+        raise MemoryError
+
+    def wait(stream):
+        synchronize(stream)
+        waited.append(stream)
+
+    with monkeypatch.context() as patch, pytest.raises(MemoryError):
+        patch.setattr(wp, "empty_like", full)
+        patch.setattr(wp, "synchronize_stream", wait)
+        batch.launch(commands)
+    assert waited == [batch._stream] and not batch._running
+    batch.reset()
+    batch.run(commands)
+    fresh.run(commands)
+    for a, b in zip(batch.snapshot(), fresh.snapshot(), strict=True):
+        np.testing.assert_array_equal(a, b)

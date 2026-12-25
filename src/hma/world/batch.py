@@ -147,7 +147,13 @@ class Batch:
     def __del__(self):
         """Let a block in flight end before the memory it writes to is freed."""
         if getattr(self, "_running", False):
-            wp.synchronize_event(self._copied)
+            self.wait()
+
+    def wait(self):
+        """Let a block in flight end and drop what it reports."""
+        if self._running:
+            self._running = False
+            wp.synchronize_stream(self._stream)
 
     def record_cuts(self, enabled):
         if enabled != (self.terrain.tool.cut_kg is not None):
@@ -283,23 +289,31 @@ class Batch:
                 buffer = wp.empty(data.shape, dtype=wp.float64)
                 self._graph = self._capture(buffer)
                 self._commands = buffer
-            buffer[: len(data)].assign(data)
-            self._cursor.zero_()
-            for _ in range(len(data)):
-                wp.capture_launch(self._graph)
-            if self._end is None:
-                self._end = self._capture_end()
-            wp.capture_launch(self._end)
-            self._wanted = tuple(soil)
-            for name in ("report", *self._wanted):
-                source = self._report
-                if name in SOIL:
-                    source = getattr(self.terrain if name in SOIL[:2] else self.terrain.tool, name)
-                if name not in self._host:
-                    self._host[name] = wp.empty_like(source, device="cpu", pinned=True)
-                wp.copy(self._host[name], source)
-            self._copied = wp.record_event()
             self._running = True
+            try:
+                self._queue(data, soil)
+            except BaseException:
+                self.wait()
+                raise
+
+    def _queue(self, data, soil):
+        """Hand the device one block and the copies of what it reports."""
+        self._commands[: len(data)].assign(data)
+        self._cursor.zero_()
+        for _ in range(len(data)):
+            wp.capture_launch(self._graph)
+        if self._end is None:
+            self._end = self._capture_end()
+        wp.capture_launch(self._end)
+        self._wanted = tuple(soil)
+        for name in ("report", *self._wanted):
+            source = self._report
+            if name in SOIL:
+                source = getattr(self.terrain if name in SOIL[:2] else self.terrain.tool, name)
+            if name not in self._host:
+                self._host[name] = wp.empty_like(source, device="cpu", pinned=True)
+            wp.copy(self._host[name], source)
+        self._copied = wp.record_event()
 
     def collect(self):
         """Wait for the launched block alone and return each world's report."""

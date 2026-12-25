@@ -50,6 +50,7 @@ class Batch:
         self.monitor.audit.stored.fill_(np.nan)
         self.force = wp.zeros((count, model.nv), dtype=float, device="cpu")
         self.sent, self.resets, self.error = [], [], None
+        self.running, self.waits = None, []
 
     def reset(self, mask):
         self.resets.append(np.flatnonzero(mask).tolist())
@@ -96,7 +97,12 @@ class Batch:
 
     def collect(self):
         self.report, self.soil = self.running
+        self.running = None
         return self.report
+
+    def wait(self):
+        self.waits.append(self.running is not None)
+        self.running = None
 
 
 @pytest.fixture
@@ -370,6 +376,33 @@ def test_a_decision_in_flight_refuses_everything_that_would_read_past_it(build, 
     assert list(env.reset({0: JOBS[0]})) == [0]
 
 
+def test_step_refuses_unread_packets_before_anything_moves(build):
+    env = build(1)
+    env.reset({0: JOBS[0]})
+    env.send(_targets(1, 0))
+    env.receive()
+    with pytest.raises(RuntimeError, match="Read the packets"):
+        env.step(_targets(1, 1))
+    assert len(env._batch.sent) == 1 and env.tick.tolist() == [1]
+    assert list(env.packets()) == [0]
+    env.step(_targets(1, 1))
+    assert len(env._batch.sent) == 2 and env.tick.tolist() == [2]
+
+
+def test_an_error_in_packets_waits_for_the_decision_in_flight(build, monkeypatch):
+    env = build(1)
+    env.reset({0: JOBS[0]})
+    env.send(_targets(1, 0))
+    env.receive()
+    env.send(_targets(1, 1))
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(env, "_observe", lambda *due: (_ for _ in ()).throw(KeyboardInterrupt))
+        env.packets()
+    assert env._batch.waits == [True] and not env.active.any()
+    env.close()
+    assert list(env.reset({0: JOBS[0]})) == [0]
+
+
 def _soil(terrain, i):
     arrays = terrain.height, terrain.compaction, terrain.tool.inventory, terrain.tool.particles
     return [a[i : i + 1].numpy().tobytes() for a in arrays]
@@ -436,6 +469,23 @@ def _turns(envs, plans, soil):
     for env in envs:
         env.close()
     return seen
+
+
+@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+def test_cuda_soil_that_no_kernel_reports_ends_that_attempt_with_the_decision():
+    env = worlds.Worlds(3, dx=0.1)
+    env.reset(dict(enumerate(JOBS)))
+    rows = _targets(3, 0)
+    assert not env.step(rows)[1]
+    height = env.terrain.height.numpy()
+    for i, change in ((0, -0.05), (2, 0.05)):
+        height[i, 10, 10] += change
+    env.terrain.height.assign(height)
+    packets, faults = env.step(rows)
+    assert list(packets) == [1] and sorted(faults) == [0, 2]
+    assert all("soil mass balance" in reason for reason in faults.values())
+    env.reset({0: JOBS[2], 2: JOBS[0]})
+    assert not env.step(rows)[1] and env.active.all()
 
 
 @pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")

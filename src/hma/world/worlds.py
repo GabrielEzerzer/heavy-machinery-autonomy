@@ -117,6 +117,10 @@ class Worlds:
         if self._sent is not None:
             raise RuntimeError("Receive the decision in flight first")
 
+    def _read(self):
+        if self._due is not None:
+            raise RuntimeError("Read the packets of the decision before first")
+
     @property
     def soil(self):
         """The soil arrays that were asked for with the last decision received, by name."""
@@ -132,6 +136,7 @@ class Worlds:
                     world._failed(error)
                     world.close()
             self._parked[:] = False
+            self._batch.wait()
             raise
 
     def _restore(self, requested=()):
@@ -190,6 +195,7 @@ class Worlds:
         Take one row of targets per world and ignore the rows of idle ones. Refuse the whole
         call before anything moves if no world is active, one is spent or a target is invalid.
         """
+        self._read()
         self.send(actions)
         faults = self.receive()
         return self.packets(), faults
@@ -233,8 +239,7 @@ class Worlds:
         """
         if self._sent is None:
             raise RuntimeError("Send a decision first")
-        if self._due is not None:
-            raise RuntimeError("Read the packets of the decision before first")
+        self._read()
         return self._shared(self._receive)
 
     def _receive(self):
