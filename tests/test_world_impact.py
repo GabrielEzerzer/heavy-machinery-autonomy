@@ -40,7 +40,7 @@ def impact(
     compaction = wp.full_like(height, value=shortening)
     args = [state, height, wp.float64(DX)]
     for _ in range(hz):
-        wp.launch(flight.advance, (1, count), [*args, wp.float64(1 / hz)], device=device)
+        wp.launch(flight.advance, (1, 8), [*args, wp.float64(1 / hz), 8], device=device)
         wp.launch(flight.land, 1, [*args, wp.float64(KG_PER_M), compaction, None], device=device)
         if state.error.numpy()[0] or not state.live.numpy()[0]:
             break
@@ -229,9 +229,7 @@ def pressed(device, clumps, *, away=(0, 0, 0), speed=0.2, drift=None, fresh=None
     state.launch.fill_(launch)
     height = wp.zeros((1, 21, 21), dtype=float, device=device)
     args = [state, height, wp.float64(DX)]
-    wp.launch(
-        flight.advance, state.particles.shape[:2], [*args, wp.float64(1 / 256)], device=device
-    )
+    wp.launch(flight.advance, (1, 8), [*args, wp.float64(1 / 256), 8], device=device)
     wp.launch(
         flight.land, 1, [*args, wp.float64(KG_PER_M), wp.zeros_like(height), None], device=device
     )
