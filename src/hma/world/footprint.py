@@ -47,8 +47,10 @@ def _patch(
     width: int,
     sides: wp.array3d(dtype=wp.int8),
     cells: wp.array3d(dtype=_Cell),
+    bed_change: wp.array(dtype=wp.float64),
 ):
     w, row, lane = wp.tid()
+    settled = wp.float64(0.0)
     centre = wp.transform_get_translation(pose[w, 0])
     q = wp.transform_get_rotation(pose[w, 0])
     normal = wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))
@@ -120,6 +122,8 @@ def _patch(
             surface = h - sink
             height[w, ix, iy] = surface
             compaction[w, ix, iy] = c + (h - surface)
+            settled += wp.float64(surface) - wp.float64(h)
+            settled += wp.float64(compaction[w, ix, iy]) - wp.float64(c)
 
             depth -= sink * axis[2]
             tangent = wp.cross(lateral, axis)
@@ -150,6 +154,8 @@ def _patch(
             cell.pull = wp.dot(shear, tangent)
             cells[w, row, iy - start] = cell
             sides[w, row, iy - start] = wp.int8(index)
+    if bed_change and settled != wp.float64(0.0):
+        wp.atomic_add(bed_change, w, settled)
 
 
 @wp.kernel
@@ -224,6 +230,7 @@ class Footprint:
         self.rows = wp.empty((count, span, 2), dtype=wp.spatial_vector, device=device)
         self.drive = wp.empty((count, span), dtype=wp.vec2, device=device)
         self.loads = wp.empty((count, 2), dtype=float, device=device)
+        self.change = None
 
     def reset(self, mask=None):
         if mask is None:
@@ -258,6 +265,7 @@ class Footprint:
                 self.width,
                 self.sides,
                 self.cells,
+                self.change,
             ],
             device=self.rows.device,
         )

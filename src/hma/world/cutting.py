@@ -505,6 +505,7 @@ def _cut(
     cut_kg: wp.array3d(dtype=wp.float64),
     paths: wp.array(dtype=_Path),
     cells: wp.array3d(dtype=_Cell),
+    bed_change: wp.array(dtype=wp.float64),
 ):
     w = wp.tid()
     dx = float(cell)
@@ -620,7 +621,7 @@ def _cut(
             advance[w].start = start
         else:
             if actual.cut > wp.float64(0.0):
-                _sweep(
+                removed = _sweep(
                     height,
                     compaction,
                     subcells,
@@ -636,6 +637,8 @@ def _cut(
                     cells,
                     0,
                 )
+                if bed_change:
+                    bed_change[w] -= removed.cut
                 cut = actual.cut
                 scoop = actual.scoop
             credit -= cost
@@ -796,7 +799,7 @@ class Cutting:
         self._advance = wp.zeros(count, dtype=_Advance, device=self.device)
         n = round(20 / dx)
         self._subcells = wp.zeros((count, n, n, _SAMPLES + 1), dtype=float, device=self.device)
-        self.cut_kg = None
+        self.cut_kg = self.change = None
         self._paths = wp.zeros(count, dtype=_Path, device=self.device)
         side = math.ceil(_WIDTH / math.sqrt(2) / dx) + 4 if self.device.is_cuda else 0
         self._cells = wp.zeros((count, 2, side**2), dtype=_Cell, device=self.device)
@@ -853,6 +856,7 @@ class Cutting:
                 self.cut_kg,
                 self._paths,
                 self._cells,
+                self.change,
             ],
             device=self.device,
         )
@@ -860,7 +864,8 @@ class Cutting:
         args = [self._flight, height, wp.float64(self.dx)]
         packets = self.particles.shape[:2]
         wp.launch(flight.advance, packets, [*args, wp.float64(self.dt)], device=self.device)
-        wp.launch(flight.land, self.count, [*args, self._kg_per_m, compaction], device=self.device)
+        args += [self._kg_per_m, compaction, self.change]
+        wp.launch(flight.land, self.count, args, device=self.device)
         wp.launch(
             _spill_work,
             self.count,

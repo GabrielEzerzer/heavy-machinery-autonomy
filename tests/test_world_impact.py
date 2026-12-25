@@ -41,7 +41,7 @@ def impact(
     args = [state, height, wp.float64(DX)]
     for _ in range(hz):
         wp.launch(flight.advance, (1, count), [*args, wp.float64(1 / hz)], device=device)
-        wp.launch(flight.land, 1, [*args, wp.float64(KG_PER_M), compaction], device=device)
+        wp.launch(flight.land, 1, [*args, wp.float64(KG_PER_M), compaction, None], device=device)
         if state.error.numpy()[0] or not state.live.numpy()[0]:
             break
     after = height.numpy()[0].astype(float)
@@ -232,7 +232,9 @@ def pressed(device, clumps, *, away=(0, 0, 0), speed=0.2, drift=None, fresh=None
     wp.launch(
         flight.advance, state.particles.shape[:2], [*args, wp.float64(1 / 256)], device=device
     )
-    wp.launch(flight.land, 1, [*args, wp.float64(KG_PER_M), wp.zeros_like(height)], device=device)
+    wp.launch(
+        flight.land, 1, [*args, wp.float64(KG_PER_M), wp.zeros_like(height), None], device=device
+    )
     paid = state.launch.numpy()["spill_work"][0]
     pose = wp.zeros((1, 2), dtype=wp.transform, device=device)
     pose.fill_(wp.transform_identity())

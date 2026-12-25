@@ -195,6 +195,7 @@ def _deposit(
     compaction: wp.array3d(dtype=float),
     dx: F,
     kg_per_m: F,
+    bed_change: wp.array(dtype=wp.float64),
 ):
     n = height.shape[1]
     x = float(state.particles[w, k, 0] / dx) + 0.5 * float(n - 1)
@@ -282,7 +283,10 @@ def _deposit(
                 if spread < F(1.0) and interior:
                     h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
                     depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
+                before = F(height[w, i, j])
                 height[w, i, j] += float(depth)
+                if bed_change:
+                    bed_change[w] += F(height[w, i, j]) - before
     state.airborne[w] -= mass
     state.live[w] -= 1
     for axis in range(4):
@@ -296,6 +300,7 @@ def land(
     dx: F,
     kg_per_m: F,
     compaction: wp.array3d(dtype=float),
+    bed_change: wp.array(dtype=wp.float64),
 ):
     w = wp.tid()
     count = state.count[w]
@@ -313,7 +318,7 @@ def land(
             j -= 1
         state.hits[w, j] = k
     for i in range(count):
-        _deposit(state, w, state.hits[w, i], height, compaction, dx, kg_per_m)
+        _deposit(state, w, state.hits[w, i], height, compaction, dx, kg_per_m, bed_change)
         if state.error[w] != 0:
             return
     state.launch[w].spill_end = 0

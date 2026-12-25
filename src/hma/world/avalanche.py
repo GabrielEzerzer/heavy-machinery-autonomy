@@ -406,6 +406,7 @@ def _commit_cuda(
     dirty_ceiling: wp.array(dtype=int),
     with_pose: int,
     lanes: int,
+    bed_change: wp.array(dtype=wp.float64),
 ):
     w, lane = wp.tid()
     if clock[w] != 0:
@@ -415,6 +416,7 @@ def _commit_cuda(
     cnt = dirty_count[w]
     if cnt == 0:
         return
+    slid = wp.float64(0.0)
     for idx in range(lane, cnt, lanes):
         entry = dirty_strip[w, idx]
         i0 = entry[0] * _BLOCK
@@ -424,8 +426,12 @@ def _commit_cuda(
             if (bits & (1 << bit)) != 0:
                 i = i0 + bit
                 updated = surface[w, i, j]
+                slid += wp.float64(updated[0]) - wp.float64(height[w, i, j])
+                slid += wp.float64(updated[1]) - wp.float64(compaction[w, i, j])
                 height[w, i, j] = updated[0]
                 compaction[w, i, j] = updated[1]
+    if bed_change and slid != wp.float64(0.0):
+        wp.atomic_add(bed_change, w, slid)
 
 
 @wp.kernel
@@ -439,6 +445,7 @@ def _commit_cpu(
     has_ceiling: wp.array(dtype=int),
     dirty_ceiling: wp.array(dtype=int),
     with_pose: int,
+    bed_change: wp.array(dtype=wp.float64),
 ):
     w = wp.tid()
     if clock[w] != 0:
@@ -446,6 +453,7 @@ def _commit_cpu(
     if with_pose != 0:
         dirty_ceiling[w] = has_ceiling[w]
     cnt = dirty_count[w]
+    slid = wp.float64(0.0)
     for idx in range(cnt):
         entry = dirty_strip[w, idx]
         i = entry[0]
@@ -455,8 +463,12 @@ def _commit_cpu(
             if (bits & (1 << bit)) != 0:
                 j = j0 + bit
                 updated = surface[w, i, j]
+                slid += wp.float64(updated[0]) - wp.float64(height[w, i, j])
+                slid += wp.float64(updated[1]) - wp.float64(compaction[w, i, j])
                 height[w, i, j] = updated[0]
                 compaction[w, i, j] = updated[1]
+    if bed_change and slid != wp.float64(0.0):
+        wp.atomic_add(bed_change, w, slid)
 
 
 class Avalanche:
@@ -484,6 +496,7 @@ class Avalanche:
         self.period = max(1, round(1 / (dt * hz)))
         self.rate = min(1 / 8, _DIFFUSIVITY * self.period * dt / (2 * dx**2)) * _UNITS
         self.rise = dx * (soil.friction + soil.cohesion / (soil.density * 9.81 * _SLIP_DEPTH))
+        self.change = None
         self._is_cuda = self.device.is_cuda
         self._steel_lanes = min(4096, max(512, 8192 // count)) if self._is_cuda else 1
         self._prep_lanes = 256 if self._is_cuda else 1
@@ -571,6 +584,7 @@ class Avalanche:
                     self._dirty_ceiling,
                     with_pose,
                     self._commit_lanes,
+                    self.change,
                 ],
                 device=self.device,
             )
@@ -607,6 +621,7 @@ class Avalanche:
                     self._has_ceiling,
                     self._dirty_ceiling,
                     with_pose,
+                    self.change,
                 ],
                 device=self.device,
             )
