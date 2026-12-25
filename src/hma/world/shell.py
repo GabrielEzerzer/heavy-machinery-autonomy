@@ -802,10 +802,12 @@ def _commit(
     pose: wp.array2d(dtype=wp.transform),
     dx: float,
     bed: _Bed,
+    bed_change: wp.array(dtype=wp.float64),
 ):
     w, lane = wp.tid()
     if bed.moved[w] == 0:
         return
+    pushed = wp.float64(0.0)
     side = bed.flow.shape[1]
     start = _start(pose[w, 1], dx, height.shape[1], side)
     rise = wp.float32(0.0)
@@ -830,7 +832,11 @@ def _commit(
         rise += 0.5 * (dm * (2.0 * h + dm) + released * (_DEPTH + h + dm) + dh * c)
         height[w, i, j] = wp.max(-_DEPTH, h + dh)
         compaction[w, i, j] = c - released
+        pushed += wp.float64(height[w, i, j]) - wp.float64(h)
+        pushed += wp.float64(compaction[w, i, j]) - wp.float64(c)
     bed.rise[w, lane] = bed.weight * dx * dx * rise
+    if bed_change and pushed != wp.float64(0.0):
+        wp.atomic_add(bed_change, w, pushed)
 
 
 @wp.kernel
@@ -897,6 +903,7 @@ class Shell:
         self._groups = [wp.array(a, dtype=wp.vec3, device=device) for a in groups]
         self._lo, self._hi = wp.vec3(*lo.min(axis=0)), wp.vec3(*hi.max(axis=0))
         self.dx, self.dt = dx, dt
+        self.change = None
         reach = np.linalg.norm(points, axis=1).max() + _RUNOUT + 0.25 * _WIDTH + _YIELD_DEPTH
         side = 2 * int(np.ceil(reach / dx)) + 5
         shape = count, side, side
@@ -960,7 +967,7 @@ class Shell:
             self._parallel_contact(height, pose, velocity)
         transfer = [height, compaction, pose, self.dx, bed]
         wp.launch(_push, bed.flow.shape, transfer, device=device)
-        wp.launch(_commit, self.partial.shape, transfer, device=device)
+        wp.launch(_commit, self.partial.shape, [*transfer, self.change], device=device)
         args = [self.partial, wrench, velocity, self.dt, bed]
         wp.launch(_sum, count, args, device=device)
 

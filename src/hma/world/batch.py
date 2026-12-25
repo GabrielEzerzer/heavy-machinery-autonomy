@@ -232,12 +232,14 @@ class Batch:
         wp.launch(_collect, self.count, inputs)
 
     def _capture_end(self):
-        """Check the pose after the last step before gathering the reports."""
+        """Check the pose and weigh the bed after the last step before gathering the reports."""
         with wp.ScopedCapture() as capture:
             mjw.kinematics(self.m, self.d)
             self._clearance(self.d)
             if self.monitor is not None:
                 self.terrain.pose_end(self.d)
+                if self.monitor.audit is not None:
+                    self.monitor.audit.end(self.d.overflow)
             self._gather()
         return capture.graph
 

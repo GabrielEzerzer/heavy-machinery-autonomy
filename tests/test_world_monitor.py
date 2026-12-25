@@ -190,6 +190,85 @@ def test_skipping_clear_steel_never_misses_a_touch(ground, part):
             assert peak == pytest.approx(max(sink, 0) if part == 1 else 0, abs=2e-5)
 
 
+def _dig(ticks):
+    """A dig on the CPU whose steps weigh only the soil that changed, as they do on CUDA."""
+    from hma.world.monitor import Audit
+    from hma.world.scenario import Scenario
+    from hma.world.trials import Trials
+
+    env, job = Trials(dx=0.1), Scenario(19)
+    env._engine.monitor.audit = audit = Audit(env._terrain, whole=False)
+    env.reset([job])
+    commands = job.commands()
+    return env, audit, np.concatenate([commands[:235:6], commands[235:345:2]])[:ticks, None]
+
+
+def test_the_soil_each_kernel_reports_is_all_that_changes(monkeypatch):
+    import warp as wp
+
+    env, audit, commands = _dig(60)
+    terrain = env._terrain
+    height = terrain.height.numpy()
+    height[0, 40:44, 40:44] = 0.8
+    height[0, 98:102, 108:112] = 0.03
+    audit.reset(height, audit.stored.numpy())
+    writers = {n: getattr(terrain, n) for n in ("tracks", "tool", "shell", "slopes")}
+    parts = {name: wp.zeros(1, dtype=wp.float64, device="cpu") for name in writers}
+    for name, writer in writers.items():
+        writer.change = parts[name]
+    start = audit.initial.numpy()[0]
+    observe, worst, used, flown = audit.observe, [], set(), []
+
+    def compare(oil, flags):
+        audit.change.numpy()[0] = moved = sum(p.numpy()[0] for p in parts.values())
+        bed = sum(a.numpy().sum(dtype=float) for a in (terrain.height, terrain.compaction))
+        worst.append(abs(start + moved - bed))
+        used.update(name for name in parts if parts[name].numpy()[0])
+        if terrain.shell.bed.moved.numpy()[0]:
+            used.add("shell")
+        flown.append(terrain.tool.airborne.numpy()[0])
+        observe(oil, flags)
+
+    monkeypatch.setattr(audit, "observe", compare)
+    for row in commands:
+        env.step(row)
+    assert len(worst) == 8 * len(commands) and max(worst) < 1e-6
+    assert used == {"tracks", "tool", "shell", "slopes"}
+    assert np.diff(flown).max() > 0 > np.diff(flown).min()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_soil_that_no_kernel_reports_is_caught_when_the_bed_is_weighed(sign):
+    from hma.world.monitor import _MASS
+
+    env, audit, commands = _dig(2)
+    env.step(commands[0])
+    flags = env._engine.monitor._flags
+    oil = env._engine.monitor._oil
+    env._terrain.height.numpy()[0, 10, 10] += sign * 0.05
+    audit.observe(oil, flags)
+    assert not flags.numpy()[0] & _MASS
+    audit.end(flags)
+    assert flags.numpy()[0] & _MASS
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_soil_that_a_kernel_loses_or_gains_is_caught_in_the_same_step(monkeypatch, sign):
+    env, audit, commands = _dig(2)
+    env.step(commands[0])
+    slopes, seen = env._terrain.slopes.apply, []
+
+    def leak(*args):
+        slopes(*args)
+        audit.change.numpy()[0] += sign * 0.05
+        seen.append(env.data.time)
+
+    monkeypatch.setattr(env._terrain.slopes, "apply", leak)
+    with pytest.raises(RuntimeError, match="substep soil mass"):
+        env.step(commands[1])
+    assert len(seen) == 1
+
+
 def test_contact_and_audit_masked_reset():
     import warp as wp
 

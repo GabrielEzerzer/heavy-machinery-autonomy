@@ -246,23 +246,10 @@ def _mass(h: wp.array3d[float], c: wp.array3d[float], total: wp.array[F]):
     wp.atomic_add(total, w, value)
 
 
-@wp.kernel
-def _audit(
-    kg_per_m: F,
-    dt: F,
-    oil: wp.array[Sample],
-    inv: wp.array2d[F],
-    air: wp.array[F],
-    ground: wp.array[F],
-    initial: wp.array[F],
-    stored: wp.array[F],
-    flags: wp.array[int],
-):
-    w = wp.tid()
-    s = oil[w]
-    residual = (s.shaft - s.loss) * dt - s.work - (s.stored - stored[w])
-    stored[w] = s.stored
-    mass = (ground[w] - initial[w]) * kg_per_m + inv[w, 1] + air[w]
+@wp.func
+def _balance(moved: F, inv: wp.array2d[F], air: wp.array[F], w: int):
+    """The fault flag of a world whose bed, bucket, spill and airborne soil do not add up."""
+    mass = moved + inv[w, 1] + air[w]
     ledger = inv[w, 0] - inv[w, 1] - inv[w, 2] - inv[w, 3]
     limit = wp.max(F(0.1), F(0.001) * inv[w, 0])
     if (
@@ -271,60 +258,105 @@ def _audit(
         or wp.abs(mass) > limit
         or wp.abs(ledger) > limit
     ):
-        flags[w] = flags[w] | _MASS
+        return _MASS
+    return 0
+
+
+@wp.kernel
+def _weigh(
+    kg_per_m: F,
+    inv: wp.array2d[F],
+    air: wp.array[F],
+    ground: wp.array[F],
+    initial: wp.array[F],
+    change: wp.array[F],
+    flags: wp.array[int],
+):
+    w = wp.tid()
+    change[w] = ground[w] - initial[w]
+    flags[w] = flags[w] | _balance(change[w] * kg_per_m, inv, air, w)
+
+
+@wp.kernel
+def _audit(
+    kg_per_m: F,
+    dt: F,
+    oil: wp.array[Sample],
+    inv: wp.array2d[F],
+    air: wp.array[F],
+    change: wp.array[F],
+    stored: wp.array[F],
+    flags: wp.array[int],
+):
+    w = wp.tid()
+    s = oil[w]
+    residual = (s.shaft - s.loss) * dt - s.work - (s.stored - stored[w])
+    stored[w] = s.stored
+    flags[w] = flags[w] | _balance(change[w] * kg_per_m, inv, air, w)
     tolerance = F(0.02) * s.shaft * dt + F(1e-6)
     if wp.abs(residual) > tolerance or wp.abs(residual - s.residual) > F(1e-6):
         flags[w] = flags[w] | _ENERGY
 
 
 @wp.kernel
-def _restart(key: wp.array[int], oil: wp.array[Sample], initial: wp.array[F], stored: wp.array[F]):
+def _restart(
+    key: wp.array[int],
+    oil: wp.array[Sample],
+    initial: wp.array[F],
+    change: wp.array[F],
+    stored: wp.array[F],
+):
     w = wp.tid()
     if key[w] >= 0:
         initial[w] = F(0.0)
+        change[w] = F(0.0)
         stored[w] = oil[w].stored
 
 
 class Audit:
-    """Reconstruct the balance at every physics step, including steps hidden by a graph."""
+    """Reconstruct the balance at every physics step, including steps hidden by a graph.
 
-    def __init__(self, terrain):
+    Every kernel that writes to the bed adds what it changed, which is all a step weighs on CUDA.
+    end weighs the whole bed, so soil that changed in any other way is caught there. On the CPU
+    every step weighs the whole bed.
+    """
+
+    def __init__(self, terrain, whole=None):
         self.terrain = terrain
+        self.whole = terrain.device.is_cpu if whole is None else whole
         self.ground = wp.empty(terrain.count, dtype=F, device=terrain.device)
         self.initial = wp.empty_like(self.ground)
         self.stored = wp.empty_like(self.ground)
+        self.change = wp.zeros_like(self.ground)
+        for writer in (terrain.tracks, terrain.tool, terrain.shell, terrain.slopes):
+            writer.change = self.change
 
     def restart(self, oil, key):
         if key is None:
             key = wp.zeros(1, dtype=int, device="cpu")
-        wp.launch(
-            _restart, len(key), [key, oil, self.initial, self.stored], device=self.terrain.device
-        )
+        args = [key, oil, self.initial, self.change, self.stored]
+        wp.launch(_restart, len(key), args, device=self.terrain.device)
 
     def reset(self, height, stored):
         self.initial.assign(height.sum(axis=(1, 2), dtype=float))
+        self.change.zero_()
         self.stored.assign(np.asarray(stored, dtype=float).reshape(-1).copy())
 
     def observe(self, oil, flags):
         t = self.terrain
+        if self.whole:
+            self.end(flags)
+        soil = [t.tool.inventory, t.tool.airborne, self.change]
+        args = [t.tool._kg_per_m, F(t.dt), oil, *soil, self.stored, flags]
+        wp.launch(_audit, t.count, args, device=t.device)
+
+    def end(self, flags):
+        """Weigh the whole bed and correct the sum that the steps carry on from."""
+        t = self.terrain
         self.ground.zero_()
         wp.launch(_mass, (t.count, 2048), [t.height, t.compaction, self.ground], device=t.device)
-        wp.launch(
-            _audit,
-            t.count,
-            [
-                t.tool._kg_per_m,
-                F(t.dt),
-                oil,
-                t.tool.inventory,
-                t.tool.airborne,
-                self.ground,
-                self.initial,
-                self.stored,
-                flags,
-            ],
-            device=t.device,
-        )
+        soil = [t.tool.inventory, t.tool.airborne, self.ground, self.initial, self.change]
+        wp.launch(_weigh, t.count, [t.tool._kg_per_m, *soil, flags], device=t.device)
 
 
 @wp.func
