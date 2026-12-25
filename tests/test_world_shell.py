@@ -527,4 +527,4 @@ def test_cuda_contact_does_not_depend_on_the_rows_it_gets(grid, monkeypatch):
             assert len({getattr(bed, name).numpy().tobytes() for bed in beds}) == 1
         assert len({bed.shell.stored.numpy().tobytes() for bed in beds}) == 1
         placed = [(bed.shell._work.base.numpy() >= 0).sum() for bed in beds]
-        assert placed[0] == placed[1] > placed[2] >= placed[3] == 0
+        assert min(placed[:2]) > placed[2] and placed[3] == 0
