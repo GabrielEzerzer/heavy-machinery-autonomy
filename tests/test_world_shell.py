@@ -23,11 +23,11 @@ def grid(request):
 
 
 class Bed:
-    def __init__(self, grid, count=1, device="cpu", soil=SAND):
+    def __init__(self, grid, count=1, device="cpu", soil=SAND, parallel=None):
         from hma.world.shell import Shell
 
         model, dx = grid
-        self.shell = Shell(model, count, dx, model.opt.timestep, device, soil)
+        self.shell = Shell(model, count, dx, model.opt.timestep, device, soil, parallel)
         n = round(20 / dx)
         self.h = wp.zeros((count, n, n), dtype=float, device=device)
         self.c = wp.zeros_like(self.h)
@@ -367,7 +367,10 @@ def test_lifting_clear_or_resetting_leaves_nothing_for_the_next_step(grid):
 
 
 @pytest.mark.parametrize("mask", [None, [True, False]])
-@pytest.mark.parametrize("prior, stop", [(0, None), (1, "_contact"), (0, "_push"), (0, "_commit")])
+@pytest.mark.parametrize(
+    "prior, stop",
+    [(0, None), (1, "_contact"), (0, "_push"), (0, "_commit"), (1, "_rank"), (0, "_gather")],
+)
 def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
     grid, monkeypatch, prior, stop, mask
 ):
@@ -380,7 +383,8 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
             raise KeyboardInterrupt
         return launch(kernel, *args, **kwargs)
 
-    used, fresh = Bed(grid, 2), Bed(grid, 2)
+    parallel = stop in ("_rank", "_gather")
+    used, fresh = Bed(grid, 2, parallel=parallel), Bed(grid, 2, parallel=parallel)
     used.v.numpy()[:, 1, 3:] = [0, 1, -0.5]
     for _ in range(prior):
         used.apply()
@@ -414,28 +418,25 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
             assert a.numpy().tobytes() == b.numpy().tobytes()
 
 
-def test_running_ahead_over_clear_steel_never_changes_the_result(grid, monkeypatch):
+@pytest.mark.parametrize("rows", [None, 300, 0])
+def test_contact_worked_out_side_by_side_never_changes_the_result(grid, monkeypatch, rows):
+    from hma.world import shell
+
+    if rows is not None:
+        monkeypatch.setattr(shell, "_POOL", rows)
+        monkeypatch.setattr(shell, "_ROWS", 0)
     rng = np.random.default_rng(5)
-    quick, full = Bed(grid, 8), Bed(grid, 8)
+    quick, full = Bed(grid, 8, parallel=True), Bed(grid, 8)
     full.shell._boxes[0].fill_(-100.0)
     full.shell._boxes[1].fill_(100.0)
     full.shell._groups[1].fill_(100.0)
-    launch, lanes = wp.launch, []
-
-    def one_lane_each(kernel, dim, inputs, **more):
-        if kernel.key.endswith("_contact") and inputs[1] is quick.shell.bed:
-            dim, inputs = quick.shell.partial.shape, [*inputs[:-1], 1]
-            lanes.append(dim)
-        launch(kernel, dim, inputs, **more)
-
-    monkeypatch.setattr(wp, "launch", one_lane_each)
     n = quick.h.shape[1]
     x = grid[1] * (np.arange(n) - (n - 1) / 2)
     tilt = rng.uniform(-0.5, 0.5, (8, 2, 1, 1))
     ground = tilt[:, 0] * x[:, None] + tilt[:, 1] * x + rng.uniform(-0.1, 0.1, (8, n, n))
     quick.h.assign(ground)
     full.h.assign(ground)
-    skipped = 0
+    skipped = within = without = 0
     for _ in range(4):
         turn = rng.normal(size=(8, 4))
         turn /= np.linalg.norm(turn, axis=1, keepdims=True)
@@ -457,11 +458,15 @@ def test_running_ahead_over_clear_steel_never_changes_the_result(grid, monkeypat
                 (quick.shell.stored, full.shell.stored),
             ):
                 assert a.numpy().tobytes() == b.numpy().tobytes()
-            counts = [bed.shell.bed.chunk_count.numpy().sum() for bed in (quick, full)]
-            assert counts[0] <= counts[1]
-            skipped += counts[1] - counts[0]
+            work = quick.shell._work
+            listed = work.total.numpy()[0], full.shell.bed.chunk_count.numpy().sum()
+            assert listed[0] <= listed[1]
+            skipped += listed[1] - listed[0]
+            used, placed = work.longest.numpy() > 0, work.base.numpy() >= 0
+            within += (used & placed).sum()
+            without += (used & ~placed).sum()
     assert quick.f.numpy().any()
-    assert skipped > 0 and len(lanes) == 8
+    assert skipped > 0 and (within > 0) == (rows != 0) and (without > 0 or rows is None)
 
 
 @pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
