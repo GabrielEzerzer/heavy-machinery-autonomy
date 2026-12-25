@@ -99,7 +99,10 @@ class Batch:
             self._clearance = Clearance(model).cuda()
             self.m = mjw.put_model(model)
             self.m.opt.deterministic = mjw.DeterminismType.CONTACTS | mjw.DeterminismType.CONSTRAINT
-            self.d = mjw.make_data(model, nworld=count, nconmax=128, njmax=400)
+            contacts, rows = 128, 400
+            if isinstance(terrain, Terrain):
+                contacts, rows = 1, model.neq + model.njnt
+            self.d = mjw.make_data(model, nworld=count, nconmax=contacts, njmax=rows)
             self._cursor = wp.empty(count, dtype=int)
             self._before = wp.empty_like(self.d.qpos)
             self._acc = wp.zeros_like(self.d.qvel)
