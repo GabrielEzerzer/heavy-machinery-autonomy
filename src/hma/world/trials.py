@@ -16,6 +16,7 @@ from hma.world.articulation import articulated_model, sync
 from hma.world.cycle import _signature
 from hma.world.dig import FPS, Dig
 from hma.world.drive import SPEED
+from hma.world.faults import MachineFault
 from hma.world.material import SOILS
 from hma.world.monitor import Audit, support
 from hma.world.recording import Trace, provenance, read_provenance
@@ -199,9 +200,9 @@ def read_inputs(path):
 
 def _check(reading):
     if (reading["peak_tilt_rad"] > np.radians(20)).any():
-        raise RuntimeError("Base tilt exceeded 20 degrees")
+        raise MachineFault("Base tilt exceeded 20 degrees")
     if (reading["longest_unsupported_s"] >= 0.1).any():
-        raise RuntimeError("Both tracks unsupported for 100 ms")
+        raise MachineFault("Both tracks unsupported for 100 ms")
 
 
 def _targets(actions, count):
@@ -278,6 +279,21 @@ class Trials:
         self._terrain = self._engine.terrain
         self._engine.monitor.audit = Audit(self._terrain)
         self._screen = self._terrain.screen
+
+    @property
+    def terrain(self):
+        """Live soil arrays for inspection between decisions."""
+        return self._terrain
+
+    def state(self):
+        """Copies of the current positions and velocities, one row per world."""
+        if self.device == "cpu":
+            return self.data.qpos[None].copy(), self.data.qvel[None].copy()
+        return self._engine.snapshot()[:2]
+
+    def contact_peaks(self, world=0):
+        """Largest runner and steel contact depths in metres for this attempt."""
+        return tuple(self._peaks[world].tolist())
 
     def close(self, *, reason=None):
         """Stop the batch, optionally recording why the caller stopped before scoring."""

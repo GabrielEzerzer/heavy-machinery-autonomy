@@ -10,6 +10,7 @@ from hma.world.clearance import CLEARANCE_BIT, Clearance
 from hma.world.cycle import Cycle
 from hma.world.dig import Dig, schedule
 from hma.world.excavator import POSES
+from hma.world.faults import MachineFault
 from hma.world.hydraulic import demands
 from hma.world.transmission import lever, targets
 
@@ -21,7 +22,7 @@ from hma.world.transmission import lever, targets
 def test_left_idler_interference_during_motion(angles, deadline, valves):
     world = Cycle(device="cpu", hydraulic=True)
     target = np.radians(angles)
-    with pytest.raises(RuntimeError, match="clearance"):
+    with pytest.raises(MachineFault, match="clearance"):
         for _ in range(round(deadline * world.hz)):
             if valves:
                 effort = demands(world.model, world.data, target, 0, 0)
@@ -44,7 +45,7 @@ def test_clearance_in_machine_frame_with_contacts_disabled():
     for angles in [(45, 44, 30, -33), (0, -70, 152, 54), (-32, 9, 160, 45)]:
         data.qpos[7:11] = np.radians(angles)
         mj.mj_fwdPosition(model, data)
-        with pytest.raises(RuntimeError, match="clearance"):
+        with pytest.raises(MachineFault, match="clearance"):
             guard.check(data)
     for rows in (np.radians(list(POSES.values())), schedule()[0], schedule(legacy=True)[0]):
         for row in rows:
@@ -57,7 +58,7 @@ def test_cpu_dig_rejects_house_contact_before_advancing_soil():
     pytest.importorskip("warp")
     world = Dig(device="cpu")
     world.data.qpos[7:11] = np.radians([0, -70, 152, 54])
-    with pytest.raises(RuntimeError, match="clearance"):
+    with pytest.raises(MachineFault, match="clearance"):
         world.step()
     assert world.data.time == 0
 
@@ -71,7 +72,7 @@ def test_batch_latches_contact_in_one_world_even_after_retraction():
     commands = np.zeros((8 * world.hz, 2, 6))
     commands[:, :, :4] = np.radians(POSES["Ready"])
     commands[: 3 * world.hz, 1, :4] = np.radians([45, -18, 151, 16])
-    with pytest.raises(RuntimeError, match="clearance"):
+    with pytest.raises(MachineFault, match="clearance"):
         batch.run(commands)
     np.testing.assert_array_equal(batch.d.overflow.numpy(), [0, CLEARANCE_BIT])
     world.data.qpos[:] = batch.snapshot()[0][1]
@@ -82,6 +83,6 @@ def test_batch_latches_contact_in_one_world_even_after_retraction():
     q = batch.d.qpos.numpy()
     q[0, 7:11] = np.radians([0, -70, 152, 54])
     batch.d.qpos.assign(q)
-    with pytest.raises(RuntimeError, match="clearance"):
+    with pytest.raises(MachineFault, match="clearance"):
         batch.run(np.zeros((1, 2, 6, 2)), valves=True)
     np.testing.assert_array_equal(batch.d.overflow.numpy(), [CLEARANCE_BIT, 0])

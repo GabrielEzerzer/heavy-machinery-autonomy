@@ -10,6 +10,7 @@ import warp as wp
 from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world import flight
 from hma.world.balance import PAYLOAD_CENTRE
+from hma.world.faults import MachineFault
 from hma.world.material import SAND
 
 wp.set_module_options({"enable_backward": False})
@@ -945,7 +946,8 @@ class Cutting:
                 "insufficient soil impact energy",
             )
             w = int(np.argmax(errors))
-            raise RuntimeError(f"World {w}: {reasons[errors[w]]}. Discard this run.")
+            error = MachineFault if errors[w] == 3 else RuntimeError
+            raise error(f"World {w}: {reasons[errors[w]]}. Discard this run.")
 
     def reset(self, mask):
         if mask is None:

@@ -10,6 +10,7 @@ import numpy as np
 
 from hma.world.cutting import Cutting
 from hma.world.dig import FPS
+from hma.world.faults import Failure
 from hma.world.monitor import ContactScreen, Monitor, raise_fault, support
 from hma.world.scenario import Scenario
 from hma.world.sensors import UNREADABLE, Sensors, measure, observe, readable, signals
@@ -67,9 +68,10 @@ class _World(Trials):
         """End this attempt alone and return the reason."""
         reason = str(error).replace("in worlds [0]", f"in worlds [{self._index}]")
         reason = reason.replace("World 0:", f"World {self._index}:")
-        self._failed(type(error)(reason))
+        failure = type(error)(reason)
+        self._failed(failure)
         self.close()
-        return self._attempt["reason"]
+        return Failure(failure)
 
 
 def _signals(rows):
@@ -92,6 +94,7 @@ class Worlds:
         block = Trials(count, device=device, horizon=horizon, **settings)
         self.count, self.horizon = count, horizon
         self.terrain = block._terrain
+        self.soil_properties = block.soil
         self._batch = block._engine
         self._worlds = [_World(block, i) for i in range(count)]
         self._parked = np.zeros(count, bool)
@@ -107,6 +110,11 @@ class Worlds:
     @property
     def tick(self):
         return np.array([w.tick if w._jobs else 0 for w in self._worlds])
+
+    def contact_peaks(self, world):
+        """Largest runner and steel contact depths in metres for this attempt."""
+        self._settled()
+        return self._worlds[world].contact_peaks()
 
     def state(self):
         """Positions and velocities of every world after the last step or reset."""
@@ -238,6 +246,7 @@ class Worlds:
     def receive(self):
         """Wait for the decision that was sent and return its faults.
 
+        Faults are keyed by world. Each Failure carries the operating-limit flag machine.
         Worlds can then finish, stop or reset as after a step, before or after packets is called.
         """
         if self._sent is None:

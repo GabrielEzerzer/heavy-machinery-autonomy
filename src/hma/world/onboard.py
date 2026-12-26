@@ -93,6 +93,14 @@ class Onboard:
         self.now_s = 0.0
         self.refused = Counter()
 
+    def geometry(self, joint):
+        """Posed model and data, mask geom IDs and bucket points in the bucket frame.
+
+        The model and data belong to this rig. Its next pose updates the data in place.
+        """
+        self._rig._place(joint)
+        return self._rig.model, self._rig.data, self._boxes.copy(), self._bucket.copy()
+
     def bucket(self, joint):
         """Bucket surface points in the base frame for these joint angles."""
         self._rig._place(joint)
