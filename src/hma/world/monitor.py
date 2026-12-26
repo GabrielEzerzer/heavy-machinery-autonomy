@@ -7,6 +7,7 @@ import warp as wp
 
 from hma.machine.collision import link_triangles
 from hma.world.clearance import CLEARANCE_BIT
+from hma.world.faults import MachineFault, UnconfirmedLimit
 from hma.world.gpu_hydraulic import AUXILIARY, EFFICIENCY, INLET, LIMIT, MAX_FLOW, RELIEF, F, Sample
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
@@ -47,10 +48,15 @@ class Totals:
 
 def raise_fault(flags, terrain=None):
     """Name the first fault of a CUDA batch from its overflow flags and its terrain."""
-    if (flags & CLEARANCE_BIT).any():
-        raise RuntimeError("Insufficient machine clearance. Discard run.")
-    if terrain is not None:
-        terrain.check()
+    try:
+        if (flags & CLEARANCE_BIT).any():
+            raise MachineFault("Insufficient machine clearance. Discard run.")
+        if terrain is not None:
+            terrain.check()
+    except MachineFault as error:
+        if (flags & ~CLEARANCE_BIT).any():
+            raise UnconfirmedLimit(str(error)) from error
+        raise
     check_balance(flags)
     raise RuntimeError(f"CUDA overflow or invalid state (flags {flags}). Discard run.")
 
@@ -516,6 +522,6 @@ class ContactScreen:
         for i, part in enumerate(("arm", "boom", "upper")):
             worlds = np.flatnonzero(flags & (1 << i))
             if worlds.size:
-                raise RuntimeError(
+                raise MachineFault(
                     f"Invalid unsupported soil contact on {part} in worlds {worlds}. Discard run."
                 )

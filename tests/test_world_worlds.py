@@ -12,6 +12,7 @@ import warp as wp
 from hma.world import monitor, pumps, worlds
 from hma.world.articulation import articulated_model
 from hma.world.clearance import CLEARANCE_BIT
+from hma.world.faults import Failure, MachineFault, UnconfirmedLimit
 from hma.world.gpu_hydraulic import Sample
 from hma.world.material import SAND
 from hma.world.scenario import Scenario
@@ -148,6 +149,18 @@ def _same_archive(a, b):
             np.testing.assert_array_equal(x[name], y[name])
 
 
+def test_failure_cause_survives_rewording(build):
+    env = build(2)
+    for error, machine in [(MachineFault("limit"), True), (RuntimeError("limit"), False)]:
+        env.reset({1: JOBS[1]})
+        assert env.contact_peaks(0) == (0, 0)
+        assert env.soil_properties is SAND and env.contact_peaks(1) == (0, 0)
+        reason = env._worlds[1].fail(error)
+        assert isinstance(reason, Failure) and reason.machine is machine
+        assert reason.kind is type(error)
+        assert reason == "limit"
+
+
 def test_a_world_is_unchanged_by_neighbours_that_fault_finish_and_restart(build, tmp_path):
     alone, expected = _alone(build(1), JOBS[1], 1, 12, tmp_path / "alone.npz")
     env = build(3)
@@ -193,10 +206,14 @@ def test_a_world_is_unchanged_by_neighbours_that_fault_finish_and_restart(build,
     "damage, reason",
     [
         ("clearance", "machine clearance"),
+        ("combined", "machine clearance"),
+        ("bad_pose", "Outside the soil bed"),
+        ("solver", "invalid state"),
         ("guard", r"soil contact on arm in worlds \[1\]"),
         ("invalid", r"Outside the soil bed.* in worlds \[1\]"),
         ("mass", r"soil mass balance in worlds \[1\]"),
         ("packet", "World 1: soil packet overflow"),
+        ("outside", "World 1: soil outside bed"),
         ("tilt", "tilt exceeded"),
         ("quaternion", "unit quaternion"),
     ],
@@ -208,15 +225,22 @@ def test_a_fault_ends_one_attempt_and_an_idle_fault_ends_none(build, damage, rea
     def harm(i):
         if damage == "clearance":
             batch.d.overflow.numpy()[i] = CLEARANCE_BIT
+        elif damage == "combined":
+            batch.d.overflow.numpy()[i] = CLEARANCE_BIT | (1 << 30)
+        elif damage == "bad_pose":
+            ground.invalid.numpy()[i] = True
+            batch.d.overflow.numpy()[i] = 1 << 30
+        elif damage == "solver":
+            batch.d.overflow.numpy()[i] = 1 << 30
         elif damage == "guard":
             ground.screen.guard.numpy()[i] = 1
         elif damage == "invalid":
             ground.invalid.numpy()[i] = True
         elif damage == "mass":
             ground.height.numpy()[i, 10:20, 10:20] += 0.0625
-        elif damage == "packet":
+        elif damage in ("packet", "outside"):
             env._worlds[i]._terrain.device = SimpleNamespace(is_cuda=True)
-            ground.tool._flight.error.numpy()[i] = 2
+            ground.tool._flight.error.numpy()[i] = 2 if damage == "packet" else 3
         elif damage == "tilt":
             batch.monitor.totals.numpy()["sin_half_tilt_sq"][i] = 0.5
         else:
@@ -227,6 +251,9 @@ def test_a_fault_ends_one_attempt_and_an_idle_fault_ends_none(build, damage, rea
     harm(1)
     packets, faults = env.step(_targets(2, 1))
     assert list(packets) == [0] and list(faults) == [1] and re.search(reason, faults[1])
+    limits = {"clearance", "guard", "invalid", "outside", "tilt"}
+    assert faults[1].machine == (damage in limits)
+    assert (faults[1].kind is UnconfirmedLimit) == (damage in {"combined", "bad_pose"})
     assert env.active.tolist() == [True, False]
     with pytest.raises(RuntimeError, match="No valid rollout"):
         env.finish(1)
@@ -447,6 +474,8 @@ def test_cuda_worlds_match_single_trials_after_restarts_with_soil_cut_and_fallin
         rows = np.stack([plans[i][min(env.tick[i], last - 1)] for i in range(3)])
         packets, faults = env.step(rows)
         assert list(faults) == ([1] if step == 80 else [])
+        if step == 80:
+            assert not faults[1].machine
         for i, packet in packets.items():
             seen[i].append(_signals(packet))
         if step == 81:

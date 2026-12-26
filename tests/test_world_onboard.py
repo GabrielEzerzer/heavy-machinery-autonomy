@@ -14,6 +14,15 @@ def onboard():
     return Onboard()
 
 
+def test_geometry_matches_the_posed_bucket_and_mask(onboard):
+    model, data, boxes, points = onboard.geometry(JOINTS[1])
+    bucket = data.body("bucket")
+    expected = points @ bucket.xmat.reshape(3, 3).T + bucket.xpos
+    np.testing.assert_allclose(onboard.bucket(JOINTS[1]), expected)
+    np.testing.assert_array_equal(boxes, onboard._boxes)
+    assert model.ngeom > boxes.max()
+
+
 def exhaustive(onboard, points, joint):
     onboard._rig._place(joint)
     d, m = onboard._rig.data, onboard._rig.model

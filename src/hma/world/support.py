@@ -8,6 +8,7 @@ import numpy as np
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TUMBLER, full_inertia
 from hma.world.balance import locked_mass
 from hma.world.excavator import POSES, Excavator, inspector_xml
+from hma.world.faults import MachineFault
 
 
 def _vector(values):
@@ -18,7 +19,7 @@ def support_model(*, side_reach: bool = False) -> mj.MjModel:
     root, files = inspector_xml()
     rig = Excavator(source=(root, files))
     if side_reach and not rig.pose(np.radians((90, *POSES["Reach"][1:]))):
-        raise RuntimeError("Insufficient clearance at side reach")
+        raise MachineFault("Insufficient clearance at side reach")
     solid = locked_mass(rig.model, rig.data)
     world = root.find("worldbody")
     world.remove(world.find("geom[@name='datum']"))

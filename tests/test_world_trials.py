@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from hma.world import scoring
+from hma.world.faults import MachineFault
 from hma.world.scenario import Scenario
 from hma.world.sensors import vector
 from hma.world.verify import verify
@@ -306,7 +307,7 @@ def test_replay_initial_state_and_failure_inputs(tmp_path, monkeypatch, capsys):
     env.reset([job], record=True)
     monkeypatch.setattr(env._engine.monitor, "read", lambda: {"peak_tilt_rad": np.array([0.36])})
     actions = job.commands()[:1]
-    with pytest.raises(RuntimeError, match="tilt"):
+    with pytest.raises(MachineFault, match="tilt"):
         env.step(actions)
     env.close()
     failed = tmp_path / "failure.npz"
@@ -482,19 +483,23 @@ def test_stop_blocks_future_observations_and_score(monkeypatch):
     with pytest.raises(ValueError):
         w.reset([Scenario(7, material="clay")])
     w.reset([job])
+    q, v = w.state()
+    np.testing.assert_array_equal(q[0], w.data.qpos)
+    np.testing.assert_array_equal(v[0], w.data.qvel)
+    assert w.terrain.height.shape[0] == 1 and w.contact_peaks() == (0, 0)
     for action in (cmd[0], cmd * np.nan, cmd + 5, np.full((1, 6), 1j)):
         with pytest.raises(ValueError):
             w.step(action)
     assert w.tick == 0
     with monkeypatch.context() as m:
         m.setattr(w._engine.monitor, "read", lambda: {"peak_tilt_rad": np.array([0.36])})
-        with pytest.raises(RuntimeError, match="tilt"):
+        with pytest.raises(MachineFault, match="tilt"):
             w.step(cmd)
         with pytest.raises(RuntimeError, match="Reset"):
             w.step(cmd)
         with pytest.raises(RuntimeError, match="valid"):
             w.finish()
-    with pytest.raises(RuntimeError, match="unsupported"):
+    with pytest.raises(MachineFault, match="unsupported"):
         _check({"peak_tilt_rad": np.zeros(2), "longest_unsupported_s": np.array([0, 0.1])})
     w.reset([job])
     w.step(cmd)

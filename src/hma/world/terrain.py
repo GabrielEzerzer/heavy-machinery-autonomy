@@ -7,6 +7,7 @@ import numpy as np
 import warp as wp
 
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_HEIGHT, TUMBLER
+from hma.world.faults import MachineFault
 from hma.world.material import SAND
 from hma.world.surface import CELL_SIZES
 
@@ -262,7 +263,7 @@ class Terrain:
     def check(self):
         invalid = np.flatnonzero(self.invalid.numpy())
         if invalid.size:
-            raise RuntimeError(
+            raise MachineFault(
                 f"Outside the soil bed, overturned or grounded in worlds {invalid}. Discard run."
             )
         self.screen.check()
