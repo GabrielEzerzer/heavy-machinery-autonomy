@@ -66,6 +66,7 @@ class _World(Trials):
     def fail(self, error):
         """End this attempt alone and return the reason."""
         reason = str(error).replace("in worlds [0]", f"in worlds [{self._index}]")
+        reason = reason.replace("World 0:", f"World {self._index}:")
         self._failed(type(error)(reason))
         self.close()
         return self._attempt["reason"]
