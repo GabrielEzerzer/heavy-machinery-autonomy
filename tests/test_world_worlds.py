@@ -67,6 +67,7 @@ class Batch:
         t, d, totals = self.terrain, self.d, self.monitor.totals.numpy()
         self.report = np.zeros(self.count, REPORT)
         self.report["fault"] = d.overflow.numpy() | t.screen.guard.numpy() | t.invalid.numpy()
+        self.report["fault"] |= t.tool._flight.error.numpy()
         self.report["q"], self.report["v"] = d.qpos.numpy(), d.qvel.numpy()
         self.report["peak"] = t.screen.peak.numpy()
         for name in ("sin_half_tilt_sq", "longest"):
@@ -195,6 +196,7 @@ def test_a_world_is_unchanged_by_neighbours_that_fault_finish_and_restart(build,
         ("guard", r"soil contact on arm in worlds \[1\]"),
         ("invalid", r"Outside the soil bed.* in worlds \[1\]"),
         ("mass", r"soil mass balance in worlds \[1\]"),
+        ("packet", "World 1: soil packet overflow"),
         ("tilt", "tilt exceeded"),
         ("quaternion", "unit quaternion"),
     ],
@@ -212,6 +214,9 @@ def test_a_fault_ends_one_attempt_and_an_idle_fault_ends_none(build, damage, rea
             ground.invalid.numpy()[i] = True
         elif damage == "mass":
             ground.height.numpy()[i, 10:20, 10:20] += 0.0625
+        elif damage == "packet":
+            env._worlds[i]._terrain.device = SimpleNamespace(is_cuda=True)
+            ground.tool._flight.error.numpy()[i] = 2
         elif damage == "tilt":
             batch.monitor.totals.numpy()["sin_half_tilt_sq"][i] = 0.5
         else:
