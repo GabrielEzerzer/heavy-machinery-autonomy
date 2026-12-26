@@ -279,6 +279,7 @@ class _Dig(_Cycle):
         super().__init__(world)
         self.shown = None
         self.scale = None
+        self.start = 0.0 if world.job is None else world.job.bed(world._dx)
 
     def home(self):
         camera = mj.MjvCamera()
@@ -295,7 +296,7 @@ class _Dig(_Cycle):
                 geom.castshadow = 0
         size_z = model.hfield_size[model.hfield("soil").id, 2]
         if self.scale != size_z or not np.array_equal(self.shown, model.hfield_data):
-            paint(model, 0.0)
+            paint(model, self.start)
             mj.mjr_uploadHField(model, context, model.hfield("soil").id)
             texture = model.mat_texid[model.mat("soil").id, mj.mjtTextureRole.mjTEXROLE_RGB]
             mj.mjr_uploadTexture(model, context, texture)
