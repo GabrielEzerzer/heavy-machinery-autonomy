@@ -264,7 +264,7 @@ def test_reader_checks_every_lane(recorded_trial, tmp_path):
     config = json.loads(data.pop("config").item())
     config["jobs"] *= 2
     config["site_sha256"] = _identity([Scenario(**j) for j in config["jobs"]], config["dx"])
-    for key in ("actions", "issued", "signals"):
+    for key in ("actions", "issued", "signals", "mean_velocity"):
         data[key] = data[key].repeat(2, axis=1)
     data["claims"] = data["claims"].repeat(2)
     del config["input_sha256"]
@@ -274,9 +274,11 @@ def test_reader_checks_every_lane(recorded_trial, tmp_path):
     path = tmp_path / "batch.npz"
     np.savez(path, **data)
     assert read_inputs(path)[0]["count"] == 2
-    for key in ("w1_packet_velocity", "signals"):
+    for key in ("w1_packet_velocity", "signals", "mean"):
         damaged = data.copy()
-        if key == "signals":
+        if key == "mean":
+            damaged["mean_velocity"] = recorded_trial["mean_velocity"]
+        elif key == "signals":
             damaged[key] = recorded_trial[key]
         else:
             del damaged[key]

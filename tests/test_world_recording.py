@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 
+import mujoco as mj
 import numpy as np
 import pytest
 
@@ -527,6 +528,44 @@ def test_missing_or_malformed_summary_field(trace, tmp_path, field, value):
         verify(path)
 
 
+def test_average_velocity_covers_the_steps_since_the_last_reading_or_reset(monkeypatch):
+    world = Dig(device="cpu", dx=0.1)
+    speeds, step = [], mj.mj_step2
+    monkeypatch.setattr(mj, "mj_step2", lambda m, d: (step(m, d), speeds.append(d.qvel.copy())))
+    world.step()
+    assert world._velocity_sum is None
+    world.record_steps(True)
+    for _ in range(2):
+        speeds.clear()
+        world.step()
+        np.testing.assert_allclose(world.take_velocity(8)[0], np.mean(speeds, axis=0), atol=1e-15)
+    assert speeds[-1].any() and not world.take_velocity(8).any()
+    world.step()
+    world.reset()
+    assert not world.take_velocity(8).any()
+
+
+@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
+def test_cuda_average_velocity_restarts_with_its_site_and_moves_nothing():
+    job = Scenario(83)
+    commands = np.repeat(job.commands()[:40, None], 2, axis=1)
+    plain, recorded = (Trials(2, dx=0.1, device="cuda:0") for _ in range(2))
+    plain.reset([job, job])
+    recorded.reset([job, job], record=True)
+    for a in commands:
+        plain.step(a)
+        recorded.step(a)
+    for a, b in zip(plain._engine.snapshot(), recorded._engine.snapshot(), strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert plain._engine._velocity_sum is None
+    recorded._engine.run(np.repeat(commands[-1:], 8, axis=0))
+    recorded._engine.reset(np.array([True, False]))
+    first, second = recorded._engine.take_velocity(8)
+    assert not first.any() and second.any()
+    recorded.close()
+    assert recorded._engine._velocity_sum is None
+
+
 def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_path):
     from hma.world.experiment import _compare_trace, run
 
@@ -543,6 +582,9 @@ def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_pa
         assert _compare_trace(path, env) is None
         np.savez(path, **legacy, w0_cut_offsets=damaged["w0_cut_offsets"])
         assert _compare_trace(path, env) == "w0_cut_cells"
+        path = tmp_path / "drifting.npz"
+        np.savez(path, **dict(damaged, mean_velocity=damaged["mean_velocity"] + 1e-9))
+        assert _compare_trace(path, env) == "mean_velocity"
         damaged["w0_frames"][3, 0] += 0.01
         path = tmp_path / "moved.npz"
         np.savez(path, **damaged)

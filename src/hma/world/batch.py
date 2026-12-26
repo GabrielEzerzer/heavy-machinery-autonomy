@@ -57,6 +57,12 @@ def _collect(
     report[w] = r
 
 
+@wp.kernel
+def _add_velocity(v: wp.array2d[float], total: wp.array2d[wp.float64]):
+    w, i = wp.tid()
+    total[w, i] += wp.float64(v[w, i])
+
+
 class Batch:
     """Advance tracked machines together. A terrain hook enqueues its kernels during capture.
 
@@ -115,6 +121,7 @@ class Batch:
             self._commands = self._end = self._copied = None
             self._host, self._wanted, self.soil = {}, (), {}
             self._running = False
+            self._velocity_sum = None
             self.reset()
 
     def reset(self, mask=None):
@@ -141,6 +148,9 @@ class Batch:
                 self.terrain.reset(mask)
             if self.monitor is not None:
                 self.monitor.reset(self.d, self._samples, self._power, key)
+            if self._velocity_sum is not None:
+                for w in np.flatnonzero(keys == 0).tolist():
+                    self._velocity_sum[w].zero_()
             self._gather()
             self.report = self._report.numpy()
 
@@ -155,10 +165,21 @@ class Batch:
             wp.synchronize_stream(self._stream)
             self._running = False
 
-    def record_cuts(self, enabled):
-        if enabled != (self.terrain.tool.cut_kg is not None):
+    def record_steps(self, enabled):
+        """Keep what every physics step cuts and the sum of the solver's velocities."""
+        if enabled != (self._velocity_sum is not None):
             self._graph = self._commands = None
             self.terrain.tool.record_cuts(enabled)
+            with wp.ScopedStream(self._stream):
+                shape = self.count, _NV
+                self._velocity_sum = wp.zeros(shape, dtype=wp.float64) if enabled else None
+
+    def take_velocity(self, steps):
+        """Average the velocities of the physics steps since the last call or reset."""
+        with wp.ScopedStream(self._stream):
+            mean = self._velocity_sum.numpy() / steps
+            self._velocity_sum.zero_()
+        return mean
 
     def _capture(self, commands):
         d = self.d
@@ -209,6 +230,8 @@ class Batch:
             if self.monitor is not None:
                 self.monitor.begin()
             mjw.step2(self.m, d)
+            if self._velocity_sum is not None:
+                wp.launch(_add_velocity, self._velocity_sum.shape, [d.qvel, self._velocity_sum])
             wp.launch(
                 gpu.settle,
                 self.count,
