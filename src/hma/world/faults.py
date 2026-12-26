@@ -5,8 +5,8 @@ class MachineFault(RuntimeError):
     """The trial reported an operating limit."""
 
 
-class UncertainClearance(MachineFault):
-    """Clearance was reported, but an invalid state could explain every such report."""
+class UnconfirmedLimit(RuntimeError):
+    """An operating limit was reported alongside a numerical fault in the same trial."""
 
 
 class Failure(str):

@@ -12,7 +12,7 @@ import warp as wp
 from hma.world import monitor, pumps, worlds
 from hma.world.articulation import articulated_model
 from hma.world.clearance import CLEARANCE_BIT
-from hma.world.faults import Failure, MachineFault, UncertainClearance
+from hma.world.faults import Failure, MachineFault, UnconfirmedLimit
 from hma.world.gpu_hydraulic import Sample
 from hma.world.material import SAND
 from hma.world.scenario import Scenario
@@ -153,6 +153,7 @@ def test_failure_cause_survives_rewording(build):
     env = build(2)
     for error, machine in [(MachineFault("limit"), True), (RuntimeError("limit"), False)]:
         env.reset({1: JOBS[1]})
+        assert env.contact_peaks(0) == (0, 0)
         assert env.soil_properties is SAND and env.contact_peaks(1) == (0, 0)
         reason = env._worlds[1].fail(error)
         assert isinstance(reason, Failure) and reason.machine is machine
@@ -206,6 +207,7 @@ def test_a_world_is_unchanged_by_neighbours_that_fault_finish_and_restart(build,
     [
         ("clearance", "machine clearance"),
         ("combined", "machine clearance"),
+        ("bad_pose", "Outside the soil bed"),
         ("solver", "invalid state"),
         ("guard", r"soil contact on arm in worlds \[1\]"),
         ("invalid", r"Outside the soil bed.* in worlds \[1\]"),
@@ -225,6 +227,9 @@ def test_a_fault_ends_one_attempt_and_an_idle_fault_ends_none(build, damage, rea
             batch.d.overflow.numpy()[i] = CLEARANCE_BIT
         elif damage == "combined":
             batch.d.overflow.numpy()[i] = CLEARANCE_BIT | (1 << 30)
+        elif damage == "bad_pose":
+            ground.invalid.numpy()[i] = True
+            batch.d.overflow.numpy()[i] = 1 << 30
         elif damage == "solver":
             batch.d.overflow.numpy()[i] = 1 << 30
         elif damage == "guard":
@@ -246,9 +251,9 @@ def test_a_fault_ends_one_attempt_and_an_idle_fault_ends_none(build, damage, rea
     harm(1)
     packets, faults = env.step(_targets(2, 1))
     assert list(packets) == [0] and list(faults) == [1] and re.search(reason, faults[1])
-    limits = {"clearance", "combined", "guard", "invalid", "outside", "tilt"}
+    limits = {"clearance", "guard", "invalid", "outside", "tilt"}
     assert faults[1].machine == (damage in limits)
-    assert (faults[1].kind is UncertainClearance) == (damage == "combined")
+    assert (faults[1].kind is UnconfirmedLimit) == (damage in {"combined", "bad_pose"})
     assert env.active.tolist() == [True, False]
     with pytest.raises(RuntimeError, match="No valid rollout"):
         env.finish(1)
@@ -469,6 +474,8 @@ def test_cuda_worlds_match_single_trials_after_restarts_with_soil_cut_and_fallin
         rows = np.stack([plans[i][min(env.tick[i], last - 1)] for i in range(3)])
         packets, faults = env.step(rows)
         assert list(faults) == ([1] if step == 80 else [])
+        if step == 80:
+            assert not faults[1].machine
         for i, packet in packets.items():
             seen[i].append(_signals(packet))
         if step == 81:

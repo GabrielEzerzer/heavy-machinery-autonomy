@@ -247,8 +247,8 @@ class Worlds:
         """Wait for the decision that was sent and return its faults.
 
         Faults are keyed by world. Each Failure carries the exception class in kind and
-        the operating-limit flag in machine. UncertainClearance retains clearance priority
-        when an invalid state may also explain the report.
+        the operating-limit flag in machine. An UnconfirmedLimit retains the reported
+        message but a concurrent numerical fault makes machine false.
         Worlds can then finish, stop or reset as after a step, before or after packets is called.
         """
         if self._sent is None:

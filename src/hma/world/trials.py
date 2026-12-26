@@ -293,6 +293,8 @@ class Trials:
 
     def contact_peaks(self, world=0):
         """Largest runner and steel depths in metres through the last recorded contact sample."""
+        if not self._jobs:
+            return (0.0, 0.0)
         return tuple(self._peaks[world].tolist())
 
     def close(self, *, reason=None):
