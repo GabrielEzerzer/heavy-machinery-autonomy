@@ -20,6 +20,7 @@ _HALF_LIP_M = 0.425
 _TIE_M = 2e-6
 _ABOVE_SOIL_M = 0.01
 _SAMPLES = 16
+_SPIN_RAD_S = 0.01
 
 
 def _overlap(w, name):
@@ -767,27 +768,55 @@ def _measurements(w, failures):
             failures.append(f"Recorded {key} below observed samples")
 
 
+def _rounding(w, device, a, b, mean):
+    """Bound how far a sound pose step can be from the average velocity of its physics steps.
+
+    The solver adds velocity times the timestep to a position once per physics step, and only the
+    sum is rounded. A turn also depends on the order of its parts, by at most a quarter of the
+    square of the angle swept. Between readings it may be a little faster than any of them.
+    """
+    nq = w.model.nq
+    eps = np.finfo(float if device == "cpu" else np.float32).eps
+    size = np.maximum(np.abs(a[:nq]), np.abs(b[:nq])).clip(1)
+    limit = np.empty(w.model.nv)
+    limit[:3], limit[6:] = size[:3], size[7:]
+    limit *= 0.5 * eps * w.hz / FPS
+    rates = np.linalg.norm([a[nq + 3 : nq + 6], b[nq + 3 : nq + 6], mean[3:6]], axis=1)
+    swept = (rates.max() + _SPIN_RAD_S) / FPS
+    limit[3:6] = 4 * eps * w.hz / FPS + swept**2 / 4
+    return limit
+
+
+def _motion(w, device, failures):
+    """Compare every pose step with the velocities, at the frame ends if there is no average."""
+    nq, nv = w.model.nq, w.model.nv
+    displacement = np.empty(nv)
+    drift = np.zeros(nv)
+    for frame, (a, b) in enumerate(zip(w._frames[:-1], w._frames[1:], strict=True), 1):
+        mj.mj_differentiatePos(w.model, displacement, 1.0, a[:nq], b[:nq])
+        error = displacement - (a[nq : nq + nv] + b[nq : nq + nv]) / (2 * FPS)
+        wrong = np.max(np.abs(error)) > 0.01
+        if w._mean_velocity is not None:
+            mean = w._mean_velocity[frame]
+            error = displacement - mean / FPS
+            wrong |= np.any(np.abs(error) > _rounding(w, device, a, b, mean))
+        drift += error
+        if wrong or np.max(np.abs(drift)) > 0.05:
+            failures.append(f"Pose disagrees with velocity at frame {frame}")
+            break
+
+
 def verify(path, *, lane=0):
     """Use recorded states and mesh geometry. Contact kernels are never called during replay."""
     w = Dig(replay=path, lane=lane)
     if w.job is None and not np.array_equal(w.commands, schedule()[0]):
         raise ValueError("Verification requires the current two-pass schedule")
     failures = []
-    nq, nv = w.model.nq, w.model.nv
-    displacement = np.empty(nv)
-    drift = np.zeros(nv)
-    for frame, (a, b) in enumerate(zip(w._frames[:-1], w._frames[1:], strict=True), 1):
-        mj.mj_differentiatePos(w.model, displacement, 1.0, a[:nq], b[:nq])
-        predicted = (a[nq : nq + nv] + b[nq : nq + nv]) / (2 * FPS)
-        error = displacement - predicted
-        drift += error
-        if np.max(np.abs(error)) > 0.01 or np.max(np.abs(drift)) > 0.05:
-            failures.append(f"Pose disagrees with velocity at frame {frame}")
-            break
     with Path(path).open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     with np.load(path, allow_pickle=False) as archive:
         device, versions, revision, source = read_provenance(archive, required=w._slots is not None)
+    _motion(w, device, failures)
     if w._slots is not None:
         _measurements(w, failures)
         _terrain_events(w, failures)

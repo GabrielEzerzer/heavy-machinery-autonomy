@@ -566,6 +566,23 @@ def test_cuda_average_velocity_restarts_with_its_site_and_moves_nothing():
     assert recorded._engine._velocity_sum is None
 
 
+def test_recordings_without_the_average_velocity_keep_the_frame_end_rule(trace, tmp_path):
+    with np.load(trace) as archive:
+        data = dict(archive)
+    path = tmp_path / "recording.npz"
+    slow = data["mean_velocity"].copy()
+    slow[5:, 0, 0] += 1e-4
+    np.savez(path, **dict(data, mean_velocity=slow))
+    assert verify(path)["failures"] == ["Pose disagrees with velocity at frame 5"]
+    for damaged in (slow[:-1], slow[:, :, :-1], slow * np.nan):
+        np.savez(path, **dict(data, mean_velocity=damaged))
+        with pytest.raises(ValueError, match="mean velocities"):
+            verify(path)
+    del data["mean_velocity"]
+    np.savez(path, **data)
+    assert verify(path)["failures"] == []
+
+
 def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_path):
     from hma.world.experiment import _compare_trace, run
 

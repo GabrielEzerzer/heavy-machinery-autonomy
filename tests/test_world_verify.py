@@ -8,12 +8,13 @@ from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 
+import mujoco as mj
 import numpy as np
 import pytest
 import warp as wp
 
 import hma.world.verify as checks
-from hma.world.articulation import sync
+from hma.world.articulation import articulated_model, sync
 from hma.world.cutting import Cutting
 from hma.world.dig import FPS, Dig, schedule
 from hma.world.drive import RADIUS
@@ -30,6 +31,7 @@ _NQ = 21
 _ROLLERS = [(11 + i, 10 + i, 1 / RADIUS) for i in range(10)]
 _ARRAYS = {
     "frames": "_frames",
+    "mean_velocity": "_mean_velocity",
     "oil": "_oil",
     "offsets": "_offsets",
     "cells": "_cells",
@@ -152,7 +154,8 @@ def _ramp(n):
     return np.sin(np.pi * np.linspace(0, 1, n)) ** 2
 
 
-def _move(frames, dofs, start, rate, metres):
+def _move(data, dofs, start, rate, metres):
+    frames = data["frames"]
     shape = np.r_[0, np.cumsum((rate[1:] + rate[:-1]) / (2 * FPS))]
     gain = metres / shape.max()
     end = start + len(rate)
@@ -160,10 +163,11 @@ def _move(frames, dofs, start, rate, metres):
         frames[start:end, q] += gain * scale * shape
         frames[end:, q] += gain * scale * shape[-1]
         frames[start:end, _NQ + v] += gain * scale * rate
+        data["mean_velocity"][start:end, v] += gain * scale * np.diff(shape, prepend=0) * FPS
 
 
-def _travel(frames, start, rate, metres):
-    _move(frames, [(0, 0, 1), *_ROLLERS], start, rate, metres)
+def _travel(data, start, rate, metres):
+    _move(data, [(0, 0, 1), *_ROLLERS], start, rate, metres)
 
 
 def _edit(data, frame, cell, kg, until=None):
@@ -245,6 +249,11 @@ def _pose_step(data):
 
 
 def _pose_drift(data):
+    data["mean_velocity"][_AT["Stow"] + 16 : _AT["Stow"] + 96, 6] += 1e-4
+
+
+def _frame_end_drift(data):
+    del data["mean_velocity"]
     data["frames"][_AT["Stow"] + 16 : _AT["Stow"] + 96, _NQ + 6] += 0.064
 
 
@@ -276,11 +285,11 @@ def _rehandled(data):
 
 
 def _crept(data):
-    _move(data["frames"], [(1, 1, 1)], _AT["Stow"], _bump(97), 0.08)
+    _move(data, [(1, 1, 1)], _AT["Stow"], _bump(97), 0.08)
 
 
 def _slipping(data):
-    _move(data["frames"], _ROLLERS, _AT["Drive"], _ramp(len(data["frames"]) - _AT["Drive"]), -0.4)
+    _move(data, _ROLLERS, _AT["Drive"], _ramp(len(data["frames"]) - _AT["Drive"]), -0.4)
 
 
 def _drive_drift(data):
@@ -290,7 +299,7 @@ def _drive_drift(data):
 
 
 def _late(data):
-    _travel(data["frames"], _AT["Brake"] - 96, _bump(193), -0.35)
+    _travel(data, _AT["Brake"] - 96, _bump(193), -0.35)
 
 
 def _rolling(data):
@@ -298,12 +307,13 @@ def _rolling(data):
 
 
 def _short(data):
-    _travel(data["frames"], _AT["Brake"], _ramp(len(data["frames"]) - _AT["Brake"]), -0.25)
+    _travel(data, _AT["Brake"], _ramp(len(data["frames"]) - _AT["Brake"]), -0.25)
 
 
 _WHOLE_RUN = {
     _pose_step: "Pose disagrees with velocity",
     _pose_drift: "Pose disagrees with velocity",
+    _frame_end_drift: "Pose disagrees with velocity",
     _settled: "Settled loads differ from machine weight by more than 1%",
     _unsupported: "Missing track support after settling",
     _rehandled: "Unexpected cutting during Return 1",
@@ -330,8 +340,65 @@ def test_each_whole_run_check_rejects_only_its_damage(
     assert {_kind(f) for f in verify(path)["failures"]} == {reason}
 
 
+def test_speed_that_reads_high_at_every_frame_end_is_not_a_fault(recording, tmp_path):
+    data = deepcopy(recording.data)
+    data["frames"][1:, _NQ + 9] += 0.004
+    path = tmp_path / "ripple.npz"
+    np.savez(path, **data)
+    assert verify(path)["failures"] == []
+
+
+@pytest.fixture(scope="module", params=["cpu", "cuda:0"])
+def long_dig(request):
+    """Integrate 400 s whose speed peaks at every frame end, at the precision of the device."""
+    precision = float if request.param == "cpu" else np.float32
+    model = articulated_model(tracks=True)
+    t = np.arange(1, 400 * 256 + 1) / 256
+    v = np.zeros((len(t), model.nv))
+    v[:, 0], v[:, 10:] = 0.01, 0.01 / RADIUS
+    for dof, period in ((2, 7), (3, 11), (4, 13), (5, 17), (6, 19), (7, 23), (8, 29), (9, 31)):
+        v[:, dof] = (0.02 if dof < 6 else 0.3) * np.sin(2 * np.pi * t / period)
+    v *= 1 + 0.08 * np.cos(2 * np.pi * FPS * t)[:, None]
+    v = v.astype(precision).astype(float)
+    q = np.tile(model.key_qpos[0].astype(precision).astype(float), (len(t) + 1, 1))
+    for i, speed in enumerate(v):
+        q[i + 1] = q[i]
+        mj.mj_integratePos(model, q[i + 1], speed, 1 / 256)
+        q[i + 1] = q[i + 1].astype(precision)
+    speeds = np.vstack((np.zeros(model.nv), v[7::8]))
+    mean = np.vstack((np.zeros(model.nv), v.reshape(-1, 8, model.nv).mean(axis=1)))
+    frames = np.hstack((q[::8], speeds))
+    return request.param, SimpleNamespace(model=model, hz=256, _frames=frames, _mean_velocity=mean)
+
+
+def _motion(device, w, **changes):
+    failures = []
+    checks._motion(SimpleNamespace(**{**vars(w), **changes}), device, failures)
+    return failures
+
+
+def test_sound_long_dig_passes_only_with_the_average_velocity(long_dig):
+    assert _motion(*long_dig) == []
+    (failure,) = _motion(*long_dig, _mean_velocity=None)
+    assert _kind(failure) == "Pose disagrees with velocity"
+
+
+@pytest.mark.parametrize("start", [0, 6400, 12640])
+@pytest.mark.parametrize("dof", [0, 4, 8, 12])
+def test_slow_false_drift_fails_anywhere_in_a_long_dig(long_dig, start, dof):
+    device, w = long_dig
+    frames = w._frames.copy()
+    turn = np.zeros(w.model.nv)
+    for i in range(start, len(frames)):
+        turn[dof] = 3e-4 * min(i - start, 160) / FPS
+        mj.mj_integratePos(w.model, frames[i, :_NQ], turn, 1)
+    assert _motion(device, w, _frames=frames) == [
+        f"Pose disagrees with velocity at frame {start + 1}"
+    ]
+
+
 def _hover(world, data):
-    _move(data["frames"], [(2, 2, 1)], _AT["Cut 1"], _bump(89), 0.3)
+    _move(data, [(2, 2, 1)], _AT["Cut 1"], _bump(89), 0.3)
 
 
 def _cut_away(world, data):
@@ -343,17 +410,17 @@ def _cut_away(world, data):
 
 
 def _backward(world, data):
-    _move(data["frames"], [(9, 8, 1)], _AT["Cut 1"] + 32, _bump(13), -0.06)
+    _move(data, [(9, 8, 1)], _AT["Cut 1"] + 32, _bump(13), -0.06)
 
 
 def _sideways(world, data):
     f = data["frames"]
     entry = int(np.argmax(f[:, -12] > f[_AT["Enter 1"], -12]))
-    _move(f, [(7, 6, 1)], entry - 8, _bump(33), 0.02)
+    _move(data, [(7, 6, 1)], entry - 8, _bump(33), 0.02)
 
 
 def _sunk(world, data):
-    _move(data["frames"], [(2, 2, 1)], _AT["Curl 1"], _bump(41), -0.12)
+    _move(data, [(2, 2, 1)], _AT["Curl 1"], _bump(41), -0.12)
 
 
 def _heavy(world, data):
