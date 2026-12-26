@@ -112,7 +112,7 @@ class Worlds:
         return np.array([w.tick if w._jobs else 0 for w in self._worlds])
 
     def contact_peaks(self, world):
-        """Largest runner and steel contact depths in metres for this attempt."""
+        """Largest runner and steel depths in metres through the last recorded contact sample."""
         self._settled()
         return self._worlds[world].contact_peaks()
 
@@ -246,7 +246,9 @@ class Worlds:
     def receive(self):
         """Wait for the decision that was sent and return its faults.
 
-        Faults are keyed by world. Each Failure carries the operating-limit flag machine.
+        Faults are keyed by world. Each Failure carries the exception class in kind and
+        the operating-limit flag in machine. UncertainClearance retains clearance priority
+        when an invalid state may also explain the report.
         Worlds can then finish, stop or reset as after a step, before or after packets is called.
         """
         if self._sent is None:

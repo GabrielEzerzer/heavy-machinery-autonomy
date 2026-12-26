@@ -292,7 +292,7 @@ class Trials:
         return self._engine.snapshot()[:2]
 
     def contact_peaks(self, world=0):
-        """Largest runner and steel contact depths in metres for this attempt."""
+        """Largest runner and steel depths in metres through the last recorded contact sample."""
         return tuple(self._peaks[world].tolist())
 
     def close(self, *, reason=None):

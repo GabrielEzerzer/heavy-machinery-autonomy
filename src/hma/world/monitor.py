@@ -7,7 +7,7 @@ import warp as wp
 
 from hma.machine.collision import link_triangles
 from hma.world.clearance import CLEARANCE_BIT
-from hma.world.faults import MachineFault
+from hma.world.faults import MachineFault, UncertainClearance
 from hma.world.gpu_hydraulic import AUXILIARY, EFFICIENCY, INLET, LIMIT, MAX_FLOW, RELIEF, F, Sample
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
@@ -48,8 +48,11 @@ class Totals:
 
 def raise_fault(flags, terrain=None):
     """Name the first fault of a CUDA batch from its overflow flags and its terrain."""
-    if (flags & CLEARANCE_BIT).any():
-        raise MachineFault("Insufficient machine clearance. Discard run.")
+    clearance = (flags & CLEARANCE_BIT) != 0
+    if clearance.any():
+        invalid = (flags & (1 << 30)) != 0
+        fault = UncertainClearance if invalid[clearance].all() else MachineFault
+        raise fault("Insufficient machine clearance. Discard run.")
     if terrain is not None:
         terrain.check()
     check_balance(flags)
