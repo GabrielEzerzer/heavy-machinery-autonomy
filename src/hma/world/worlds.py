@@ -41,7 +41,7 @@ def _engine(batch, i):
         terrain=t,
         monitor=m,
         check=lambda: raise_fault(flags.numpy(), t),
-        record_cuts=lambda enabled: None,
+        record_steps=lambda enabled: None,
     )
 
 

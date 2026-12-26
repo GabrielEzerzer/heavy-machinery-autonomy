@@ -85,7 +85,7 @@ class Dig:
         self.summary = {}
         self._slots = None
         self._cut_offsets = self._cut_cells = self._cut_kg = None
-        self._frames = None
+        self._frames = self._mean_velocity = self._velocity_sum = None
         self.batch = None
         self.material = "sand" if material is None else material
         if replay is not None:
@@ -164,6 +164,8 @@ class Dig:
                 self.batch.reset()
             else:
                 self.terrain.reset()
+                if self._velocity_sum is not None:
+                    self._velocity_sum[:] = 0
                 self.circuit = hydraulic.Circuit(self.model, self.data)
                 self.monitor.reset(self.data, self.circuit.sample, self.circuit.power)
             self._sample()
@@ -240,6 +242,8 @@ class Dig:
             self.circuit.apply(d, self.circuit.request(m, d, row[:4], *row[4:]))
             self.monitor.begin()
             mj.mj_step2(m, d)
+            if self._velocity_sum is not None:
+                self._velocity_sum += d.qvel
             self.circuit.settle(d)
             if not (
                 np.isfinite(d.qpos).all()
@@ -279,20 +283,30 @@ class Dig:
             self._clearance.check(self.data)
             self.terrain.check_end(self.data)
 
-    def record_cuts(self, enabled):
-        if self.batch is None:
-            self.terrain.tool.record_cuts(enabled)
-        else:
-            self.batch.record_cuts(enabled)
+    def record_steps(self, enabled):
+        """Keep what every physics step cuts and the sum of the solver's velocities."""
+        if self.batch is not None:
+            self.batch.record_steps(enabled)
+            return
+        self.terrain.tool.record_cuts(enabled)
+        self._velocity_sum = np.zeros((1, self.model.nv)) if enabled else None
+
+    def take_velocity(self, steps):
+        """Average the velocities of the physics steps since the last call or reset."""
+        if self.batch is not None:
+            return self.batch.take_velocity(steps)
+        mean = self._velocity_sum / steps
+        self._velocity_sum[:] = 0
+        return mean
 
     def record(self, path):
         if self._frames is not None or Path(path).exists():
             raise ValueError("Record a new run to an unused path")
         self.reset()
-        trace = Trace(self.height)
+        trace, velocities = Trace(self.height), []
         d = self.data
         t = self.terrain.tool
-        self.record_cuts(True)
+        self.record_steps(True)
         try:
             while True:
                 trace.append(
@@ -308,12 +322,13 @@ class Dig:
                     *self._air[0],
                     *t.take_cuts(),
                 )
+                velocities.extend(self.take_velocity(self.hz // FPS))
                 if self.finished:
                     break
                 self._advance(1)
             self._show()
         finally:
-            self.record_cuts(False)
+            self.record_steps(False)
         summary = {k: v[0].item() for k, v in self.monitor.read().items()}
         runner, steel = self.terrain.screen.peak.numpy()[0]
         summary.update(runner_nearest_m=float(runner), steel_depth_m=float(steel))
@@ -325,6 +340,7 @@ class Dig:
                 hz=self.hz,
                 model_sha256=self._signature,
                 commands=self.commands,
+                mean_velocity=velocities,
                 **trace.arrays(summary),
                 **provenance(self.device),
             )
@@ -379,6 +395,9 @@ class Dig:
                         raise ValueError("Invalid recorded summary")
                     self.summary = json.loads(summary.item())
                 self._frames, self._oil = a[prefix + "frames"], a[prefix + "oil"]
+                if "mean_velocity" in a:
+                    mean = a["mean_velocity"]
+                    self._mean_velocity = mean if self.job is None else mean[:, lane]
                 self._offsets, self._cells, self._values = (
                     a[prefix + k] for k in ("offsets", "cells", "values")
                 )
@@ -436,6 +455,13 @@ class Dig:
             or np.any((values[:, 1] < 0) | (values[:, 1] > 0.201))
         ):
             raise ValueError("Invalid excavation recording")
+        mean = self._mean_velocity
+        if mean is not None and (
+            mean.shape != (count, self.model.nv)
+            or mean.dtype != np.float64
+            or not np.isfinite(mean).all()
+        ):
+            raise ValueError("Invalid mean velocities")
         hydraulic.validate(self._oil, np.zeros((6, 2), bool), hydraulic.RATED, count)
         columns = np.zeros(round(20 / self._dx) ** 2)
         if self.job is not None:

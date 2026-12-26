@@ -76,6 +76,8 @@ def _has_trace(data, count, steps, declared):
         raise ValueError("Unexpected trial state channels")
     if data["signals"].shape != (steps + 1, count, 31):
         raise ValueError("Invalid trial signals")
+    if "mean_velocity" in data and data["mean_velocity"].shape[:2] != (steps + 1, count):
+        raise ValueError("Invalid mean velocities")
     return True
 
 
@@ -282,7 +284,7 @@ class Trials:
         if self._active and reason is not None:
             self._attempt["reason"] = str(reason)
         self._active = False
-        self._engine.record_cuts(False)
+        self._engine.record_steps(False)
         if self._camera is not None:
             self._camera.close()
             self._camera = None
@@ -312,7 +314,7 @@ class Trials:
     def _begin(self, jobs):
         self.close()
         self._jobs = jobs
-        self._actions, self._issued, self._signals = [], [], []
+        self._actions, self._issued, self._signals, self._velocities = [], [], [], []
         self._results = None
         self._scoring = scoring.rule()
         self._claims = np.zeros(self.count, bool)
@@ -326,7 +328,7 @@ class Trials:
         initial = np.stack([j.bed(self.dx) for j in jobs])
         self._traces = [Trace(h) for h in initial] if record else []
         if record:
-            self._engine.record_cuts(True)
+            self._engine.record_steps(True)
         self._terrain.height.assign(initial)
         oil = self._cpu.circuit.sample if self.device == "cpu" else self._engine.snapshot()[3]
         self._engine.monitor.audit.reset(initial, oil["stored"])
@@ -373,6 +375,7 @@ class Trials:
                 for a in (t.tool.inventory, t.tracks.loads, t.wrench, t.height, t.compaction)
             ]
             soil, cuts = t.tool.packets(), t.tool.take_cuts()
+            self._velocities.append(self._engine.take_velocity(self.hz // FPS))
             for i, trace in enumerate(self._traces):
                 inv, loads, wrench, h, c = (a[i] for a in raw)
                 air, cut = soil[i], cuts[i]
@@ -490,7 +493,7 @@ class Trials:
             for i, trace in enumerate(self._traces):
                 for key, value in trace.arrays(self._results[i]).items():
                     evidence[f"w{i}_{key}"] = value
-            evidence["signals"] = self._signals
+            evidence.update(signals=self._signals, mean_velocity=self._velocities)
         with Path(path).open("xb") as stream:
             np.savez_compressed(
                 stream,

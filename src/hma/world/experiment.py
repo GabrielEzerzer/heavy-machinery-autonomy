@@ -92,6 +92,8 @@ def _compare_trace(path, env):
                 name = f"w{i}_{key}"
                 if name not in data or not np.array_equal(data[name], actual):
                     return name
+        if "mean_velocity" in data and not np.array_equal(data["mean_velocity"], env._velocities):
+            return "mean_velocity"
     return None
 
 
