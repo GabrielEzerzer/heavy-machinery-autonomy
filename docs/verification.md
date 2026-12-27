@@ -129,6 +129,31 @@ A nonzero exit indicates a failed check or an invalid input. Investigate changes
 
 When `inspect_wall` is true, inspect the reported frames and nearby frames at quarter speed. Compare the nearest-column peak at `nearest_frame` with the interpolated peak at `depth_frame`. The fraction counts mesh vertices at the peak interpolated depth, without weighting by area. At a sharp edge, an isolated vertex can lie below a high neighbour. Check whether a steel face crosses intact material without moving it or meeting resistance. A warning needs a recorded explanation or a fix.
 
+## Compare a rewrite on the graphics card
+
+A rewrite that should change nothing can pass every comparison on the processor and still dig differently on the graphics card. Compare it there too.
+
+One rewrite of the cutting kernel passed the test suite on the processor and gave byte-identical recordings there. On the card, a clay dig on 50 mm cells matched the original until frame 62. There it had 13 packets of loose soil where the original had 7. The extra ones weighed about 1e-20 kg.
+
+The bucket had kept everything it cut, so the spill should have been exactly zero:
+
+```python
+captured = min(kg_per_m * scoop, room)
+spill = cut * kg_per_m - captured
+```
+
+With `scoop` equal to `cut` and room to spare, both sides are the same product rounded the same way. A compiler may instead fuse the multiplication and the subtraction into one operation that rounds once, at the end. The exact product then meets the rounded one, and their difference is the rounding error. Its size fits what the packets weighed, though the compiled code was not inspected. Moving `kg_per_m` from a kernel argument into a struct was enough to set it off.
+
+Naming the product `kg_per_m * cut` once and using that for the spill and the soil count brought the original dig back. It still depends on the compiler, so [an exact zero remains to be done](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/226).
+
+To check a rewrite:
+
+- Run the original twice on the card first. If its two runs match byte for byte, any difference in the rewrite comes from the code and not from the order in which the card did the work.
+- Compare the ground, packets and bucket load after every frame, then look at the first frame that differs. Totals hide a difference this small.
+- Compare structs field by field. The unused bytes between fields can differ when every value matches.
+- Dig sand, clay and gravel, on more than one cell size, with one site and with many.
+- Where a result must be exactly zero, set it to zero when the condition holds. Don't count on two rounded numbers cancelling.
+
 ## Independent review
 
 Use two independent reviewers from different model families, on routine PRs and physics milestones alike. Nobody reviews their own work. If the builder was a model, a fresh session of it can take one seat because the other family fills the second. Give each a clean context, the same revision, raw recording, intended task and resource limits. Withhold the PR narrative, suspected faults, computed scores and other verdicts until each has written a first assessment. Share the raw evidence read-only. If you remove the summary from a review copy, provide separate command inputs for solver checks. The copy alone cannot pass verification. Each reviewer should run their own replay and choose their own challenge.
