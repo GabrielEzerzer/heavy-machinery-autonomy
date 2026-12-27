@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -70,6 +71,7 @@ def test_a_run_continues_past_a_simulator_fault(tmp_path, monkeypatch):
         observation_space = gym.spaces.Box(-1, 1, (3,), np.float32)
         action_space = gym.spaces.Box(-1, 1, (4,), np.float32)
         path = first = None
+        moves = ()
         total = trial_s = map_s = 0.0
 
         def __init__(self, deadline, physics_device):
@@ -112,3 +114,17 @@ def test_a_run_continues_past_a_simulator_fault(tmp_path, monkeypatch):
     assert [a["case"]["id"] for a in new["attempts"]] == ["practice-2"]
     assert new["status"] == "complete" and new["next"] == 3
     assert [c["decisions"] for c in new["checkpoints"]] == [64, 128]
+    pilot.train(tmp_path / "d", tmp_path, 1200, 1, resume=tmp_path / "c" / "block-3.zip")
+    seen, load = [], pilot.PPO.load
+    monkeypatch.setattr(
+        pilot.PPO, "load", lambda file, **kw: seen.append(Path(file)) or load(file, **kw))
+    pilot.compare(tmp_path / "pair", tmp_path / "d", 0, 60)
+    assert [f.resolve() for f in seen] == [
+        tmp_path / "a" / "block-0.zip", tmp_path / "d" / "block-4.zip"]
+    changed = dict(old, config=dict(old["config"], seed=18))
+    (tmp_path / "a" / "run.json").write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="changed parent"):
+        pilot.compare(tmp_path / "other", tmp_path / "d", 0, 60)
+    report = dict(new, parent=dict(new["parent"], report=pilot.digest(tmp_path / "a" / "run.json")))
+    with pytest.raises(ValueError, match="Settings changed"):
+        pilot.origin(tmp_path / "c", report)

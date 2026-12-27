@@ -1,6 +1,5 @@
 """Impact work from the change in gravitational potential of the soil columns."""
 
-import os
 
 import numpy as np
 import pytest
@@ -12,11 +11,6 @@ wp = pytest.importorskip("warp")
 DX = 0.1
 KG_PER_M = SAND.density * DX**2
 G = 9.81
-
-
-@pytest.fixture(params=["cpu", "cuda:0"] if os.environ.get("HMA_TEST_CUDA") == "1" else ["cpu"])
-def device(request):
-    return request.param
 
 
 def impact(
@@ -40,8 +34,8 @@ def impact(
     compaction = wp.full_like(height, value=shortening)
     args = [state, height, wp.float64(DX)]
     for _ in range(hz):
-        wp.launch(flight.advance, (1, count), [*args, wp.float64(1 / hz)], device=device)
-        wp.launch(flight.land, 1, [*args, wp.float64(KG_PER_M), compaction], device=device)
+        wp.launch(flight.advance, (1, 8), [*args, wp.float64(1 / hz), 8], device=device)
+        wp.launch(flight.land, 1, [*args, wp.float64(KG_PER_M), compaction, None], device=device)
         if state.error.numpy()[0] or not state.live.numpy()[0]:
             break
     after = height.numpy()[0].astype(float)
@@ -183,6 +177,109 @@ def test_immediate_spill_onto_a_high_bank_charges_the_moving_bucket(device):
     potential = 0.5 * G * KG_PER_M * (bed.h.numpy().astype(float) ** 2 - soil.astype(float) ** 2)
     assert work >= potential.sum() - 0.001
     assert bed.tool._flight.required_work.numpy()[0] < 1e-6
+
+
+@pytest.mark.parametrize("yaw", [0, 180])
+def test_dragging_through_a_shallow_groove_pays_for_stacked_side_spill(device, yaw):
+    from test_world_cutting import Bed
+
+    bed = Bed(device, dx=DX, dt=1 / 256)
+    y = (np.arange(200) + 0.5) * DX - 10
+    soil = np.broadcast_to(0.1 * np.minimum(abs(y), 1), bed.h.shape).astype(np.float32)
+    bed.h.assign(soil)
+    speed = 0.2 if yaw else -0.2
+    bed.step(0, -0.1, pitch=100, yaw=yaw)
+    late = 0.0
+    for i in range(1, 33):
+        bed.step(-0.2 * i / 256, -0.1, pitch=100, yaw=yaw, velocity=(speed, 0, 0))
+        bed.tool.check()
+        late += bed.tool._flight.launch.numpy()["late_work"][0]
+        assert bed.tool._flight.required_work.numpy()[0] < 1e-6
+    assert late > 0
+    mass = KG_PER_M * (bed.h.numpy().astype(float) - soil).sum()
+    assert mass + bed.tool.airborne.numpy()[0] == pytest.approx(0, abs=0.001)
+
+
+def pressed(device, clumps, *, away=(0, 0, 0), speed=0.2, drift=None, fresh=None):
+    """Land (slot, z, mass) side spill in one step beside a bucket moving at `speed`."""
+    from hma.world import cutting, flight
+
+    state = flight.allocate(1, 1 / 256, device)
+    side = np.array([0, 0.485, 0])
+    particles, velocity = state.particles.numpy(), state.velocity.numpy()
+    for slot, z, mass in clumps:
+        lane = slot % flight.STREAMS
+        particles[0, slot] = [0, side[1] * (2 * min(lane, 1) - 1), z, mass]
+        velocity[0, slot, 0] = speed if drift is None else drift
+    state.particles.assign(particles)
+    state.velocity.assign(velocity)
+    state.live.fill_(len(clumps))
+    state.airborne.fill_(particles[0, :, 3].sum())
+    launch = flight.Launch()
+    launch.cutter = wp.vec3d(*away)
+    launch.side = wp.vec3d(*side)
+    launch.speed = wp.vec3d(speed, 0, 0)
+    launch.spill_end = 0 if fresh is None else fresh + 2
+    state.launch.fill_(launch)
+    height = wp.zeros((1, 21, 21), dtype=float, device=device)
+    args = [state, height, wp.float64(DX)]
+    wp.launch(flight.advance, (1, 8), [*args, wp.float64(1 / 256), 8], device=device)
+    wp.launch(
+        flight.land, 1, [*args, wp.float64(KG_PER_M), wp.zeros_like(height), None], device=device
+    )
+    paid = state.launch.numpy()["spill_work"][0]
+    pose = wp.zeros((1, 2), dtype=wp.transform, device=device)
+    pose.fill_(wp.transform_identity())
+    twist = wp.array([[[0] * 6, [0, 0, 0, speed, 0, 0]]], dtype=wp.spatial_vector, device=device)
+    wrench = wp.zeros_like(twist)
+    wp.launch(cutting._spill_work, 1, [state, pose, twist, wrench, 1 / 256], device=device)
+    bed = height.numpy()[0].astype(float)
+    return state, bed, paid, wrench.numpy()[0, 1, 3]
+
+
+@pytest.mark.parametrize("lane", [0, 1])
+def test_spill_stacked_on_an_earlier_clump_pushes_back_on_the_bucket_once(device, lane):
+    state, _, paid, force = pressed(device, [(lane, 0, 1)])
+    assert state.error.numpy()[0] == paid == force == 0
+    state, bed, paid, force = pressed(device, [(lane, 0, 1), (10 + lane, 0, 1)])
+    assert state.error.numpy()[0] == state.live.numpy()[0] == state.airborne.numpy()[0] == 0
+    assert KG_PER_M * bed.sum() == pytest.approx(2, abs=1e-6)
+    gain = 0.5 * G * KG_PER_M * (bed**2).sum()
+    assert paid > gain - 0.2**2 > 0
+    assert force * 0.2 / 256 == pytest.approx(-paid, rel=1e-5)
+    assert state.required_work.numpy()[0] == pytest.approx(0, abs=1e-12)
+
+
+def test_same_step_spill_leaves_the_allowance_of_later_landings_alone(device):
+    late_first = pressed(device, [(0, -1e-3, 1), (11, -1e-3, 1)], speed=0.08, fresh=10)
+    late_last = pressed(device, [(1, -1e-3, 1), (7670, -1e-3, 1)], speed=0.08, fresh=0)
+    for state, bed, paid, _ in (late_first, late_last):
+        assert state.error.numpy()[0] == state.live.numpy()[0] == 0
+        assert KG_PER_M * bed.sum() == pytest.approx(2, abs=1e-6)
+        late = state.launch.numpy()["late_work"][0]
+        assert 0 < late < 4 * 0.08**2 < paid
+    assert late_first[2] == pytest.approx(late_last[2], rel=1e-6)
+    state, *_ = pressed(device, [(0, -1e-3, 1), (1, -1e-3, 1)], speed=0.08)
+    assert state.error.numpy()[0] == 4
+
+
+@pytest.mark.parametrize(
+    "slot, change",
+    [
+        (2, {}),
+        (0, dict(away=(0.02, 0, 0))),
+        (0, dict(away=(0, 0, 0.02))),
+        (0, dict(speed=-0.2, drift=0.2)),
+        (0, dict(speed=-0.2, drift=0.0)),
+        (0, dict(speed=0.02)),
+    ],
+    ids=["pour", "left behind", "lifted", "reversed", "retreat", "almost still"],
+)
+def test_bucket_cannot_pay_for_soil_it_no_longer_carries_along(device, slot, change):
+    state, bed, paid, force = pressed(device, [(slot, -0.003, 1)], **change)
+    assert state.error.numpy()[0] == 4
+    assert paid == force == 0
+    np.testing.assert_array_equal(bed, 0)
 
 
 def test_buried_spill_levels_lowest_reachable_columns_and_requests_work(device):

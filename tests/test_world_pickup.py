@@ -1,6 +1,5 @@
 """Gross column cuts remain visible when other soil replaces them in the same frame."""
 
-import json
 
 import numpy as np
 import pytest
@@ -11,8 +10,9 @@ from hma.world.scenario import Scenario
 
 pytest.importorskip("warp")
 
-from hma.world.trials import Trials, _binding
+from hma.world.trials import Trials
 from test_world_cutting import Bed
+from test_world_trials import LATER, signed
 
 
 def test_committed_cut_includes_compaction_and_resets_only_selected_worlds():
@@ -79,12 +79,7 @@ def test_cut_evidence_only_in_full_traces_and_legacy_still_loads(trial, tmp_path
     assert w._cut_cells.size == w._cut_kg.size == 0
     with np.load(path) as a:
         legacy = {key: a[key] for key in a.files if not key.startswith("w0_cut_")}
-    config = json.loads(legacy["config"].item())
-    config["schema"] = 2
-    del config["trace"], config["original_attempt"], config["scoring"], config["input_sha256"]
-    config["input_sha256"] = _binding(config, legacy["actions"], legacy["claims"])
-    legacy["config"] = json.dumps(config)
-    np.savez(tmp_path / "legacy.npz", **legacy)
+    np.savez(tmp_path / "legacy.npz", **signed(legacy, LATER, schema=2))
     assert Dig(replay=tmp_path / "legacy.npz")._cut_offsets is None
 
 

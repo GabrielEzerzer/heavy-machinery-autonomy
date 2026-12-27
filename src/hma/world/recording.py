@@ -55,9 +55,8 @@ class Trace:
     def __init__(self, initial):
         self.previous = np.stack((initial.ravel(), np.zeros(initial.size, np.float32)))
         self.frames, self.samples, self.cells, self.values = [], [], [], []
-        self.cut_offsets, self.cut_cells, self.cut_kg = [0], [], []
+        self.cut_cells, self.cut_kg = [], []
         self.packets, self.slots, self.velocities = [], [], []
-        self.offsets, self.starts = [0], [0]
 
     def append(
         self, q, v, ctrl, oil, inventory, loads, wrench, height, compaction, packets, vel, cut_kg
@@ -68,31 +67,31 @@ class Trace:
         self.slots.append(ids)
         self.packets.append(packets[ids])
         self.velocities.append(vel[ids])
-        self.starts.append(self.starts[-1] + len(ids))
         h, c = height.ravel(), compaction.ravel()
         changed = np.flatnonzero((self.previous[0] != h) | (self.previous[1] != c)).astype(np.int32)
         values = np.column_stack((h[changed], c[changed]))
         self.previous[:, changed] = values.T
         self.cells.append(changed)
         self.values.append(values)
-        self.offsets.append(self.offsets[-1] + len(changed))
         cut = np.flatnonzero(cut_kg).astype(np.int32)
         self.cut_cells.append(cut)
         self.cut_kg.append(cut_kg.ravel()[cut])
-        self.cut_offsets.append(self.cut_offsets[-1] + len(cut))
 
     def arrays(self, summary):
+        def offsets(rows):
+            return np.cumsum([0, *map(len, rows)])
+
         return dict(
             frames=self.frames,
             oil=self.samples,
             cells=np.concatenate(self.cells),
             values=np.vstack(self.values),
-            offsets=self.offsets,
-            cut_offsets=self.cut_offsets,
+            offsets=offsets(self.cells),
+            cut_offsets=offsets(self.cut_cells),
             cut_cells=np.concatenate(self.cut_cells),
             cut_kg=np.concatenate(self.cut_kg),
             particles=np.vstack(self.packets),
-            packet_offsets=self.starts,
+            packet_offsets=offsets(self.packets),
             slots=np.concatenate(self.slots),
             packet_velocity=np.vstack(self.velocities),
             summary=json.dumps(summary, allow_nan=False, sort_keys=True),

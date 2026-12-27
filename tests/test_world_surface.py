@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from hma.world.material import SAND
+from hma.world.scenario import Scenario
 from hma.world.surface import add_surface, heights, paint, update_surface
 from hma.world.viewer import Offscreen, _Dig, _viewer
 
@@ -30,6 +31,7 @@ class _World:
     scene = "dig"
     material = "sand"
     soil = SAND
+    job = None
 
     def __init__(self):
         self.model = _model()
@@ -174,6 +176,26 @@ def test_dig_view_uploads_changed_soil_and_draws_measured_load_only(monkeypatch)
     assert scene.ngeom == count + 1
     assert scene.geoms[count].pos == pytest.approx([1.0, 2.0, 3.0])
     assert len(uploads) == 6
+
+
+def test_dig_view_colours_only_what_changed_since_the_site_was_laid_out(monkeypatch):
+    monkeypatch.setattr(mj, "mjr_uploadHField", lambda *_: None)
+    monkeypatch.setattr(mj, "mjr_uploadTexture", lambda *_: None)
+    world = _World()
+
+    def soil():
+        _Dig(world).decorate(_scene(_viewer(world)), None)
+        return world.model.tex_data.reshape(200, 200, 3)[::-1].transpose(1, 0, 2).copy()
+
+    level = soil()
+    world.job, world._dx = Scenario(7), 0.1
+    bed = world.job.bed(0.1)
+    assert np.ptp(bed) > 0.05
+    update_surface(world.model, bed)
+    np.testing.assert_array_equal(soil(), level)
+    bed[120, 30] -= 0.5
+    update_surface(world.model, bed)
+    assert np.argwhere((soil() != level).any(axis=2)).tolist() == [[120, 30]]
 
 
 def test_offscreen_failure_terminates_glfw(monkeypatch):

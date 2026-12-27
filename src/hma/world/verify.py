@@ -16,6 +16,16 @@ from hma.world.recording import read_provenance
 
 _SETTLED_KG = 0.001
 _RUNNERS = ("bucket_runner_1", "bucket_runner_2", "bucket_runner_3")
+_HALF_LIP_M = 0.425
+_TIE_M = 2e-6
+_ABOVE_SOIL_M = 0.01
+_SAMPLES = 16
+_SPIN_RAD_S = 0.01
+_SPILL_POINT = (-0.05, 0.0, 1.07)
+_SPILL_SIDE_M = 0.485
+_SPREAD_M = 0.30
+_STRAY_KG = 0.05
+_STRAY_TOTAL_KG = 1.0
 
 
 def _overlap(w, name):
@@ -57,8 +67,42 @@ def _centres(w, cells):
     return (np.column_stack(np.divmod(cells, len(w.height))) + 0.5) * w._dx - 10
 
 
+def _landed_at_once(w, frame):
+    """Side spill that left the lip and landed within the frame, so no packet records it."""
+    before, after = (
+        w._packets[slice(*w._packet_offsets[i : i + 2]), 3].sum() for i in (frame - 1, frame)
+    )
+    _, _, spill, dump = w._frames[frame, -12:-8] - w._frames[frame - 1, -12:-8]
+    landed = before + spill + dump - after - _impacts(w, frame)[2].sum()
+    return min(spill, max(0.0, landed - dump))
+
+
+def _beside_lip(w, frame, points):
+    """Whether side spill leaving the lip during the frame could have landed on each point."""
+    d = mj.MjData(w.model)
+    paths = []
+    for row in w._frames[frame - 1 : frame + 1]:
+        d.qpos[:] = row[: w.model.nq]
+        mj.mj_fwdKinematics(w.model, d)
+        turn = d.body("bucket").xmat.reshape(3, 3)
+        paths.append((d.body("bucket").xpos + turn @ _SPILL_POINT, turn[:, 1].copy()))
+    (a, p), (b, q) = paths
+    reached = np.zeros(len(points), bool)
+    for side in (-1, 1):
+        start, end = a[:2] + side * _SPILL_SIDE_M * p[:2], b[:2] + side * _SPILL_SIDE_M * q[:2]
+        along = end - start
+        t = ((points - start) @ along / max(along @ along, 1e-12)).clip(0, 1)[:, None]
+        offset = points - start - t * along
+        outward = offset @ (side * (p + q)[:2] / 2)
+        near = np.linalg.norm(offset, axis=1) < max(w._dx, _SPREAD_M)
+        reached |= near & (outward > -max(0.75 * w._dx, 0.06))
+    return reached
+
+
 def _cut_source(w, tip):
+    """Ground height at the cut, the removal seen there and more that landed spill could hide."""
     frame = w.index + 1
+    hint = 0.0
     change = slice(w._offsets[frame], w._offsets[frame + 1])
     cells = w._cells[change]
     mass = w.height.ravel()[cells].astype(float) + w.compaction.ravel()[cells]
@@ -74,13 +118,194 @@ def _cut_source(w, tip):
         sources = local & (gross > 0)
         obscured = sources & (gross > loss)
         if obscured.any() and w._slots is not None:
+            hidden = (gross - loss)[obscured]
             _, end, landed = _impacts(w, frame)
+            covered = np.zeros(len(hidden), bool)
             if len(end):
                 near = _near(end[:, :2], xy[obscured])
                 covered = _near(xy[obscured], end[:, :2])
-                supported += min(landed[near].sum(), (gross - loss)[obscured][covered].sum())
+                supported += min(landed[near].sum(), hidden[covered].sum())
+            direct = _landed_at_once(w, frame)
+            if direct > 1e-8:
+                beside = _beside_lip(w, frame, xy[obscured])
+                left = hidden[covered | beside].sum() - (supported - loss[local].sum())
+                hint = min(direct, hidden[beside].sum(), left)
         supported = min(supported, gross[sources].sum())
-    return w.height.ravel()[ids[sources]].max(initial=-2), supported
+        hint = min(hint, gross[sources].sum() - supported)
+    return w.height.ravel()[ids[sources]].max(initial=-2), supported, hint
+
+
+def _lips(w):
+    d = mj.MjData(w.model)
+    for row in w._frames:
+        d.qpos[:] = row[: w.model.nq]
+        mj.mj_fwdKinematics(w.model, d)
+        yield d.site("bucket_tip").xpos.copy(), d.body("bucket").xmat.reshape(3, 3)[:, 1].copy()
+
+
+def _follow(path, lip, lag, picked):
+    """Extend the lip path and return the stretches that can supply no more pickup.
+
+    A pickup clears everything crossed before its frame. The cutter keeps a pending cut through a
+    stop or a small reversal. This check is stricter on purpose and drops the claim once the lip
+    stops moving forward, so a parked or lifted lip cannot use an old crossing.
+    """
+    path.append(lip)
+    (a, p, *_), (b, q, *_), (c, *_) = path[-3:] if len(path) > 2 else [path[-1]] * 3
+    onward = ((b - a)[:2] @ [p[1], -p[0]]) * ((c - b)[:2] @ [q[1], -q[0]]) > 0
+    passed = []
+    while len(path) > 2 and (
+        not onward
+        or (picked and len(path) > 3)
+        or len(path) > 64
+        or np.linalg.norm(path[1][0] - b) >= lag
+    ):
+        passed.append(path[:2])
+        path.pop(0)
+    return passed
+
+
+def _beneath(a, b, n, dx):
+    """List the cells around the stretch swept between two lip poses."""
+    ends = np.array(
+        [lip[0] + side * lip[1] for lip in (a, b) for side in (-_HALF_LIP_M, _HALF_LIP_M)]
+    )
+    lo = np.floor(ends[:, :2].min(axis=0) / dx + n / 2).astype(int).clip(0, n - 1)
+    hi = np.floor(ends[:, :2].max(axis=0) / dx + n / 2).astype(int).clip(0, n - 1)
+    return (np.arange(lo[0], hi[0] + 1)[:, None] * n + np.arange(lo[1], hi[1] + 1)).ravel()
+
+
+def _crossings(path, points, raised=(), reach=np.inf):
+    """Find the lowest lip height over each point and when, by the cutter's own edge rules.
+
+    Before the newest stretch, add the soil raised since and skip crossings out of reach.
+    """
+    floor, when = np.full((2, len(points)), np.inf)
+    for i, ((a, p, *_), (b, q, *_)) in enumerate(zip(path[:-1], path[1:], strict=True)):
+        start = (points - a[:2]) @ [p[1], -p[0]]
+        end = (points - b[:2]) @ [q[1], -q[0]]
+        swept = np.flatnonzero((start > _TIE_M) != (end > _TIE_M))
+        t = (start[swept] / (start[swept] - end[swept])).clip(0, 1)[:, None]
+        centre, across = a + t * (b - a), p + t * (q - p)
+        norm = np.maximum((across[:, :2] ** 2).sum(axis=1), 1e-8)
+        offset = ((points[swept] - centre[:, :2]) * across[:, :2]).sum(axis=1) / norm
+        height = np.maximum(-2, centre[:, 2] + offset * across[:, 2])
+        under = (offset >= -_HALF_LIP_M - _TIE_M) & (offset < _HALF_LIP_M - _TIE_M)
+        if i < len(raised):
+            height += np.maximum(0, raised[i][swept])
+            under &= np.linalg.norm(centre - path[-2][0], axis=1) < reach
+        swept = swept[under]
+        floor[swept] = np.minimum(floor[swept], height[under])
+        when[swept] = np.minimum(when[swept], i + t[under, 0])
+    return floor.reshape(-1, _SAMPLES), when.reshape(-1, _SAMPLES)
+
+
+def _standing_cuts(w, lips=None):
+    """Yield whether soil the lip crossed was standing high enough to supply each frame's pickup.
+
+    A recording keeps cell means, but the bucket cuts 16 samples in each cell. Rebuild them from
+    the lip path and the recorded pickup. Soil moved by anything else shifts a cell's samples
+    together. Only samples in the newest stretch get the full height allowance. Pickup can lag, so
+    an earlier crossing still supplies soil that stood there then, while the lip keeps moving
+    forward and started the frame within a cell of it. After that, hold every sample it crossed to
+    its height there, so a pickup recorded too small leaves nothing standing.
+    A cell with more pickup than its samples or its depth of soil could supply explains nothing
+    later. Rebuilt samples are not exact, so a few grams a frame may stay unexplained, up to a
+    total for the whole recording. Recordings without pickup columns yield nothing.
+    """
+    if w._cut_offsets is None:
+        return
+    n, dx = len(w.height), w._dx
+    k = np.arange(_SAMPLES)
+    lattice = (np.column_stack((k, k % 4 * 4 + 3 - k // 4)) - (_SAMPLES - 1) / 2) * dx / _SAMPLES
+    height = np.zeros(n * n) if w.job is None else w.job.bed(dx).ravel().astype(float)
+    compaction, mean, moved = np.zeros((3, n * n))
+    samples = np.zeros((n * n, _SAMPLES))
+    doubtful = np.zeros(n * n, bool)
+    unexplained = 0.0
+
+    def level(cells):
+        top, old = height[cells, None], mean[cells, None]
+        scale = np.divide(top + 2, old + 2, out=np.ones_like(top), where=top < old)
+        return top + (samples[cells] - old) * scale
+
+    def points(cells):
+        centres = (np.column_stack(np.divmod(cells, n)) + 0.5 - n / 2) * dx
+        return (centres[:, None] + lattice).reshape(-1, 2)
+
+    def arrived(end, cells):
+        under, before = end[2:]
+        at = np.searchsorted(under, cells).clip(max=len(under) - 1)
+        return np.where(under[at] == cells, moved[cells] - before[at], 0).repeat(_SAMPLES)
+
+    path, picked = [], False
+    for frame, lip in enumerate(_lips(w) if lips is None else lips):
+        for start, end in _follow(path, lip, dx, picked):
+            cells, before = end[2:]
+            floor, _ = _crossings((start, end), points(cells))
+            local = level(cells)
+            limit = floor + (moved[cells] - before)[:, None]
+            high = local > limit + _ABOVE_SOIL_M
+            held = high.any(axis=1)
+            samples[cells[held]] = np.where(high, limit, local)[held]
+            mean[cells[held]] = height[cells[held]]
+        under = _beneath(path[-2] if len(path) > 1 else lip, lip, n, dx)
+        path[-1] = *lip, under, moved[under]
+        change = slice(*w._cut_offsets[frame : frame + 2])
+        cells = w._cut_cells[change]
+        supplied, picked = True, len(cells) > 0
+        if picked:
+            local = level(cells)
+            above = height[cells] + 2
+            strain = np.divide(compaction[cells], above, out=np.zeros_like(above), where=above > 0)
+            unit = w.soil.density * dx**2 * (1 + strain) / _SAMPLES
+            cut = w._cut_kg[change] / unit
+            raised = [arrived(end, cells) for end in path[1:-1]]
+            floor, when = _crossings(path, points(cells), raised, dx)
+            newest, _ = _crossings(path[-2:], points(cells))
+            depth = np.maximum(0, local - floor)
+            reach = np.maximum(
+                depth + np.minimum(depth, _ABOVE_SOIL_M), local - newest + _ABOVE_SOIL_M
+            )
+            within = np.minimum(reach.sum(axis=1), above * _SAMPLES)
+            stray = (np.maximum(0, cut - within) * unit).sum()
+            if stray <= _STRAY_KG and unexplained + stray <= _STRAY_TOTAL_KG:
+                unexplained += stray
+            else:
+                doubtful[cells] |= cut > within
+            supplied = not doubtful[cells].any()
+            order = np.argsort(when, axis=1, kind="stable")
+            depth = np.take_along_axis(depth, order, axis=1)
+            taken = np.clip(cut[:, None] - (depth.cumsum(axis=1) - depth), 0, depth)
+            left = np.take_along_axis(local, order, axis=1) - taken
+            np.put_along_axis(local, order, left, axis=1)
+            samples[cells], mean[cells] = local, height[cells] - taken.mean(axis=1)
+            moved[cells] += cut / _SAMPLES
+        change = slice(*w._offsets[frame : frame + 2])
+        cells = w._cells[change]
+        moved[cells] += w._values[change, 0] - height[cells]
+        height[cells], compaction[cells] = w._values[change].T
+        yield supplied
+
+
+def _supplied(cuts, frame):
+    return next((supplied for i, supplied in cuts if i == frame), False)
+
+
+def _cut_faults(source, cut, tip_z, cuts, frame):
+    """Name what is wrong with a frame's cut.
+
+    Spill that landed at once may explain a loss that cannot be seen, but only where soil the lip
+    crossed could supply the pickup.
+    """
+    surface, seen, hidden = source
+    above = tip_z > surface + _ABOVE_SOIL_M
+    short = seen + 1e-5 < 0.9 * cut
+    supplied = not (above or short) or _supplied(cuts, frame)
+    if above and not supplied:
+        yield f"Cut above soil at frame {frame}"
+    if short and (not supplied or seen + hidden + 1e-5 < 0.9 * cut):
+        yield f"Cut away from bucket at frame {frame}"
 
 
 def _pass(w, number, failures):
@@ -88,6 +313,7 @@ def _pass(w, number, failures):
     before = w.earthwork()
     tip = w.data.site("bucket_tip").xpos
     entry = None
+    cuts = enumerate(_standing_cuts(w))
     steel = {
         name: dict(
             nearest_m=0.0,
@@ -102,13 +328,10 @@ def _pass(w, number, failures):
         previous = tip.copy()
         cut = w._frames[w.index + 1, -12] - w.inventory[0]
         if cut > 1e-8:
-            surface, removed = _cut_source(w, previous)
+            source = _cut_source(w, previous)
         w.step()
         if cut > 1e-8:
-            if min(tip[2], previous[2]) > surface + 0.01:
-                failures.append(f"Cut above soil at frame {w.index}")
-            if removed + 1e-5 < 0.9 * cut:
-                failures.append(f"Cut away from bucket at frame {w.index}")
+            failures.extend(_cut_faults(source, cut, min(tip[2], previous[2]), cuts, w.index))
         travel = tip - previous
         axis = w.data.body("bucket").xmat.reshape(3, 3) @ [0.134, 0, 0.124]
         if entry is None and w.inventory[0] > before["cut_kg"]:
@@ -469,23 +692,21 @@ def _events(w, failures):
     events = []
     unsupported = 0
     peaks = np.zeros(2)
+    cuts = enumerate(_standing_cuts(w))
     tip = w.data.site("bucket_tip").xpos
     for i in range(len(w.commands) + 1):
         if i:
             prev = tip.copy()
             cut, _, spill, dump = w._frames[i, -12:-8] - w.inventory
             if cut > 1e-8:
-                h, loss = _cut_source(w, prev)
+                source = _cut_source(w, prev)
             prior_air = w.airborne
             w.index = i
             w._restore(i - 1)
             mj.mj_fwdPosition(w.model, w.data)
             land = prior_air + spill + dump - w.airborne
             if cut > 1e-8:
-                if loss + 1e-5 < 0.9 * cut:
-                    failures.append(f"Cut away from bucket at frame {i}")
-                if min(tip[2], prev[2]) > h + 0.01:
-                    failures.append(f"Cut above soil at frame {i}")
+                failures.extend(_cut_faults(source, cut, min(tip[2], prev[2]), cuts, i))
             for name in (*_RUNNERS, "bucket_shell", "bucket_cheek_1", "bucket_cheek_2"):
                 nearest, depth, _ = _overlap(w, name)
                 if name in _RUNNERS:
@@ -609,27 +830,55 @@ def _measurements(w, failures):
             failures.append(f"Recorded {key} below observed samples")
 
 
+def _rounding(w, device, a, b, mean):
+    """Bound how far a sound pose step can be from the average velocity of its physics steps.
+
+    The solver adds velocity times the timestep to a position once per physics step, and only the
+    sum is rounded. A turn also depends on the order of its parts, by at most a quarter of the
+    square of the angle swept. Between readings it may be a little faster than any of them.
+    """
+    nq = w.model.nq
+    eps = np.finfo(float if device == "cpu" else np.float32).eps
+    size = np.maximum(np.abs(a[:nq]), np.abs(b[:nq])).clip(1)
+    limit = np.empty(w.model.nv)
+    limit[:3], limit[6:] = size[:3], size[7:]
+    limit *= 0.5 * eps * w.hz / FPS
+    rates = np.linalg.norm([a[nq + 3 : nq + 6], b[nq + 3 : nq + 6], mean[3:6]], axis=1)
+    swept = (rates.max() + _SPIN_RAD_S) / FPS
+    limit[3:6] = 4 * eps * w.hz / FPS + swept**2 / 4
+    return limit
+
+
+def _motion(w, device, failures):
+    """Compare every pose step with the velocities, at the frame ends if there is no average."""
+    nq, nv = w.model.nq, w.model.nv
+    displacement = np.empty(nv)
+    drift = np.zeros(nv)
+    for frame, (a, b) in enumerate(zip(w._frames[:-1], w._frames[1:], strict=True), 1):
+        mj.mj_differentiatePos(w.model, displacement, 1.0, a[:nq], b[:nq])
+        error = displacement - (a[nq : nq + nv] + b[nq : nq + nv]) / (2 * FPS)
+        wrong = np.max(np.abs(error)) > 0.01
+        if w._mean_velocity is not None:
+            mean = w._mean_velocity[frame]
+            error = displacement - mean / FPS
+            wrong |= np.any(np.abs(error) > _rounding(w, device, a, b, mean))
+        drift += error
+        if wrong or np.max(np.abs(drift)) > 0.05:
+            failures.append(f"Pose disagrees with velocity at frame {frame}")
+            break
+
+
 def verify(path, *, lane=0):
     """Use recorded states and mesh geometry. Contact kernels are never called during replay."""
     w = Dig(replay=path, lane=lane)
     if w.job is None and not np.array_equal(w.commands, schedule()[0]):
         raise ValueError("Verification requires the current two-pass schedule")
     failures = []
-    nq, nv = w.model.nq, w.model.nv
-    displacement = np.empty(nv)
-    drift = np.zeros(nv)
-    for frame, (a, b) in enumerate(zip(w._frames[:-1], w._frames[1:], strict=True), 1):
-        mj.mj_differentiatePos(w.model, displacement, 1.0, a[:nq], b[:nq])
-        predicted = (a[nq : nq + nv] + b[nq : nq + nv]) / (2 * FPS)
-        error = displacement - predicted
-        drift += error
-        if np.max(np.abs(error)) > 0.01 or np.max(np.abs(drift)) > 0.05:
-            failures.append(f"Pose disagrees with velocity at frame {frame}")
-            break
     with Path(path).open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     with np.load(path, allow_pickle=False) as archive:
         device, versions, revision, source = read_provenance(archive, required=w._slots is not None)
+    _motion(w, device, failures)
     if w._slots is not None:
         _measurements(w, failures)
         _terrain_events(w, failures)

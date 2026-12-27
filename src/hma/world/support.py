@@ -8,17 +8,34 @@ import numpy as np
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TUMBLER, full_inertia
 from hma.world.balance import locked_mass
 from hma.world.excavator import POSES, Excavator, inspector_xml
+from hma.world.faults import MachineFault
 
 
 def _vector(values):
     return " ".join(map(str, values))
 
 
+def add_soles(base):
+    for side, sign in (("left", 1), ("right", -1)):
+        ET.SubElement(
+            base,
+            "geom",
+            name=f"{side}_sole",
+            type="box",
+            pos=f"0 {sign * GAUGE / 2} .05",
+            size=f"{TUMBLER} {SHOE_WIDTH / 2} .05",
+            contype="1",
+            conaffinity="1",
+            group="3",
+            rgba="0 0 0 0",
+        )
+
+
 def support_model(*, side_reach: bool = False) -> mj.MjModel:
     root, files = inspector_xml()
     rig = Excavator(source=(root, files))
     if side_reach and not rig.pose(np.radians((90, *POSES["Reach"][1:]))):
-        raise RuntimeError("Insufficient clearance at side reach")
+        raise MachineFault("Insufficient clearance at side reach")
     solid = locked_mass(rig.model, rig.data)
     world = root.find("worldbody")
     world.remove(world.find("geom[@name='datum']"))
@@ -45,19 +62,7 @@ def support_model(*, side_reach: bool = False) -> mj.MjModel:
             )
         body.extend(part.findall("geom"))
         body.extend(part.findall("site"))
-    for side, sign in (("left", 1), ("right", -1)):
-        ET.SubElement(
-            base,
-            "geom",
-            name=f"{side}_sole",
-            type="box",
-            pos=f"0 {sign * GAUGE / 2} .05",
-            size=f"{TUMBLER} {SHOE_WIDTH / 2} .05",
-            contype="1",
-            conaffinity="1",
-            group="3",
-            rgba="0 0 0 0",
-        )
+    add_soles(base)
     ET.SubElement(ET.SubElement(root, "keyframe"), "key")
     return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"), assets=files)
 

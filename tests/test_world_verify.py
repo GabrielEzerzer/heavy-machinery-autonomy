@@ -8,11 +8,14 @@ from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 
+import mujoco as mj
 import numpy as np
 import pytest
+import warp as wp
 
 import hma.world.verify as checks
-from hma.world.articulation import sync
+from hma.world.articulation import articulated_model, sync
+from hma.world.cutting import Cutting
 from hma.world.dig import FPS, Dig, schedule
 from hma.world.drive import RADIUS
 from hma.world.material import SOILS
@@ -28,6 +31,7 @@ _NQ = 21
 _ROLLERS = [(11 + i, 10 + i, 1 / RADIUS) for i in range(10)]
 _ARRAYS = {
     "frames": "_frames",
+    "mean_velocity": "_mean_velocity",
     "oil": "_oil",
     "offsets": "_offsets",
     "cells": "_cells",
@@ -50,6 +54,12 @@ def recording(tmp_path_factory):
     with np.load(path, allow_pickle=False) as archive:
         data = dict(archive)
     return SimpleNamespace(path=path, data=data, live=live.earthwork(), result=verify(path))
+
+
+@pytest.fixture
+def exact(monkeypatch):
+    """Refuse even a gram the checker cannot explain."""
+    monkeypatch.setattr(checks, "_STRAY_KG", 0.0)
 
 
 @pytest.fixture(scope="module")
@@ -138,6 +148,13 @@ def test_command_line_exits_on_failed_checks_and_invalid_input(
         assert stop.value.code == 1
 
 
+def _found(check, *args):
+    failures = []
+    check(*args, failures)
+    return failures
+
+
+
 def _kind(failure):
     return re.sub(r" at frame \d+$", "", failure)
 
@@ -150,7 +167,8 @@ def _ramp(n):
     return np.sin(np.pi * np.linspace(0, 1, n)) ** 2
 
 
-def _move(frames, dofs, start, rate, metres):
+def _move(data, dofs, start, rate, metres):
+    frames = data["frames"]
     shape = np.r_[0, np.cumsum((rate[1:] + rate[:-1]) / (2 * FPS))]
     gain = metres / shape.max()
     end = start + len(rate)
@@ -158,10 +176,11 @@ def _move(frames, dofs, start, rate, metres):
         frames[start:end, q] += gain * scale * shape
         frames[end:, q] += gain * scale * shape[-1]
         frames[start:end, _NQ + v] += gain * scale * rate
+        data["mean_velocity"][start:end, v] += gain * scale * np.diff(shape, prepend=0) * FPS
 
 
-def _travel(frames, start, rate, metres):
-    _move(frames, [(0, 0, 1), *_ROLLERS], start, rate, metres)
+def _travel(data, start, rate, metres):
+    _move(data, [(0, 0, 1), *_ROLLERS], start, rate, metres)
 
 
 def _edit(data, frame, cell, kg, until=None):
@@ -243,6 +262,11 @@ def _pose_step(data):
 
 
 def _pose_drift(data):
+    data["mean_velocity"][_AT["Stow"] + 16 : _AT["Stow"] + 96, 6] += 1e-4
+
+
+def _frame_end_drift(data):
+    del data["mean_velocity"]
     data["frames"][_AT["Stow"] + 16 : _AT["Stow"] + 96, _NQ + 6] += 0.064
 
 
@@ -274,11 +298,11 @@ def _rehandled(data):
 
 
 def _crept(data):
-    _move(data["frames"], [(1, 1, 1)], _AT["Stow"], _bump(97), 0.08)
+    _move(data, [(1, 1, 1)], _AT["Stow"], _bump(97), 0.08)
 
 
 def _slipping(data):
-    _move(data["frames"], _ROLLERS, _AT["Drive"], _ramp(len(data["frames"]) - _AT["Drive"]), -0.4)
+    _move(data, _ROLLERS, _AT["Drive"], _ramp(len(data["frames"]) - _AT["Drive"]), -0.4)
 
 
 def _drive_drift(data):
@@ -288,7 +312,7 @@ def _drive_drift(data):
 
 
 def _late(data):
-    _travel(data["frames"], _AT["Brake"] - 96, _bump(193), -0.35)
+    _travel(data, _AT["Brake"] - 96, _bump(193), -0.35)
 
 
 def _rolling(data):
@@ -296,12 +320,13 @@ def _rolling(data):
 
 
 def _short(data):
-    _travel(data["frames"], _AT["Brake"], _ramp(len(data["frames"]) - _AT["Brake"]), -0.25)
+    _travel(data, _AT["Brake"], _ramp(len(data["frames"]) - _AT["Brake"]), -0.25)
 
 
 _WHOLE_RUN = {
     _pose_step: "Pose disagrees with velocity",
     _pose_drift: "Pose disagrees with velocity",
+    _frame_end_drift: "Pose disagrees with velocity",
     _settled: "Settled loads differ from machine weight by more than 1%",
     _unsupported: "Missing track support after settling",
     _rehandled: "Unexpected cutting during Return 1",
@@ -328,8 +353,63 @@ def test_each_whole_run_check_rejects_only_its_damage(
     assert {_kind(f) for f in verify(path)["failures"]} == {reason}
 
 
+def test_speed_that_reads_high_at_every_frame_end_is_not_a_fault(recording, tmp_path):
+    data = deepcopy(recording.data)
+    data["frames"][1:, _NQ + 9] += 0.004
+    path = tmp_path / "ripple.npz"
+    np.savez(path, **data)
+    assert verify(path)["failures"] == []
+
+
+@pytest.fixture(scope="module", params=["cpu", "cuda:0"])
+def long_dig(request):
+    """Integrate 400 s whose speed peaks at every frame end, at the precision of the device."""
+    precision = float if request.param == "cpu" else np.float32
+    model = articulated_model(tracks=True)
+    t = np.arange(1, 400 * 256 + 1) / 256
+    v = np.zeros((len(t), model.nv))
+    v[:, 0], v[:, 10:] = 0.01, 0.01 / RADIUS
+    for dof, period in ((2, 7), (3, 11), (4, 13), (5, 17), (6, 19), (7, 23), (8, 29), (9, 31)):
+        v[:, dof] = (0.02 if dof < 6 else 0.3) * np.sin(2 * np.pi * t / period)
+    v *= 1 + 0.08 * np.cos(2 * np.pi * FPS * t)[:, None]
+    v = v.astype(precision).astype(float)
+    q = np.tile(model.key_qpos[0].astype(precision).astype(float), (len(t) + 1, 1))
+    for i, speed in enumerate(v):
+        q[i + 1] = q[i]
+        mj.mj_integratePos(model, q[i + 1], speed, 1 / 256)
+        q[i + 1] = q[i + 1].astype(precision)
+    speeds = np.vstack((np.zeros(model.nv), v[7::8]))
+    mean = np.vstack((np.zeros(model.nv), v.reshape(-1, 8, model.nv).mean(axis=1)))
+    frames = np.hstack((q[::8], speeds))
+    return request.param, SimpleNamespace(model=model, hz=256, _frames=frames, _mean_velocity=mean)
+
+
+def _motion(device, w, **changes):
+    return _found(checks._motion, SimpleNamespace(**{**vars(w), **changes}), device)
+
+
+def test_sound_long_dig_passes_only_with_the_average_velocity(long_dig):
+    assert _motion(*long_dig) == []
+    (failure,) = _motion(*long_dig, _mean_velocity=None)
+    assert _kind(failure) == "Pose disagrees with velocity"
+
+
+@pytest.mark.parametrize("start", [0, 6400, 12640])
+@pytest.mark.parametrize("dof", [0, 4, 8, 12])
+def test_slow_false_drift_fails_anywhere_in_a_long_dig(long_dig, start, dof):
+    device, w = long_dig
+    frames = w._frames.copy()
+    turn = np.zeros(w.model.nv)
+    for i in range(start, len(frames)):
+        turn[dof] = 3e-4 * min(i - start, 160) / FPS
+        mj.mj_integratePos(w.model, frames[i, :_NQ], turn, 1)
+    assert _motion(device, w, _frames=frames) == [
+        f"Pose disagrees with velocity at frame {start + 1}"
+    ]
+
+
 def _hover(world, data):
-    _move(data["frames"], [(2, 2, 1)], _AT["Cut 1"], _bump(89), 0.3)
+    _move(data, [(2, 2, 1)], _AT["Cut 1"], _bump(89), 0.3)
 
 
 def _cut_away(world, data):
@@ -340,18 +420,26 @@ def _cut_away(world, data):
     _edit(data, frame, _SIDE, -0.2 * loss.sum())
 
 
+def _claimed_spill(world, data):
+    """Claim a cut beside the lip that fell straight back, so the bed never changed."""
+    frame = _AT["Cut 1"] + 32
+    tip = _at(world, data, frame - 1).data.site("bucket_tip").xpos.copy()
+    data["frames"][frame:, [-12, -10]] += 200
+    _extra_cut(data, frame, _cell(tip[:2] + [0, 0.6]), 200)
+
+
 def _backward(world, data):
-    _move(data["frames"], [(9, 8, 1)], _AT["Cut 1"] + 32, _bump(13), -0.06)
+    _move(data, [(9, 8, 1)], _AT["Cut 1"] + 32, _bump(13), -0.06)
 
 
 def _sideways(world, data):
     f = data["frames"]
     entry = int(np.argmax(f[:, -12] > f[_AT["Enter 1"], -12]))
-    _move(f, [(7, 6, 1)], entry - 8, _bump(33), 0.02)
+    _move(data, [(7, 6, 1)], entry - 8, _bump(33), 0.02)
 
 
 def _sunk(world, data):
-    _move(data["frames"], [(2, 2, 1)], _AT["Curl 1"], _bump(41), -0.12)
+    _move(data, [(2, 2, 1)], _AT["Curl 1"], _bump(41), -0.12)
 
 
 def _heavy(world, data):
@@ -415,6 +503,7 @@ def _still_flying(world, data):
 _PASS = [
     (_hover, _SAND, {"Cut above soil"}),
     (_cut_away, _SAND, {"Cut away from bucket"}),
+    (_claimed_spill, _SAND, {"Cut away from bucket"}),
     (_backward, _SAND, {"Backward draw"}),
     (_sideways, _SAND, {"Pass 1 missing or misaligned entry"}),
     (_sunk, _SAND, {"Pass 1 underside exceeds 50 mm"}),
@@ -439,8 +528,7 @@ _PASS = [
 def test_each_pass_check_rejects_only_its_damage(world, recording, damage, soil, expected):
     data = deepcopy(recording.data)
     damage(world, data)
-    failures = []
-    _pass(_load(world, data, soil), 1, failures)
+    failures = _found(_pass, _load(world, data, soil), 1)
     assert {_kind(f) for f in failures} == expected
 
 
@@ -453,8 +541,7 @@ def test_packet_above_bed_cannot_vanish(recording):
     world._packets[start:end, 2][affected] += 0.4
     last = start + np.flatnonzero(affected)[-1]
     arrival = np.searchsorted(world._packet_offsets, last, side="right")
-    failures = []
-    checks._terrain_events(world, failures)
+    failures = _found(checks._terrain_events, world)
     assert failures == [f"Packet disappeared above ground at frame {arrival}"]
 
 
@@ -464,8 +551,7 @@ def test_remote_mass_transfer_cannot_cancel_by_next_tick(recording, world):
     _edit(data, 40, _SIDE, 1, until=41)
     _edit(data, 40, 39999, -1, until=41)
     w = _load(world, data)
-    failures = []
-    checks._terrain_events(w, failures)
+    failures = _found(checks._terrain_events, w)
     assert failures == ["Unexplained terrain change at frame 40"]
 
 
@@ -482,8 +568,7 @@ def test_missing_deposit_is_detected_before_next_update_restores_column(recordin
     data["cells"] = np.delete(data["cells"], drop)
     data["values"] = np.delete(data["values"], drop, axis=0)
     data["offsets"][frame + 1 :] -= 1
-    failures = []
-    checks._terrain_events(_load(world, data), failures)
+    failures = _found(checks._terrain_events, _load(world, data))
     assert failures == [f"Unbalanced local soil transfer at frame {i}" for i in (frame, frame + 1)]
 
 
@@ -495,8 +580,7 @@ def test_pile_must_form_near_landing(recording, world):
         order = np.argsort(cells[a:b])
         cells[a:b] = cells[a:b][order]
         data["values"][a:b] = data["values"][a:b][order]
-    failures = []
-    checks._terrain_events(_load(world, data), failures)
+    failures = _found(checks._terrain_events, _load(world, data))
     assert [_kind(f) for f in failures] == ["Landing away from deposit"]
 
 
@@ -516,8 +600,7 @@ def test_summary_cannot_undercut_recorded_samples(world, recording, monkeypatch,
     monkeypatch.setitem(w.summary, key, 0)
     if key == "shaft_j":
         monkeypatch.setitem(w.summary, "residual_j", 0.0)
-    errors = []
-    checks._measurements(w, errors)
+    errors = _found(checks._measurements, w)
     assert errors == [f"Recorded {key} below observed samples"]
 
 
@@ -566,6 +649,7 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
         _offsets=np.array([0, 0, len(cells)]),
         _cells=cells,
         _values=values,
+        _frames=np.zeros((2, 12)),
         _packet_offsets=np.array([0, 1, 1]),
         _slots=np.array([1]),
         _packets=np.array([[0.025, 0.025, 0.002, 1.0]]),
@@ -580,6 +664,245 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
     assert errors == ([] if valid else ["Landing away from deposit at frame 1"])
     if valid and pickup:
         tip = np.array([0.025, 0.025 + dx * cut_offset, 0])
-        assert checks._cut_source(w, tip) == pytest.approx((0, pickup))
+        assert checks._cut_source(w, tip) == pytest.approx((0, pickup, 0))
         w._cut_cells += 80
         assert checks._cut_source(w, tip)[1] == 0
+
+
+def _shaved_wall(dx=0.025, passes=((0.0078, -0.15), (0.0, -0.02))):
+    """Cut a trench whose edge splits a row of cells, then shave the part still standing."""
+    n, hz = 48, 256
+    tool = Cutting(1, dx, 1 / hz, "cpu")
+    tool.record_cuts(True)
+    height = wp.zeros((1, n, n), dtype=float, device="cpu")
+    compaction = wp.zeros_like(height)
+    pose = wp.zeros((1, 2), dtype=wp.transform, device="cpu")
+    velocity = wp.zeros((1, 2), dtype=wp.spatial_vector, device="cpu")
+    wrench = wp.zeros_like(velocity)
+    pitch = np.radians(215)
+    pose.numpy()[0, 1, 3:] = [0, np.sin(pitch / 2), 0, np.cos(pitch / 2)]
+    ends, steps = [], []
+
+    def place(x, y, z, speed=0):
+        pose.numpy()[0, 1, :3] = [x - 1.23 * np.sin(pitch), y, z - 1.23 * np.cos(pitch)]
+        velocity.numpy()[0, 1, 3] = speed
+        tool.apply(height, compaction, pose, velocity, wrench)
+
+    def keep(x, y, z):
+        ends.append((np.array([x, y, z]), np.array([0.0, 1.0, 0.0])))
+        cut = tool.take_cuts()[0].reshape(-1, round(20 / dx))[:n, :n].ravel()
+        steps.append((height.numpy()[0].ravel().copy(), cut))
+
+    for y, z in passes:
+        for level in (0.3, z):
+            place(0.25, y, level)
+            keep(0.25, y, level)
+        for frame in range(12):
+            for step in range(1, 9):
+                x = 0.25 - (8 * frame + step) / hz
+                place(x, y, z, -1)
+            keep(x, y, z)
+        place(x, y, 0.3)
+        keep(x, y, 0.3)
+    cuts = [np.flatnonzero(cut) for _, cut in steps]
+    w = SimpleNamespace(
+        job=None,
+        soil=_SAND,
+        _dx=dx,
+        height=np.zeros((n, n)),
+        _offsets=np.arange(len(steps) + 1) * n * n,
+        _cells=np.tile(np.arange(n * n), len(steps)),
+        _values=np.concatenate([np.column_stack((h, 0 * h)) for h, _ in steps]),
+        _cut_offsets=np.r_[0, np.cumsum([len(c) for c in cuts])],
+        _cut_cells=np.concatenate(cuts),
+        _cut_kg=np.concatenate([cut[c] for (_, cut), c in zip(steps, cuts, strict=True)]),
+    )
+    shaved = [i for i in range(len(steps) // 2, len(steps)) if len(cuts[i])]
+    means = [steps[i - 1][0][cuts[i]].max() for i in shaved]
+    return w, ends, shaved, means
+
+
+def _samples(cell, n, dx):
+    k = np.arange(16)
+    offset = np.column_stack((k, k % 4 * 4 + 3 - k // 4)) - 7.5
+    return (np.array(divmod(cell, n)) + 0.5 - n / 2) * dx + offset * dx / 16
+
+
+@pytest.mark.usefixtures("exact")
+def test_cut_above_cell_mean_needs_standing_soil_under_the_lip():
+    w, ends, shaved, means = _shaved_wall()
+    assert len(shaved) > 5 and max(means) < -0.02 - 0.05
+    assert all(checks._standing_cuts(w, ends))
+
+    def supplied(offset):
+        lips = [(e + offset, s) if i in shaved else (e, s) for i, (e, s) in enumerate(ends)]
+        result = list(checks._standing_cuts(w, lips))
+        return [result[i] for i in shaved]
+
+    assert not any(supplied([0, 0, 0.05]))
+    assert not any(supplied([0, 0.0078, 0]))
+    first, last = w._cut_offsets[[shaved[0], shaved[-1] + 1]]
+    edge, kg = w._cut_cells[first:last].copy(), w._cut_kg.copy()
+    claims = []
+    for i in shaved[1:]:
+        start, end = w._cut_offsets[i : i + 2]
+        w._cut_cells[start] = w._cut_cells[start - 1]
+        w._cut_kg[start:end] = 0
+        w._cut_kg[start] = 0.001 * _SAND.density * w._dx**2
+        lips = [*ends[:i], (ends[i][0] + [0, 0, 0.2], ends[i][1])]
+        claims.append(list(checks._standing_cuts(w, lips))[-1])
+        w._cut_cells[first:last], w._cut_kg[:] = edge, kg
+    assert not any(claims)
+    w._cut_kg[first:last] *= 2
+    assert not any(supplied([0, 0, 0]))
+    w._cut_cells[first:last] = edge + 8
+    w._cut_kg[:] = kg
+    w._cut_kg[:first][np.isin(w._cut_cells[:first], edge + 8)] *= 0.5
+    w._cut_kg[first:last] = 0.003 * _SAND.density * w._dx**2 / 16
+    assert not any(supplied([0, 0, -0.07]))
+    w._cut_offsets = None
+    assert not checks._supplied(enumerate(checks._standing_cuts(w, ends)), shaved[0])
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+@pytest.mark.parametrize("short", [1e-3, 2e-5])
+@pytest.mark.usefixtures("exact")
+def test_standing_soil_just_past_the_lip_supplies_nothing(dx, short):
+    edge, pitch, half = -4 * dx * round(0.1 / dx), dx / 16, 0.425
+    passes = ((edge + pitch + half, -0.15), (edge + pitch / 2 + short + half, -0.05))
+    w, ends, shaved, _ = _shaved_wall(dx, passes)
+    assert not shaved
+    n, crossed = len(w.height), 0
+    for frame in range(len(ends) // 2 + 2, len(ends) - 1):
+        for x in range(n):
+            cell = x * n + round(edge / dx) + n // 2
+            _, when = checks._crossings(ends[frame - 1 : frame + 1], _samples(cell, n, dx))
+            if not np.isfinite(when).any():
+                continue
+            crossed += 1
+            assert np.isfinite(when).sum() < 16
+            at = w._cut_offsets[frame]
+            claim = SimpleNamespace(**vars(w))
+            claim._cut_offsets = w._cut_offsets + (np.arange(len(w._cut_offsets)) > frame)
+            claim._cut_cells = np.insert(w._cut_cells, at, cell)
+            claim._cut_kg = np.insert(w._cut_kg, at, 0.003 * _SAND.density * dx**2)
+            assert not list(checks._standing_cuts(claim, ends))[frame]
+    assert crossed
+
+
+def _continued(w, ends, frame, later):
+    """Keep the first frames, then add (lip, heights by cell, pickup by cell) for each later one."""
+    a, b = w._offsets[frame], w._cut_offsets[frame]
+    ground = [h for _, h, _ in later]
+    picked = [kg for *_, kg in later]
+    flat = [z for h in ground for z in h.values()]
+    g = SimpleNamespace(**vars(w))
+    g._offsets = np.r_[w._offsets[: frame + 1], a + np.cumsum([len(h) for h in ground])]
+    g._cells = np.r_[w._cells[:a], np.array([c for h in ground for c in h], int)]
+    g._values = np.vstack([w._values[:a], np.column_stack((flat, np.zeros(len(flat))))])
+    g._cut_offsets = np.r_[w._cut_offsets[: frame + 1], b + np.cumsum([len(k) for k in picked])]
+    g._cut_cells = np.r_[w._cut_cells[:b], np.array([c for k in picked for c in k], int)]
+    g._cut_kg = np.r_[w._cut_kg[:b], [kg for k in picked for kg in k.values()]]
+    return list(checks._standing_cuts(g, [*ends[:frame], *(lip for lip, *_ in later)]))[-1]
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+@pytest.mark.usefixtures("exact")
+def test_soil_that_arrives_after_the_lip_adds_no_credit(dx):
+    w, ends, shaved, _ = _shaved_wall(dx)
+    for frame in shaved[:-1]:
+        cell = w._cut_cells[w._cut_offsets[frame]]
+        ground = w._values[w._offsets[frame] + cell, 0] + 0.02
+        tip, across = ends[frame]
+        lips = [(tip + [-0.1 * dx * k, 0, 0.4 * dx * k], across) for k in (1, 2)]
+        claim = {cell: 0.001 * _SAND.density * dx**2}
+        later = [(lips[0], {cell: ground}, {}), (lips[1], {cell: ground - 0.001}, claim)]
+        assert not _continued(w, ends, frame + 1, later)
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+@pytest.mark.parametrize("step", [(0, 0, 0), (0, 0, 0.5), (0, 0, 4), (0.01, 0, 0.5)])
+@pytest.mark.usefixtures("exact")
+def test_lip_that_stops_moving_forward_drops_its_claim(dx, step):
+    w, ends, shaved, _ = _shaved_wall(dx)
+    for frame in shaved[:-1]:
+        picked = slice(*w._cut_offsets[frame : frame + 2])
+        claim = dict(zip(w._cut_cells[picked], w._cut_kg[picked], strict=True))
+        tip, across = ends[frame]
+        on = (tip + [-0.01 * dx, 0, 0], across)
+        within_a_cell = np.linalg.norm(tip - ends[frame - 1][0]) < dx
+        moving = _continued(w, ends, frame, [(ends[frame], {}, {}), (on, {}, claim)])
+        assert moving == within_a_cell
+        off = (tip + dx * np.array(step), across)
+        for wait in (0, 1, 100):
+            later = [(ends[frame], {}, {}), *[(off, {}, {})] * wait, (off, {}, claim)]
+            assert not _continued(w, ends, frame, later)
+
+
+@pytest.mark.parametrize(("grams", "forgiven"), [(0, 100), (0.1, 100), (48, 20), (52, 0)])
+def test_cuts_above_the_soil_are_forgiven_only_a_little_a_frame_and_in_total(grams, forgiven):
+    n, dx, frames = 40, 0.1, 100
+    across = np.array([0.0, 1.0, 0.0])
+    lips = [(np.array([0.5 * np.sin(i / 5), 0.0, 0.3]), across) for i in range(frames)]
+    cells = np.arange(14, 26) * n + 20
+    w = SimpleNamespace(
+        job=None,
+        soil=_SAND,
+        _dx=dx,
+        height=np.zeros((n, n)),
+        _offsets=np.zeros(frames + 1, int),
+        _cells=np.zeros(0, int),
+        _values=np.zeros((0, 2)),
+        _cut_offsets=np.arange(frames + 1) * len(cells),
+        _cut_cells=np.tile(cells, frames),
+        _cut_kg=np.full(frames * len(cells), grams / 1000 / len(cells)),
+    )
+    assert list(checks._standing_cuts(w, lips)) == [True] * forgiven + [False] * (frames - forgiven)
+
+
+@pytest.mark.parametrize(
+    ("ahead", "aside", "account", "credited"),
+    [
+        (0, 0.5, -10, True),
+        (0, -0.5, -10, True),
+        (0, 0.5, -9, False),
+        (0, 0, -10, False),
+        (0.5, 0.5, -10, False),
+        (-0.5, -0.5, -10, False),
+    ],
+)
+def test_spill_that_lands_at_once_hides_a_cut_only_where_it_fell(
+    recording, world, ahead, aside, account, credited
+):
+    data = deepcopy(recording.data)
+    frame, kg = _AT["Cut 1"] + 32, 0.5
+    w = _at(world, data, frame - 1)
+    tip = w.data.site("bucket_tip").xpos.copy()
+    before = checks._cut_source(w, tip)[1]
+    data["frames"][frame:, [-12, account]] += kg
+    _extra_cut(data, frame, _cell(tip[:2] + [ahead, aside]), kg)
+    w = _at(world, data, frame - 1)
+    _, seen, hidden = checks._cut_source(w, tip)
+    assert seen < before + 0.9 * kg
+    assert seen + hidden == pytest.approx(before + kg if credited else seen, abs=1e-6)
+
+
+@pytest.mark.parametrize(("soil", "kg"), [(0.0, 0.016), (0.0, 1e-6), (2**-20, 1.0)])
+@pytest.mark.usefixtures("exact")
+def test_bed_floor_supplies_no_more_than_the_soil_on_it(soil, kg):
+    n, cell = 40, 820
+    w = SimpleNamespace(
+        job=None,
+        soil=_SAND,
+        _dx=0.1,
+        height=np.zeros((n, n)),
+        _offsets=np.arange(4),
+        _cells=np.full(3, cell),
+        _values=np.array([[soil - 2, 0.01], [soil - 2, 0.01], [-2, 0.009]]),
+        _cut_offsets=np.array([0, 0, 0, 1]),
+        _cut_cells=np.array([cell]),
+        _cut_kg=np.array([kg]),
+    )
+    for z in (0.0, -2.0):
+        ends = [(np.array([x, 0.0, z]), np.array([0.0, 1.0, 0.0])) for x in (0.15, 0.1, 0.0)]
+        assert list(checks._standing_cuts(w, ends)) == [True, True, False]

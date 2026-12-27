@@ -1,6 +1,5 @@
 """Prescribed bucket motion and a free wrist exchanging momentum with a point load."""
 
-import os
 
 import numpy as np
 import pytest
@@ -8,11 +7,6 @@ import pytest
 from hma.world.balance import PAYLOAD_CENTRE
 
 wp = pytest.importorskip("warp")
-
-
-@pytest.fixture(params=["cpu", "cuda:0"] if os.environ.get("HMA_TEST_CUDA") == "1" else ["cpu"])
-def device(request):
-    return request.param
 
 
 @pytest.fixture(params=[256, 512])

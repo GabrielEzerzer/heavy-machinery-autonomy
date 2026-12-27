@@ -81,6 +81,6 @@ def test_restore_and_compare_refuse_other_physics_before_opening_world(tmp_path,
     output = tmp_path / "attempt"
     with pytest.raises(ValueError, match="Incompatible checkpoint"):
         pilot.train(output, tmp_path, 1, 1, resume=block, physics_device="cuda:0")
-    with pytest.raises(ValueError, match="completed fresh run"):
+    with pytest.raises(ValueError, match="completed run"):
         pilot.compare(output, tmp_path, 0, 1, physics_device="cuda:0")
     assert not output.exists()

@@ -1,4 +1,3 @@
-import os
 import re
 from types import SimpleNamespace
 
@@ -13,11 +12,12 @@ import warp as wp
 from hma.world import monitor, pumps, worlds
 from hma.world.articulation import articulated_model
 from hma.world.clearance import CLEARANCE_BIT
+from hma.world.faults import Failure, MachineFault, UnconfirmedLimit
 from hma.world.gpu_hydraulic import Sample
 from hma.world.material import SAND
 from hma.world.scenario import Scenario
 from hma.world.sensors import vector
-from hma.world.terrain import Terrain
+from hma.world.terrain import SOIL, Terrain
 from hma.world.trials import Trials, read_inputs
 
 READY = np.r_[Scenario(0).commands()[0, :4], 0, 0]
@@ -51,6 +51,7 @@ class Batch:
         self.monitor.audit.stored.fill_(np.nan)
         self.force = wp.zeros((count, model.nv), dtype=float, device="cpu")
         self.sent, self.resets, self.error = [], [], None
+        self.running, self.waits = None, []
 
     def reset(self, mask):
         self.resets.append(np.flatnonzero(mask).tolist())
@@ -67,12 +68,14 @@ class Batch:
         t, d, totals = self.terrain, self.d, self.monitor.totals.numpy()
         self.report = np.zeros(self.count, REPORT)
         self.report["fault"] = d.overflow.numpy() | t.screen.guard.numpy() | t.invalid.numpy()
+        self.report["fault"] |= t.tool._flight.error.numpy()
         self.report["q"], self.report["v"] = d.qpos.numpy(), d.qvel.numpy()
         self.report["peak"] = t.screen.peak.numpy()
         for name in ("sin_half_tilt_sq", "longest"):
             self.report[name] = totals[name]
 
-    def advance(self, commands):
+    def launch(self, commands, soil=()):
+        """Move the soil and the machines now, as a device may before the host looks again."""
         if self.error is not None:
             raise self.error
         self.sent.append(commands.copy())
@@ -88,8 +91,20 @@ class Batch:
         for _ in commands:
             wp.launch(monitor._observe, self.count, inputs, device="cpu")
             self.monitor.audit.observe(self.samples, d.overflow)
+        shown = getattr(self, "report", None)
         self._gather()
+        kept = {name: getattr(t if name in SOIL[:2] else t.tool, name) for name in soil}
+        kept = {name: array.numpy().copy() for name, array in kept.items()}
+        self.report, self.running = shown, (self.report, kept)
+
+    def collect(self):
+        self.report, self.soil = self.running
+        self.running = None
         return self.report
+
+    def wait(self):
+        self.waits.append(self.running is not None)
+        self.running = None
 
 
 @pytest.fixture
@@ -132,6 +147,18 @@ def _same_archive(a, b):
         assert x.files == y.files
         for name in x.files:
             np.testing.assert_array_equal(x[name], y[name])
+
+
+def test_failure_cause_survives_rewording(build):
+    env = build(2)
+    for error, machine in [(MachineFault("limit"), True), (RuntimeError("limit"), False)]:
+        env.reset({1: JOBS[1]})
+        assert env.contact_peaks(0) == (0, 0)
+        assert env.soil_properties is SAND and env.contact_peaks(1) == (0, 0)
+        reason = env._worlds[1].fail(error)
+        assert isinstance(reason, Failure) and reason.machine is machine
+        assert reason.kind is type(error)
+        assert reason == "limit"
 
 
 def test_a_world_is_unchanged_by_neighbours_that_fault_finish_and_restart(build, tmp_path):
@@ -179,9 +206,14 @@ def test_a_world_is_unchanged_by_neighbours_that_fault_finish_and_restart(build,
     "damage, reason",
     [
         ("clearance", "machine clearance"),
+        ("combined", "machine clearance"),
+        ("bad_pose", "Outside the soil bed"),
+        ("solver", "invalid state"),
         ("guard", r"soil contact on arm in worlds \[1\]"),
         ("invalid", r"Outside the soil bed.* in worlds \[1\]"),
         ("mass", r"soil mass balance in worlds \[1\]"),
+        ("packet", "World 1: soil packet overflow"),
+        ("outside", "World 1: soil outside bed"),
         ("tilt", "tilt exceeded"),
         ("quaternion", "unit quaternion"),
     ],
@@ -193,12 +225,22 @@ def test_a_fault_ends_one_attempt_and_an_idle_fault_ends_none(build, damage, rea
     def harm(i):
         if damage == "clearance":
             batch.d.overflow.numpy()[i] = CLEARANCE_BIT
+        elif damage == "combined":
+            batch.d.overflow.numpy()[i] = CLEARANCE_BIT | (1 << 30)
+        elif damage == "bad_pose":
+            ground.invalid.numpy()[i] = True
+            batch.d.overflow.numpy()[i] = 1 << 30
+        elif damage == "solver":
+            batch.d.overflow.numpy()[i] = 1 << 30
         elif damage == "guard":
             ground.screen.guard.numpy()[i] = 1
         elif damage == "invalid":
             ground.invalid.numpy()[i] = True
         elif damage == "mass":
             ground.height.numpy()[i, 10:20, 10:20] += 0.0625
+        elif damage in ("packet", "outside"):
+            env._worlds[i]._terrain.device = SimpleNamespace(is_cuda=True)
+            ground.tool._flight.error.numpy()[i] = 2 if damage == "packet" else 3
         elif damage == "tilt":
             batch.monitor.totals.numpy()["sin_half_tilt_sq"][i] = 0.5
         else:
@@ -209,6 +251,9 @@ def test_a_fault_ends_one_attempt_and_an_idle_fault_ends_none(build, damage, rea
     harm(1)
     packets, faults = env.step(_targets(2, 1))
     assert list(packets) == [0] and list(faults) == [1] and re.search(reason, faults[1])
+    limits = {"clearance", "guard", "invalid", "outside", "tilt"}
+    assert faults[1].machine == (damage in limits)
+    assert (faults[1].kind is UnconfirmedLimit) == (damage in {"combined", "bad_pose"})
     assert env.active.tolist() == [True, False]
     with pytest.raises(RuntimeError, match="No valid rollout"):
         env.finish(1)
@@ -279,6 +324,124 @@ def test_a_shared_error_ends_every_attempt(build, error):
     assert env._batch.resets[-1] == [0, 1]
 
 
+def _drive(env, ahead, arrays=False):
+    """Faults, a stop, a finish and restarts. Ahead sends each decision before reading the last."""
+    env.reset({0: JOBS[0], 1: JOBS[1], 2: JOBS[2]})
+    log, sent, waiting = [], False, None
+    for t in range(12):
+        if not sent:
+            env.send(_targets(3, t))
+        if waiting is not None:
+            log.append(waiting())
+        faults = env.receive()
+        if t == 3:
+            env._batch.d.overflow.numpy()[0] = CLEARANCE_BIT
+        if t == 8:
+            env._batch.d.qpos.numpy()[1, 3] = 2
+        if t == 5:
+            env.stop(2, reason="enough")
+        row = env.finish(1) if t == 10 and env.active[1] else None
+        state = [a.tobytes() for a in env.state()]
+        log.append((t, faults, env.active.tolist(), env.tick.tolist(), state, row))
+        fresh = t in (6, 9)
+
+        def read():
+            if arrays:
+                live, rows = env.readings()
+                packets = [{k: v[j] for k, v in rows.items()} for j in range(len(live))]
+                return {i: _signals(p).tobytes() for i, p in zip(live, packets, strict=True)}
+            return {i: _signals(p).tobytes() for i, p in env.packets().items()}
+
+        sent, waiting = ahead and not fresh and t < 11, None
+        if sent:
+            env.send(_targets(3, t + 1))
+            waiting = read
+        else:
+            log.append(read())
+        if fresh:
+            idle = np.flatnonzero(~env.active).tolist()
+            packets = env.reset({i: JOBS[i] for i in idle})
+            log.append({i: _signals(p).tobytes() for i, p in packets.items()})
+    actions = [np.array(w._actions).tobytes() for w in env._worlds]
+    return log, actions, [w._attempt for w in env._worlds], env._batch.resets
+
+
+def test_sending_ahead_changes_no_packet_fault_stop_or_reset(build):
+    plain, ahead = _drive(build(3), False), _drive(build(3), True)
+    assert sum(bool(row[1]) for row in plain[0] if isinstance(row, tuple)) == 2
+    assert repr(plain) == repr(ahead) == repr(_drive(build(3), True, arrays=True))
+
+
+def test_a_decision_in_flight_refuses_everything_that_would_read_past_it(build, tmp_path):
+    env = build(2)
+    for early in (env.receive, env.packets):
+        with pytest.raises(RuntimeError, match="first"):
+            early()
+    env.reset({0: JOBS[0], 1: JOBS[1]})
+    env.send(_targets(2, 0))
+    for call in (
+        env.state,
+        lambda: env.send(_targets(2, 1)),
+        lambda: env.stop(0),
+        lambda: env.finish(0),
+        lambda: env.reset({0: JOBS[0]}),
+        lambda: env.save_inputs(0, tmp_path / "early.npz"),
+    ):
+        with pytest.raises(RuntimeError, match="in flight"):
+            call()
+    assert env.receive() == {} and env.tick.tolist() == [1, 1]
+    env.send(_targets(2, 1))
+    with pytest.raises(RuntimeError, match="Read the packets"):
+        env.receive()
+    assert list(env.packets()) == [0, 1] and env.receive() == {}
+    assert list(env.packets()) == [0, 1] and env.tick.tolist() == [2, 2]
+    env.send(_targets(2, 2))
+    env.close()
+    assert not env.active.any()
+    assert list(env.reset({1: JOBS[1]})) == [1] and env._batch.resets[-1] == [0, 1]
+    env.send(_targets(2, 1))
+    env._batch.running = None
+    with pytest.raises(TypeError):
+        env.close()
+    assert not env.active.any()
+    env.close()
+    assert list(env.reset({0: JOBS[0]})) == [0]
+
+
+def test_step_refuses_unread_packets_before_anything_moves(build):
+    env = build(1)
+    env.reset({0: JOBS[0]})
+    env.send(_targets(1, 0))
+    env.receive()
+    with pytest.raises(RuntimeError, match="Read the packets"):
+        env.step(_targets(1, 1))
+    assert len(env._batch.sent) == 1 and env.tick.tolist() == [1]
+    assert list(env.packets()) == [0]
+    env.step(_targets(1, 1))
+    assert len(env._batch.sent) == 2 and env.tick.tolist() == [2]
+
+
+def _interrupt(*args):
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("unrecorded", [False, True])
+def test_an_error_in_packets_waits_for_the_decision_in_flight(build, monkeypatch, unrecorded):
+    env = build(1)
+    env.reset({0: JOBS[0]})
+    env.send(_targets(1, 0))
+    env.receive()
+    env.send(_targets(1, 1))
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(env, "_observe", _interrupt)
+        if unrecorded:
+            patch.setattr(env._worlds[0], "_failed", _interrupt)
+        env.packets()
+    assert env._batch.waits == [True] and env.active.any() == unrecorded
+    env.close()
+    assert list(env.reset({0: JOBS[0]})) == [0]
+
+
 def _soil(terrain, i):
     arrays = terrain.height, terrain.compaction, terrain.tool.inventory, terrain.tool.particles
     return [a[i : i + 1].numpy().tobytes() for a in arrays]
@@ -288,7 +451,7 @@ def _signals(packet):
     return np.r_[packet["timestamp"], vector(packet)]
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_worlds_match_single_trials_after_restarts_with_soil_cut_and_falling():
     jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 83)]
     plans = [np.concatenate([(r := job.commands())[:235:6], r[235:345:2]]) for job in jobs]
@@ -311,6 +474,8 @@ def test_cuda_worlds_match_single_trials_after_restarts_with_soil_cut_and_fallin
         rows = np.stack([plans[i][min(env.tick[i], last - 1)] for i in range(3)])
         packets, faults = env.step(rows)
         assert list(faults) == ([1] if step == 80 else [])
+        if step == 80:
+            assert not faults[1].machine
         for i, packet in packets.items():
             seen[i].append(_signals(packet))
         if step == 81:
@@ -321,3 +486,48 @@ def test_cuda_worlds_match_single_trials_after_restarts_with_soil_cut_and_fallin
             assert _soil(env.terrain, i) == soil and env.finish(i) == row
             seen[i] = None
     assert seen == [None] * 3
+
+
+def _turns(envs, plans, soil):
+    """Dig with several blocks. The device starts on the next one while the host reads the last."""
+    seen = [[] for _ in envs]
+    for step in range(len(plans[0][0])):
+        for env, plan, log in zip(envs, plans, seen, strict=True):
+            faults = {}
+            if step:
+                faults = env.receive()
+                packets = {i: _signals(p).tobytes() for i, p in env.packets().items()}
+                ground = [env.soil[name].tobytes() for name in soil]
+                log.append((packets, ground, [a.tobytes() for a in env.state()], faults))
+            if step == 70:
+                env.stop(1)
+            if step == 80:
+                assert env.terrain.tool.inventory.numpy()[0, 1] > 1
+                env._batch.d.qpos[:1].assign(np.full((1, 21), np.nan, np.float32))
+            if faults:
+                env.reset({0: Scenario(7, sensor_seed=9)})
+            env.send(np.stack([rows[step] for rows in plan]), soil=soil)
+    for env in envs:
+        env.close()
+    return seen
+
+
+@pytest.mark.cuda
+def test_cuda_blocks_that_take_turns_dig_as_each_does_alone():
+    jobs = [[Scenario(s, sensor_seed=s) for s in pair] for pair in ((7, 19), (83, 19))]
+    plans = [
+        [np.concatenate([(r := job.commands())[:235:6], r[235:345:2]]) for job in pair]
+        for pair in jobs
+    ]
+
+    def fresh(k):
+        env = worlds.Worlds(2, dx=0.1)
+        env.reset(dict(enumerate(jobs[k])))
+        return env
+
+    alone = [_turns([fresh(k)], [plans[k]], SOIL)[0] for k in range(2)]
+    together = _turns([fresh(0), fresh(1)], plans, SOIL)
+    assert [[step for step, row in enumerate(log) if row[3]] for log in alone] == [[80], [80]]
+    for a, b in zip(alone, together, strict=True):
+        for step, (one, other) in enumerate(zip(a, b, strict=True)):
+            assert one == other, step

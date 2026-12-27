@@ -17,7 +17,7 @@ _BIAS = _channels(0.0015, 0.002, 50_000, 0.003, 0.05)
 _NOISE = _channels(0.0005, 0.005, 20_000, 0.002, 0.03)
 _STEP = _channels(0.001, 0.002, 10_000, 0.001, 0.01)
 _SCALE = np.repeat([np.pi, 30, 1, 4, 35e6, 1, 9.81], [4, 2, 4, 2, 12, 3, 3])
-_STATE = "Expected a finite tracked state, unit quaternion and twelve pressures"
+UNREADABLE = "Expected a finite tracked state, unit quaternion and twelve pressures"
 _SIGNALS = ("joint", "track", "velocity", "pressure", "gyro", "specific_force")
 
 
@@ -45,12 +45,22 @@ class Sensors:
         """
         q, v, pressure = (np.asarray(a, dtype=float) for a in (q, v, pressure))
         if q.shape != (21,) or v.shape != (20,) or pressure.shape != (6, 2):
-            raise ValueError(_STATE)
+            raise ValueError(UNREADABLE)
         return observe([self], [tick], q[None], v[None], pressure[None])[0]
 
 
-def observe(sensors, ticks, q, v, pressure):
-    """Read many worlds at once. Each keeps its own clock, errors, delay and generator.
+def readable(q, v, pressure):
+    """Whether each world has a finite state and a unit quaternion."""
+    q, v, pressure = (np.asarray(a, dtype=float) for a in (q, v, pressure))
+    finite = np.logical_and.reduce([np.isfinite(a).all(axis=1) for a in (q, v, pressure)])
+    unit = np.zeros(len(q), bool)
+    unit[finite] = abs((q[finite, 3:7] ** 2).sum(axis=1) - 1) <= 1e-4
+    return unit
+
+
+def measure(sensors, ticks, q, v, pressure):
+    """Read many worlds at once: a row of channels for each and the tick it was measured at.
+    Each keeps its own clock, errors, delay and generator.
     Refuse the whole call before any clock moves if one world is out of step or invalid.
     """
     for sensor, tick in zip(sensors, ticks, strict=True):
@@ -60,22 +70,21 @@ def observe(sensors, ticks, q, v, pressure):
     count = len(sensors)
     q, v, pressure = (np.asarray(a, dtype=float) for a in (q, v, pressure))
     pressure = pressure.reshape(count, 12)
-    finite = all(np.isfinite(a).all() for a in (q, v, pressure))
-    if not finite or (abs((q[:, 3:7] ** 2).sum(axis=1) - 1) > 1e-4).any():
-        raise ValueError(_STATE)
+    if not readable(q, v, pressure).all():
+        raise ValueError(UNREADABLE)
 
-    felt, noise = np.empty((count, 3)), np.zeros((count, _BIAS.size))
-    rotation, bias = np.empty(9), np.zeros_like(noise)
+    speed, noise = v[:, :3].copy(), np.zeros((count, _BIAS.size))
+    previous, rotation, bias = speed.copy(), np.empty((count, 9)), np.zeros_like(noise)
     for i, sensor in enumerate(sensors):
-        force = np.array([0.0, 0.0, 9.81])
         if sensor._previous_velocity is not None:
-            force += (v[i, :3] - sensor._previous_velocity) * FPS
-        sensor._previous_velocity = v[i, :3].copy()
-        mj.mju_quat2Mat(rotation, q[i, 3:7])
-        felt[i] = rotation.reshape(3, 3).T @ force
+            previous[i] = sensor._previous_velocity
+        sensor._previous_velocity = speed[i]
+        mj.mju_quat2Mat(rotation[i], q[i, 3:7])
         if sensor._bias is not None:
             bias[i] = sensor._bias
             sensor._rng.standard_normal(out=noise[i])
+    force = (speed - previous) * FPS + [0.0, 0.0, 9.81]
+    felt = (force[:, None] @ rotation.reshape(count, 3, 3))[:, 0]
     exact = np.concatenate(
         (
             q[:, 7:11],
@@ -91,27 +100,34 @@ def observe(sensors, ticks, q, v, pressure):
     noisy = np.rint((exact + (bias + noise * _NOISE)) / _STEP) * _STEP
     noisy[:, 12:24] = np.maximum(noisy[:, 12:24], 0)
 
-    packets = []
+    samples, source = np.empty_like(exact), np.empty(count, int)
     for i, sensor in enumerate(sensors):
-        source = sensor._tick
+        source[i] = sensor._tick
         sensor._tick += 1
         if sensor._bias is None:
-            sample = exact[i]
+            samples[i] = exact[i]
         elif sensor._pending is None:
-            sample = sensor._pending = noisy[i]
+            samples[i] = sensor._pending = noisy[i]
         else:
-            sample, sensor._pending = sensor._pending, noisy[i]
-            source -= 1
-        sample = sample.copy()
-        packets.append(
-            {
-                "joint": sample[:4],
-                "track": sample[4:6],
-                "velocity": sample[6:12],
-                "pressure": sample[12:24].reshape(6, 2),
-                "gyro": sample[24:27],
-                "specific_force": sample[27:],
-                "timestamp": np.array([source / FPS]),
-            }
-        )
-    return packets
+            samples[i], sensor._pending = sensor._pending, noisy[i]
+            source[i] -= 1
+    return samples, source
+
+
+def signals(samples, source):
+    """The channels by name, for one world or with a row for each."""
+    rows = samples.shape[:-1]
+    return {
+        "joint": samples[..., :4],
+        "track": samples[..., 4:6],
+        "velocity": samples[..., 6:12],
+        "pressure": samples[..., 12:24].reshape(*rows, 6, 2),
+        "gyro": samples[..., 24:27],
+        "specific_force": samples[..., 27:],
+        "timestamp": np.reshape(source / FPS, (*rows, 1)),
+    }
+
+
+def observe(sensors, ticks, q, v, pressure):
+    """The packet of every world, read by measure."""
+    return [signals(*one) for one in zip(*measure(sensors, ticks, q, v, pressure), strict=True)]

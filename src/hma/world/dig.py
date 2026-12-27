@@ -74,6 +74,25 @@ def schedule(*, legacy=False):
     return np.vstack(rows), stages
 
 
+def _starts_ok(starts, count):
+    return (
+        starts.shape == (count + 1,)
+        and starts.dtype == np.int64
+        and starts[0] == starts[1] == 0
+        and (starts[1:] >= starts[:-1]).all()
+    )
+
+
+def _cells_ok(starts, cells, count, dx):
+    return (
+        _starts_ok(starts, count)
+        and cells.ndim == 1
+        and cells.dtype == np.int32
+        and cells.size == starts[-1]
+        and ((cells >= 0) & (cells < round(20 / dx) ** 2)).all()
+    )
+
+
 class Dig:
     scene = "dig"
     frame_dt = 1 / FPS
@@ -85,7 +104,7 @@ class Dig:
         self.summary = {}
         self._slots = None
         self._cut_offsets = self._cut_cells = self._cut_kg = None
-        self._frames = None
+        self._frames = self._mean_velocity = self._velocity_sum = None
         self.batch = None
         self.material = "sand" if material is None else material
         if replay is not None:
@@ -164,6 +183,8 @@ class Dig:
                 self.batch.reset()
             else:
                 self.terrain.reset()
+                if self._velocity_sum is not None:
+                    self._velocity_sum[:] = 0
                 self.circuit = hydraulic.Circuit(self.model, self.data)
                 self.monitor.reset(self.data, self.circuit.sample, self.circuit.power)
             self._sample()
@@ -188,18 +209,10 @@ class Dig:
         if self.index:
             self.loads[:] = terrain.tracks.loads.numpy()[0]
             self.wrench[:] = terrain.wrench.numpy()[0, 1]
-        if (
-            not np.isfinite(self.data.qpos).all()
-            or not np.isfinite(self.data.qvel).all()
-            or not np.isfinite(self.data.ctrl).all()
-            or not np.isfinite(self.inventory).all()
-            or not np.isfinite(packets).all()
-            or not np.isfinite(self.loads).all()
-            or not np.isfinite(self.wrench).all()
-            or not np.isfinite(self.height).all()
-            or not np.isfinite(self.compaction).all()
-            or not np.isfinite(self.oil.reshape(1).view(np.float64)).all()
-            or self.data.time != self.index / FPS
+        d, oil = self.data, self.oil.reshape(1).view(np.float64)
+        states = (d.qpos, d.qvel, d.ctrl, self.inventory, packets, self.loads, self.wrench, oil)
+        if d.time != self.index / FPS or not all(
+            np.isfinite(a).all() for a in (*states, self.height, self.compaction)
         ):
             raise RuntimeError("Invalid excavation dynamics")
 
@@ -240,6 +253,8 @@ class Dig:
             self.circuit.apply(d, self.circuit.request(m, d, row[:4], *row[4:]))
             self.monitor.begin()
             mj.mj_step2(m, d)
+            if self._velocity_sum is not None:
+                self._velocity_sum += d.qvel
             self.circuit.settle(d)
             if not (
                 np.isfinite(d.qpos).all()
@@ -279,20 +294,30 @@ class Dig:
             self._clearance.check(self.data)
             self.terrain.check_end(self.data)
 
-    def record_cuts(self, enabled):
-        if self.batch is None:
-            self.terrain.tool.record_cuts(enabled)
-        else:
-            self.batch.record_cuts(enabled)
+    def record_steps(self, enabled):
+        """Keep what every physics step cuts and the sum of the solver's velocities."""
+        if self.batch is not None:
+            self.batch.record_steps(enabled)
+            return
+        self.terrain.tool.record_cuts(enabled)
+        self._velocity_sum = np.zeros((1, self.model.nv)) if enabled else None
+
+    def take_velocity(self, steps):
+        """Average the velocities of the physics steps since the last call or reset."""
+        if self.batch is not None:
+            return self.batch.take_velocity(steps)
+        mean = self._velocity_sum / steps
+        self._velocity_sum[:] = 0
+        return mean
 
     def record(self, path):
         if self._frames is not None or Path(path).exists():
             raise ValueError("Record a new run to an unused path")
         self.reset()
-        trace = Trace(self.height)
+        trace, velocities = Trace(self.height), []
         d = self.data
         t = self.terrain.tool
-        self.record_cuts(True)
+        self.record_steps(True)
         try:
             while True:
                 trace.append(
@@ -308,12 +333,13 @@ class Dig:
                     *self._air[0],
                     *t.take_cuts(),
                 )
+                velocities.extend(self.take_velocity(self.hz // FPS))
                 if self.finished:
                     break
                 self._advance(1)
             self._show()
         finally:
-            self.record_cuts(False)
+            self.record_steps(False)
         summary = {k: v[0].item() for k, v in self.monitor.read().items()}
         runner, steel = self.terrain.screen.peak.numpy()[0]
         summary.update(runner_nearest_m=float(runner), steel_depth_m=float(steel))
@@ -325,6 +351,7 @@ class Dig:
                 hz=self.hz,
                 model_sha256=self._signature,
                 commands=self.commands,
+                mean_velocity=velocities,
                 **trace.arrays(summary),
                 **provenance(self.device),
             )
@@ -379,6 +406,9 @@ class Dig:
                         raise ValueError("Invalid recorded summary")
                     self.summary = json.loads(summary.item())
                 self._frames, self._oil = a[prefix + "frames"], a[prefix + "oil"]
+                if "mean_velocity" in a:
+                    mean = a["mean_velocity"]
+                    self._mean_velocity = mean if self.job is None else mean[:, lane]
                 self._offsets, self._cells, self._values = (
                     a[prefix + k] for k in ("offsets", "cells", "values")
                 )
@@ -399,11 +429,7 @@ class Dig:
             or not all(
                 isinstance(a, np.ndarray) for a in (f, offsets, cells, values, packets, starts)
             )
-            or starts.shape != (count + 1,)
-            or starts.dtype != np.int64
-            or starts[0] != 0
-            or starts[1] != 0
-            or np.any(starts[1:] < starts[:-1])
+            or not _starts_ok(starts, count)
             or np.any(np.diff(starts) > 30 * self.hz)
             or packets.shape != (starts[-1], 4)
             or packets.dtype != np.float64
@@ -419,16 +445,7 @@ class Dig:
             or (f[:, -11] > self.soil.capacity + 1e-6).any()
             or np.any(np.diff(f[:, [-12, -10, -9]], axis=0) < -1e-6)
             or not np.allclose(f[:, -12], f[:, -11:-8].sum(axis=1), atol=1e-5)
-            or offsets.shape != (count + 1,)
-            or offsets.dtype != np.int64
-            or offsets[0] != 0
-            or offsets[1] != 0
-            or np.any(offsets[1:] < offsets[:-1])
-            or cells.ndim != 1
-            or cells.dtype != np.int32
-            or offsets[-1] != cells.size
-            or np.any(cells < 0)
-            or np.any(cells >= round(20 / self._dx) ** 2)
+            or not _cells_ok(offsets, cells, count, self._dx)
             or values.shape != (cells.size, 2)
             or values.dtype != np.float32
             or not np.isfinite(values).all()
@@ -436,6 +453,13 @@ class Dig:
             or np.any((values[:, 1] < 0) | (values[:, 1] > 0.201))
         ):
             raise ValueError("Invalid excavation recording")
+        mean = self._mean_velocity
+        if mean is not None and (
+            mean.shape != (count, self.model.nv)
+            or mean.dtype != np.float64
+            or not np.isfinite(mean).all()
+        ):
+            raise ValueError("Invalid mean velocities")
         hydraulic.validate(self._oil, np.zeros((6, 2), bool), hydraulic.RATED, count)
         columns = np.zeros(round(20 / self._dx) ** 2)
         if self.job is not None:
@@ -466,16 +490,7 @@ class Dig:
         offsets, cells, kg = self._cut_offsets, self._cut_cells, self._cut_kg
         if (
             not all(isinstance(a, np.ndarray) for a in (offsets, cells, kg))
-            or offsets.shape != (len(self._frames) + 1,)
-            or offsets.dtype != np.int64
-            or offsets[0] != 0
-            or offsets[1] != 0
-            or np.any(offsets[1:] < offsets[:-1])
-            or cells.ndim != 1
-            or cells.dtype != np.int32
-            or cells.size != offsets[-1]
-            or np.any(cells < 0)
-            or np.any(cells >= round(20 / self._dx) ** 2)
+            or not _cells_ok(offsets, cells, len(self._frames), self._dx)
             or kg.shape != cells.shape
             or kg.dtype != np.float64
             or not np.isfinite(kg).all()

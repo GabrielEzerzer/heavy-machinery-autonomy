@@ -6,9 +6,10 @@ import mujoco as mj
 import numpy as np
 
 from hma.machine import kinematics
-from hma.machine.collision import link_pieces
+from hma.machine.collision import boom_pieces
 from hma.machine.model import ASSETS
 from hma.world.bucket import bucket
+from hma.world.faults import MachineFault
 from hma.world.foundation import foundation
 from hma.world.linkage import linkage, sync_linkage
 from hma.world.physics import scene_xml
@@ -37,7 +38,7 @@ def _clearance_shapes(asset, base, upper, boom):
         size="1.665 1.25 .925",
         **hidden,
     )
-    for name, points in link_pieces("boom").items():
+    for name, points in boom_pieces().items():
         ET.SubElement(asset, "mesh", name=name, vertex=" ".join(map(str, points.ravel())))
         ET.SubElement(boom, "geom", type="mesh", mesh=name, **hidden)
 
@@ -140,7 +141,7 @@ class Excavator:
 
     def reset(self):
         if not self.pose(np.radians(POSES["Ready"])):
-            raise RuntimeError("Insufficient clearance at reset")
+            raise MachineFault("Insufficient clearance at reset")
 
     def _place(self, q):
         self.data.qpos[:] = q

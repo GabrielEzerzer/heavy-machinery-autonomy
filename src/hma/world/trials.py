@@ -16,6 +16,7 @@ from hma.world.articulation import articulated_model, sync
 from hma.world.cycle import _signature
 from hma.world.dig import FPS, Dig
 from hma.world.drive import SPEED
+from hma.world.faults import MachineFault
 from hma.world.material import SOILS
 from hma.world.monitor import Audit, support
 from hma.world.recording import Trace, provenance, read_provenance
@@ -76,6 +77,8 @@ def _has_trace(data, count, steps, declared):
         raise ValueError("Unexpected trial state channels")
     if data["signals"].shape != (steps + 1, count, 31):
         raise ValueError("Invalid trial signals")
+    if "mean_velocity" in data and data["mean_velocity"].shape[:2] != (steps + 1, count):
+        raise ValueError("Invalid mean velocities")
     return True
 
 
@@ -197,9 +200,9 @@ def read_inputs(path):
 
 def _check(reading):
     if (reading["peak_tilt_rad"] > np.radians(20)).any():
-        raise RuntimeError("Base tilt exceeded 20 degrees")
+        raise MachineFault("Base tilt exceeded 20 degrees")
     if (reading["longest_unsupported_s"] >= 0.1).any():
-        raise RuntimeError("Both tracks unsupported for 100 ms")
+        raise MachineFault("Both tracks unsupported for 100 ms")
 
 
 def _check_camera(camera, depth, colour):
@@ -281,12 +284,29 @@ class Trials:
         self._engine.monitor.audit = Audit(self._terrain)
         self._screen = self._terrain.screen
 
+    @property
+    def terrain(self):
+        """Live soil arrays for inspection between decisions."""
+        return self._terrain
+
+    def state(self):
+        """Copies of the current positions and velocities, one row per world."""
+        if self.device == "cpu":
+            return self.data.qpos[None].copy(), self.data.qvel[None].copy()
+        return self._engine.snapshot()[:2]
+
+    def contact_peaks(self, world=0):
+        """Largest runner and steel depths in metres through the last recorded contact sample."""
+        if not self._jobs:
+            return (0.0, 0.0)
+        return tuple(self._peaks[world].tolist())
+
     def close(self, *, reason=None):
         """Stop the batch, optionally recording why the caller stopped before scoring."""
         if self._active and reason is not None:
             self._attempt["reason"] = str(reason)
         self._active = False
-        self._engine.record_cuts(False)
+        self._engine.record_steps(False)
         if self._camera is not None:
             self._camera.close()
             self._camera = None
@@ -316,7 +336,7 @@ class Trials:
     def _begin(self, jobs):
         self.close()
         self._jobs = jobs
-        self._actions, self._issued, self._signals = [], [], []
+        self._actions, self._issued, self._signals, self._velocities = [], [], [], []
         self._results = None
         self._scoring = scoring.rule()
         self._claims = np.zeros(self.count, bool)
@@ -330,7 +350,7 @@ class Trials:
         initial = np.stack([j.bed(self.dx) for j in jobs])
         self._traces = [Trace(h) for h in initial] if record else []
         if record:
-            self._engine.record_cuts(True)
+            self._engine.record_steps(True)
         self._terrain.height.assign(initial)
         oil = self._cpu.circuit.sample if self.device == "cpu" else self._engine.snapshot()[3]
         self._engine.monitor.audit.reset(initial, oil["stored"])
@@ -380,6 +400,7 @@ class Trials:
                 for a in (t.tool.inventory, t.tracks.loads, t.wrench, t.height, t.compaction)
             ]
             soil, cuts = t.tool.packets(), t.tool.take_cuts()
+            self._velocities.append(self._engine.take_velocity(self.hz // FPS))
             for i, trace in enumerate(self._traces):
                 inv, loads, wrench, h, c = (a[i] for a in raw)
                 air, cut = soil[i], cuts[i]
@@ -497,7 +518,7 @@ class Trials:
             for i, trace in enumerate(self._traces):
                 for key, value in trace.arrays(self._results[i]).items():
                     evidence[f"w{i}_{key}"] = value
-            evidence["signals"] = self._signals
+            evidence.update(signals=self._signals, mean_velocity=self._velocities)
         with Path(path).open("xb") as stream:
             np.savez_compressed(
                 stream,

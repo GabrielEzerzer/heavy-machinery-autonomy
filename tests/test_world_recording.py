@@ -1,9 +1,9 @@
 """State evidence for arbitrary drivers and independent checks of individual damaged channels."""
 
 import json
-import os
 from pathlib import Path
 
+import mujoco as mj
 import numpy as np
 import pytest
 
@@ -15,6 +15,7 @@ pytest.importorskip("warp")
 
 from hma.world.qualify import _cases
 from hma.world.trials import Trials, read_inputs
+from test_world_trials import signed
 
 
 @pytest.fixture(scope="module")
@@ -286,7 +287,7 @@ def test_candidate_has_fine_grid_and_both_drivers():
     assert len(_cases("campaign")) == 6
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
+@pytest.mark.cuda
 def test_lane_trace_isolation(tmp_path):
     jobs = [Scenario(2), Scenario(83)]
     env = Trials(2, dx=0.1, device="cuda:0", horizon=240)
@@ -432,27 +433,19 @@ def test_qualification_rejects_shifted_arm(trace, tmp_path, monkeypatch):
 @pytest.mark.parametrize("mismatch", [False, True])
 def test_campaign_checks_every_machine(trace, tmp_path, monkeypatch, mismatch):
     from hma.world import qualify
-    from hma.world.trials import _binding
 
     with np.load(trace) as archive:
         inputs = {
             k: archive[k] for k in archive.files if not k.startswith("w0_") and k != "signals"
         }
-    config = json.loads(inputs["config"].item())
-    del config["input_sha256"]
-    config["trace"] = False
-    signature = _binding(config, inputs["actions"], inputs["claims"])
-    inputs["config"] = json.dumps(dict(config, input_sha256=signature))
-    config["expected_model"] = "0" * 64
-    config["input_sha256"] = _binding(config, inputs["actions"], inputs["claims"])
+    inputs = signed(inputs, trace=False)
+    other = signed(inputs, expected_model="0" * 64)
 
     def measure(path, *args):
         files = {}
         for i in range(6):
             batch = path.with_name(f"{path.stem}-{i}.npz")
-            if mismatch and i == 5:
-                inputs["config"] = json.dumps(config)
-            np.savez(batch, **inputs)
+            np.savez(batch, **(other if mismatch and i == 5 else inputs))
             files[batch.name] = qualify._digest(batch)
         return dict(inputs=files, results=[{}] * 6, failures=[], inspect_wall=False)
 
@@ -527,6 +520,61 @@ def test_missing_or_malformed_summary_field(trace, tmp_path, field, value):
         verify(path)
 
 
+def test_average_velocity_covers_the_steps_since_the_last_reading_or_reset(monkeypatch):
+    world = Dig(device="cpu", dx=0.1)
+    speeds, step = [], mj.mj_step2
+    monkeypatch.setattr(mj, "mj_step2", lambda m, d: (step(m, d), speeds.append(d.qvel.copy())))
+    world.step()
+    assert world._velocity_sum is None
+    world.record_steps(True)
+    for _ in range(2):
+        speeds.clear()
+        world.step()
+        np.testing.assert_allclose(world.take_velocity(8)[0], np.mean(speeds, axis=0), atol=1e-15)
+    assert speeds[-1].any() and not world.take_velocity(8).any()
+    world.step()
+    world.reset()
+    assert not world.take_velocity(8).any()
+
+
+@pytest.mark.cuda
+def test_cuda_average_velocity_restarts_with_its_site_and_moves_nothing():
+    job = Scenario(83)
+    commands = np.repeat(job.commands()[:40, None], 2, axis=1)
+    plain, recorded = (Trials(2, dx=0.1, device="cuda:0") for _ in range(2))
+    plain.reset([job, job])
+    recorded.reset([job, job], record=True)
+    for a in commands:
+        plain.step(a)
+        recorded.step(a)
+    for a, b in zip(plain._engine.snapshot(), recorded._engine.snapshot(), strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert plain._engine._velocity_sum is None
+    recorded._engine.run(np.repeat(commands[-1:], 8, axis=0))
+    recorded._engine.reset(np.array([True, False]))
+    first, second = recorded._engine.take_velocity(8)
+    assert not first.any() and second.any()
+    recorded.close()
+    assert recorded._engine._velocity_sum is None
+
+
+def test_recordings_without_the_average_velocity_keep_the_frame_end_rule(trace, tmp_path):
+    with np.load(trace) as archive:
+        data = dict(archive)
+    path = tmp_path / "recording.npz"
+    slow = data["mean_velocity"].copy()
+    slow[5:, 0, 0] += 1e-4
+    np.savez(path, **dict(data, mean_velocity=slow))
+    assert verify(path)["failures"] == ["Pose disagrees with velocity at frame 5"]
+    for damaged in (slow[:-1], slow[:, :, :-1], slow * np.nan):
+        np.savez(path, **dict(data, mean_velocity=damaged))
+        with pytest.raises(ValueError, match="mean velocities"):
+            verify(path)
+    del data["mean_velocity"]
+    np.savez(path, **data)
+    assert verify(path)["failures"] == []
+
+
 def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_path):
     from hma.world.experiment import _compare_trace, run
 
@@ -543,6 +591,9 @@ def test_same_device_rerun_checks_states_against_accepted_commands(trace, tmp_pa
         assert _compare_trace(path, env) is None
         np.savez(path, **legacy, w0_cut_offsets=damaged["w0_cut_offsets"])
         assert _compare_trace(path, env) == "w0_cut_cells"
+        path = tmp_path / "drifting.npz"
+        np.savez(path, **dict(damaged, mean_velocity=damaged["mean_velocity"] + 1e-9))
+        assert _compare_trace(path, env) == "mean_velocity"
         damaged["w0_frames"][3, 0] += 0.01
         path = tmp_path / "moved.npz"
         np.savez(path, **damaged)

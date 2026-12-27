@@ -1,17 +1,25 @@
 """Packet positions track mass centres. Impacts land in slot order on the post-cut bed.
-Only same-step side spills can draw extra work from the bucket to complete a level fill.
+Side spills can draw the work missing from a level fill from the bucket. Later landings can do so
+only close to the outlet they left, while moving within 90 degrees of the lip's direction, and
+together for a small part of the bucket's kinetic energy per step. The reach and the share are
+assumptions.
 """
 
 import math
 
 import warp as wp
 
+from hma.machine.mass import FRONT
+
 wp.set_module_options({"enable_backward": False})
 
 F = wp.float64
 _G = wp.constant(F(9.81))
 _TIE = 2e-6
+_PUSH = wp.constant(F(0.02 * 0.5 * FRONT["bucket"]))
+_REACH = wp.constant(F(0.015))
 STREAMS = 10
+LANES = 256
 
 
 @wp.struct
@@ -21,6 +29,10 @@ class Launch:
     angular: wp.vec3d
     spill_end: int
     spill_work: F
+    late_work: F
+    cutter: wp.vec3d
+    side: wp.vec3d
+    speed: wp.vec3d
 
 
 @wp.struct
@@ -134,9 +146,8 @@ def contact(
     return dt, 0
 
 
-@wp.kernel
-def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
-    w, k = wp.tid()
+@wp.func
+def _fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k: int):
     mass = state.particles[w, k, 3]
     if mass == F(0.0):
         return
@@ -159,6 +170,24 @@ def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F):
         state.hits[w, index] = k
 
 
+@wp.kernel
+def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, lanes: int):
+    w, lane = wp.tid()
+    if state.live[w] == 0:
+        return
+    for k in range(lane, state.particles.shape[1], lanes):
+        _fly(state, height, dx, dt, w, k)
+
+
+@wp.func
+def _pushed(launch: Launch, lane: int, point: wp.vec3d, velocity: wp.vec3d, cost: F):
+    if lane > 1 or wp.dot(launch.speed, velocity) <= F(0.0):
+        return False
+    release = launch.cutter + F(2 * lane - 1) * launch.side
+    limit = _PUSH * wp.length_sq(launch.speed)
+    return wp.length(point - release) <= _REACH and launch.late_work + cost <= limit
+
+
 @wp.func
 def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie: float):
     taper = wp.max(0.0, radius - wp.length(offset))
@@ -175,6 +204,7 @@ def _deposit(
     compaction: wp.array3d(dtype=float),
     dx: F,
     kg_per_m: F,
+    bed_change: wp.array(dtype=wp.float64),
 ):
     n = height.shape[1]
     x = float(state.particles[w, k, 0] / dx) + 0.5 * float(n - 1)
@@ -240,8 +270,15 @@ def _deposit(
                 if k >= end - 2 and k < end:
                     state.launch[w].spill_work += cost
                 elif cost > F(0.0):
-                    state.error[w] = 4
-                    return
+                    point = wp.vec3d(
+                        state.particles[w, k, 0], state.particles[w, k, 1], state.particles[w, k, 2]
+                    )
+                    speed = state.velocity[w, k]
+                    if not _pushed(state.launch[w], k % STREAMS, point, speed, cost):
+                        state.error[w] = 4
+                        return
+                    state.launch[w].late_work += cost
+                    state.launch[w].spill_work += cost
                 spread = F(0.0)
                 if shortfall < F(0.0):
                     spread = -shortfall / (excess - shortfall)
@@ -255,7 +292,10 @@ def _deposit(
                 if spread < F(1.0) and interior:
                     h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
                     depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
+                before = F(height[w, i, j])
                 height[w, i, j] += float(depth)
+                if bed_change:
+                    bed_change[w] += F(height[w, i, j]) - before
     state.airborne[w] -= mass
     state.live[w] -= 1
     for axis in range(4):
@@ -269,6 +309,7 @@ def land(
     dx: F,
     kg_per_m: F,
     compaction: wp.array3d(dtype=float),
+    bed_change: wp.array(dtype=wp.float64),
 ):
     w = wp.tid()
     count = state.count[w]
@@ -286,7 +327,7 @@ def land(
             j -= 1
         state.hits[w, j] = k
     for i in range(count):
-        _deposit(state, w, state.hits[w, i], height, compaction, dx, kg_per_m)
+        _deposit(state, w, state.hits[w, i], height, compaction, dx, kg_per_m, bed_change)
         if state.error[w] != 0:
             return
     state.launch[w].spill_end = 0

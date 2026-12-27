@@ -6,6 +6,8 @@ from functools import cache
 
 import numpy as np
 
+from hma.world.faults import MachineFault
+
 CLEARANCE_BIT = 1 << 29
 _MARGIN = 0.001
 
@@ -36,7 +38,7 @@ class Clearance:
         radius = np.abs(relative) @ self.extent[..., None]
         separated = np.abs(centre[..., 0]) > self.limit + radius[..., 0]
         if not separated.any(axis=1).all():
-            raise RuntimeError("Insufficient machine clearance. Discard run.")
+            raise MachineFault("Insufficient machine clearance. Discard run.")
 
     def cuda(self):
         import warp as wp

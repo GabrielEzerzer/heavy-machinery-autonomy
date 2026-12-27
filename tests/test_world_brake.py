@@ -1,6 +1,5 @@
 """Separate parked belt roll from base slip under sustained loads on rigid ground."""
 
-import os
 
 import numpy as np
 import pytest
@@ -105,7 +104,7 @@ def test_brakes_saturate_and_clear_independently_on_reversal_and_release():
     np.testing.assert_array_equal(oil.request(m, d, READY, 0, 0)[4:], parked[4])
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 @pytest.mark.parametrize("hz", [256, 512])
 def test_rigid_batch_holds_and_resets_only_the_selected_brake(hz):
     from hma.world.batch import Batch

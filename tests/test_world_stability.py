@@ -2,7 +2,6 @@
 Keep the true ledge and chart discrepancies visible even when the solver matches its supports.
 """
 
-import os
 
 import numpy as np
 import pytest
@@ -91,7 +90,7 @@ def test_maximum_reach_chart_uses_pin_height_and_excludes_hydraulics():
             assert flat == centre
 
 
-@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 @pytest.mark.parametrize("case", [Case("Reach", True), Case("Reach", False, 1.395, 1, 512)])
 def test_cuda_lift_bracket(rig, case):
     cpu = bracket(case, rig=rig)

@@ -25,6 +25,7 @@ CASES = ("cut", "raised", "parked")
 CHECKS = ("hidden", "early", "tilted")
 EARLY_S, TILTED_RAD = 1 / 16, np.radians(0.5)
 CLEAR_M = 0.4
+WAIT_S = 5
 PATCH_MARGIN_M = 0.5
 CHANGED_M, SAME_M = 0.05, 0.02
 FLAG_SIGMAS = 2
@@ -40,11 +41,14 @@ _SIGNALS = ("joint", "track", "velocity", "pressure", "gyro", "specific_force", 
 _CAMERA = ("camera_matrix", "camera_pose")
 
 
-def checkpoints():
-    """Decision counts before entry, after the dump and after swinging back."""
+def checkpoints(waited=0):
+    """Decision counts before entry, after the dump and after swinging back.
+
+    The script starts late by the ticks it waited for the map.
+    """
     _, stages = schedule()
     return {
-        name: len(stages) - stages[::-1].index(stage)
+        name: waited + len(stages) - stages[::-1].index(stage)
         for name, stage in (("before", "Reach 1"), ("away", "Dump 1"), ("after", "Return 1"))
     }
 
@@ -66,11 +70,16 @@ def commands(job, case):
 
 
 def record(directory, job, case, **settings):
-    """Write one trial archive for the evaluator and one observation log for the machine."""
+    """Write one trial archive for the evaluator and one observation log for the machine.
+
+    The arm holds still after the scripted settling until the map has started, for at most WAIT_S.
+    """
     env = Trials(material=job.material, camera=True, depth=True, **settings)
     log = {key: [] for key in (*_SIGNALS, "camera_time_s", "depth_time_s", "exposure")}
     images, pictures = [], {}
     marks = {tick: name for name, tick in checkpoints().items()}
+    onboard, settle = Onboard(), schedule()[1].count("Settle")
+    waited = 0
 
     def keep(packet):
         if not images or packet["depth_time_s"] != log["depth_time_s"][-1]:
@@ -78,14 +87,25 @@ def record(directory, job, case, **settings):
         for key in (*_SIGNALS, "camera_time_s", "depth_time_s"):
             log[key].append(packet[key])
         log["exposure"].append(len(images) - 1)
-        if env.tick in marks:
-            pictures["rgb_" + marks[env.tick]] = packet["rgb"]
+        if env.tick - waited in marks:
+            pictures["rgb_" + marks[env.tick - waited]] = packet["rgb"]
 
     directory.mkdir(parents=True, exist_ok=True)
     try:
         (packet,) = env.reset([job], record=True)
         keep(packet)
-        for action in commands(job, case):
+        onboard.update(packet)
+        rows = commands(job, case)
+        for action in rows[:settle]:
+            (packet,) = env.step([action])
+            keep(packet)
+            onboard.update(packet)
+        while onboard.start_s is None and waited < WAIT_S * FPS:
+            waited += 1
+            (packet,) = env.step([rows[0]])
+            keep(packet)
+            onboard.update(packet)
+        for action in rows[settle:]:
             (packet,) = env.step([action])
             keep(packet)
         env.finish()
@@ -96,10 +116,16 @@ def record(directory, job, case, **settings):
             np.savez_compressed(
                 stream,
                 depth_mm=images,
+                waited=waited,
                 **{key: packet[key] for key in _CAMERA},
                 **{key: np.array(value) for key, value in log.items()},
                 **pictures,
             )
+
+
+def _waited(path):
+    with np.load(path, allow_pickle=False) as data:
+        return int(data["waited"]) if "waited" in data else 0
 
 
 def packets(path, check=None):
@@ -113,7 +139,7 @@ def packets(path, check=None):
         raise ValueError(f"Unknown check {check}")
     with np.load(path, allow_pickle=False) as data:
         log = {key: data[key] for key in data.files if not key.startswith("rgb_")}
-    marks = checkpoints()
+    marks = checkpoints(_waited(path))
     exposures, times = log["exposure"], log["depth_time_s"]
     if check == "hidden":
         exposures, times = exposures.copy(), times.copy()
@@ -139,7 +165,8 @@ def packets(path, check=None):
 def rebuild(path, *, check=None):
     """Return the terrain estimate at each checkpoint using the observation log alone."""
     onboard, memory = Onboard(), Memory()
-    marks = {tick: name for name, tick in checkpoints().items()}
+    waited = _waited(path)
+    marks = {tick: name for name, tick in checkpoints(waited).items()}
     views = {}
     start = perf_counter()
     for tick, packet in enumerate(packets(path, check)):
@@ -152,6 +179,7 @@ def rebuild(path, *, check=None):
             views[marks[tick]] = memory.terrain()
     return views, {
         "map_start_s": onboard.start_s,
+        "waited_s": waited / FPS,
         "refused": dict(onboard.refused),
         "settled_m": memory.lift_m,
         "stacked_columns": memory.stacked(),
@@ -162,14 +190,14 @@ def rebuild(path, *, check=None):
 class Truth:
     """True ground sampled at map columns. Only the evaluator may build one."""
 
-    def __init__(self, path, start_s):
+    def __init__(self, path, start_s, waited=0):
         self._replay = Dig(replay=path)
         self.job = self._replay.job
         self._step(round(start_s * FPS))
         base = self._replay.data.body("base")
         self._turn, self.origin = base.xmat.reshape(3, 3).copy(), base.xpos.copy()
         self.ground, self.base = {}, {}
-        for name, tick in checkpoints().items():
+        for name, tick in checkpoints(waited).items():
             self._step(tick)
             self.ground[name] = self._replay.height.copy()
             shift = self._turn.T @ (base.xpos - self.origin)
@@ -336,7 +364,8 @@ def review(directory, *, check=None):
     views, summary = rebuild(directory / "observations.npz", check=check)
     if len(views) < len(checkpoints()) or summary["map_start_s"] is None:
         raise ValueError("The recording ended early or the machine never stood still")
-    truth = Truth(directory / "trial.npz", summary["map_start_s"])
+    waited = round(summary["waited_s"] * FPS)
+    truth = Truth(directory / "trial.npz", summary["map_start_s"], waited)
     area = truth.patch()
     report = summary | evaluate(truth, views, area) | {"base": truth.base}
     if check is None:

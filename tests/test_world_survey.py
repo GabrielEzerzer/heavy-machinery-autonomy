@@ -4,8 +4,9 @@ import pytest
 from hma.machine.kinematics import SWING_HEIGHT
 from hma.world import survey
 from hma.world.camera import intrinsics, mount
-from hma.world.memory import CELL, CURRENT, DISTURBED, HALF, UNKNOWN, Memory, change
-from hma.world.onboard import Exposure, Onboard, Tool, rays
+from hma.world.dig import FPS
+from hma.world.memory import CELL, CURRENT, DISTURBED, HALF, UNKNOWN, Memory, _by_height, change
+from hma.world.onboard import STILL_TICKS, Exposure, Onboard, Tool, rays
 
 MATRIX, MOUNT = intrinsics(), mount()
 SHAPE = (180, 320)
@@ -264,15 +265,17 @@ def test_scoring_counts_unknown_missed_and_false_change():
 
 
 def test_the_log_alone_repeats_the_estimate(tmp_path, monkeypatch):
-    monkeypatch.setattr(survey, "checkpoints", lambda: {"before": 30, "away": 40, "after": 50})
+    marks = {"before": 27, "away": 37, "after": 47}
+    monkeypatch.setattr(survey, "checkpoints", lambda late=0: {k: late + marks[k] for k in marks})
     rows = [packet(tick) for tick in range(51)]
     log = {key: np.array([row[key] for row in rows]) for key in rows[0]}
     log |= {"velocity": np.zeros(51), "pressure": np.zeros(51), "exposure": np.arange(51)}
     log |= {"camera_time_s": log["depth_time_s"], "camera_matrix": MATRIX, "camera_pose": MOUNT}
     path = tmp_path / "observations.npz"
-    np.savez(path, **log)
+    np.savez(path, waited=3, **log)
     views, summary = survey.rebuild(path)
     again, _ = survey.rebuild(path)
+    assert summary["waited_s"] == 3 / FPS
     assert summary["map_start_s"] is not None and set(views) == {"before", "away", "after"}
     for name in views:
         for key, value in views[name].items():
@@ -281,6 +284,53 @@ def test_the_log_alone_repeats_the_estimate(tmp_path, monkeypatch):
     assert hidden["refused"]["held"] > summary["refused"]["held"]
     with pytest.raises(ValueError, match="Unknown check"):
         survey.rebuild(path, check="other")
+
+
+@pytest.mark.parametrize("quiet", [11, 51])
+def test_the_arm_waits_for_the_map_to_start(tmp_path, monkeypatch, quiet):
+    class Shaking:
+        def __init__(self, **_):
+            self.tick, self.sent = 0, []
+
+        def _packet(self):
+            shake = self.tick % 2 if self.tick <= quiet else 0
+            row = resting | {
+                "timestamp": np.array([self.tick / FPS]),
+                "specific_force": np.array([0, 0, 9.81 + shake]),
+            }
+            extra = {key: np.zeros(1) for key in ("velocity", "pressure", "camera_time_s")}
+            return [row | extra | {"rgb": self.tick}]
+
+        def reset(self, jobs, record):
+            return self._packet()
+
+        def step(self, actions):
+            self.tick += 1
+            self.sent.append(actions[0].copy())
+            return self._packet()
+
+        def finish(self):
+            sent.extend(self.sent)
+
+        def close(self):
+            pass
+
+        def save_inputs(self, path):
+            path.touch()
+
+    sent, resting = [], packet(0)
+    monkeypatch.setattr(survey, "Trials", Shaking)
+    job = survey.Scenario(42)
+    survey.record(tmp_path / "cut", job, "cut")
+    rows = survey.commands(job, "cut")
+    waited = max(0, quiet + STILL_TICKS - FPS)
+    np.testing.assert_array_equal(sent[:FPS], rows[:FPS])
+    assert all((row == rows[0]).all() for row in sent[FPS : FPS + waited])
+    np.testing.assert_array_equal(sent[FPS + waited :], rows[FPS:])
+    with np.load(tmp_path / "cut" / "observations.npz") as data:
+        assert data["waited"] == waited
+        for name, tick in survey.checkpoints().items():
+            assert data["rgb_" + name] == tick + waited
 
 
 @pytest.mark.parametrize("case", survey.CASES)
@@ -295,3 +345,16 @@ def test_cases_share_the_timing_and_only_the_cut_reaches_the_ground(case):
     if case == "raised":
         assert lowest >= survey.CLEAR_M - 1e-6
         np.testing.assert_allclose(rows[:, 0], cut[:, 0], atol=1e-9)
+
+
+def test_points_sort_as_if_by_column_then_height():
+    random = np.random.default_rng(3)
+    column = random.integers(0, 160_000, 4000).repeat(5)
+    z = random.normal(0, 2, 4000).repeat(5)
+    z[1::5] += 1e-13
+    z[3::5] -= 1e-13
+    mixed = random.permutation(len(z))
+    column, z = column[mixed], z[mixed]
+    for scale in (1, 100):
+        expected = np.lexsort((z * scale, column))
+        np.testing.assert_array_equal(_by_height(column, z * scale), expected)

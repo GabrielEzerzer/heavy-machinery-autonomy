@@ -61,10 +61,10 @@ def film(build, monkeypatch):  # noqa: F811
     def start(count, **view):
         env = build(count, camera=True, depth=True, **view)
         batch, tool = env._batch, env.terrain.tool
-        advance, env.spoiled = batch.advance, []
+        launch, env.spoiled = batch.launch, []
 
-        def dig(commands):
-            report = advance(commands)
+        def dig(commands, soil=()):
+            launch(commands, soil=soil)
             turn = np.abs(batch.d.qpos.numpy()[:, 7])
             load = np.stack([101 * turn, 100 * turn, 0 * turn, turn], 1)
             taken = (load - tool.inventory.numpy())[:, 0] / (SAND.density * 0.1**2 * 100)
@@ -73,9 +73,8 @@ def film(build, monkeypatch):  # noqa: F811
             tool.inventory.numpy()[:] = load
             tool.particles.numpy()[:, 0] = np.stack([turn + 4, turn, turn + 1, turn], 1)
             tool.airborne.numpy()[:] = tool.particles.numpy()[:, 0, 3]
-            return report
 
-        batch.advance = dig
+        batch.launch = dig
         return env
 
     return start
@@ -125,6 +124,22 @@ def test_a_world_sees_the_same_alone_and_beside_faults_and_restarts(film, colour
     assert config["camera"] and config["depth"] and config.get("colour", True) == colour
     env.close()
     assert not StandInView.opened
+
+
+def test_images_show_the_soil_from_before_a_decision_sent_early(film):
+    env = film(2, colour=False)
+    jobs = {0: JOBS[0], 1: JOBS[1]}
+    env.reset(jobs)
+    expected = [env.step(_targets(2, t))[0] for t in range(8)]
+    env.reset(jobs)
+    env.send(_targets(2, 0))
+    for t in range(8):
+        assert not env.receive()
+        if t < 7:
+            env.send(_targets(2, t + 1))
+        packets = env.packets()
+        for i in jobs:
+            _same([packets[i]], [expected[t][i]])
 
 
 def test_worlds_on_one_site_differ_only_by_their_own_noise(film):

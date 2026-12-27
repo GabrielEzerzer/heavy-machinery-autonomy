@@ -1,6 +1,5 @@
 """Event checks for a loaded cycle. Compare trajectories only during the first second."""
 
-import os
 from zipfile import ZipFile
 
 import glfw
@@ -92,7 +91,7 @@ def test_timestep(reference, tmp_path):
     _compare(_events(Cycle(device="cpu", hz=512), tmp_path / "fine.npz"), reference[0])
 
 
-@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 @pytest.mark.parametrize("hz", [256, 512])
 def test_device_cycle(reference, hz, tmp_path):
     world = Cycle(device="cuda:0", hz=hz)
@@ -106,9 +105,7 @@ def test_device_cycle(reference, hz, tmp_path):
         "cpu",
         pytest.param(
             "cuda:0",
-            marks=pytest.mark.skipif(
-                os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1"
-            ),
+            marks=pytest.mark.cuda,
         ),
     ],
 )

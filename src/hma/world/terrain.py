@@ -7,6 +7,7 @@ import numpy as np
 import warp as wp
 
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_HEIGHT, TUMBLER
+from hma.world.faults import MachineFault
 from hma.world.material import SAND
 from hma.world.surface import CELL_SIZES
 
@@ -148,11 +149,15 @@ def _clear(
             loads[w, j] = 0.0
 
 
+SOIL = "height", "compaction", "inventory", "airborne"
+
+
 class Terrain:
     def __init__(self, model, count, dx, device, soil=SAND):
         from hma.world.avalanche import Avalanche
         from hma.world.cutting import Cutting
         from hma.world.footprint import Footprint
+        from hma.world.idle import Idle
         from hma.world.monitor import ContactScreen
         from hma.world.payload import Payload
         from hma.world.shell import Shell
@@ -189,6 +194,8 @@ class Terrain:
             self.screen = ContactScreen(self)
             self.payload = Payload(count, dt, self.device)
             self.slopes = Avalanche(count, dx, dt, self.device, soil, self.bounds)
+            self.idle = Idle(self)
+            self.tool.busy = self.shell.bed.busy = self.slopes.busy = self.idle.busy
             if self.device.is_cpu:
                 self._v = wp.empty((1, model.nv), dtype=float)
                 self._f = wp.empty_like(self._v)
@@ -236,18 +243,27 @@ class Terrain:
         args = self.height, self.compaction, self.pose, self.velocity
         self.tracks.apply(*args, velocity, applied)
         self.wrench.zero_()
-        self.tool.apply(*args, self.wrench)
-        self.shell.apply(*args, self.wrench)
+        self.idle.look()
+        self.tool.aim(self.pose, self.velocity)
+        self.slopes.tick()
+        wp.capture_if(self.idle.any, on_true=self._bucket)
+        self.slopes.relax(self.height, self.compaction, self.pose)
+
+    def _bucket(self):
+        """All that the bucket and its soil do in a step. Nothing here changes an idle site."""
+        args = self.height, self.compaction, self.pose, self.velocity, self.wrench
+        self.tool.cut(*args)
+        self.shell.apply(*args)
         wp.launch(_resistance, self.count, [self.wrench, self.resistance], device=self.device)
         self.payload.apply(
             self.pose, self.velocity, self.tool.inventory, self.wrench, flight=self.tool._flight
         )
-        self.slopes.apply(self.height, self.compaction, self.pose, self.shell.points)
+        self.slopes.steel(self.height, self.pose, self.shell.points)
 
     def check(self):
         invalid = np.flatnonzero(self.invalid.numpy())
         if invalid.size:
-            raise RuntimeError(
+            raise MachineFault(
                 f"Outside the soil bed, overturned or grounded in worlds {invalid}. Discard run."
             )
         self.screen.check()

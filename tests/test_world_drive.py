@@ -1,6 +1,5 @@
 """Drive the locked inspection mass on an inclined plane in ground coordinates."""
 
-import os
 import xml.etree.ElementTree as ET
 from functools import cache
 
@@ -239,7 +238,7 @@ def test_step_outcome(side, height):
             assert 0.7 < x < 0.8 and abs(z) < 0.005
 
 
-@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 @pytest.mark.parametrize("side, angle", [(False, 0), (True, 10)])
 @pytest.mark.parametrize("hz", [256, 512])
 def test_device_drive_and_turn(side, angle, hz):
