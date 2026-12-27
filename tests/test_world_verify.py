@@ -420,6 +420,14 @@ def _cut_away(world, data):
     _edit(data, frame, _SIDE, -0.2 * loss.sum())
 
 
+def _claimed_spill(world, data):
+    """Claim a cut beside the lip that fell straight back, so the bed never changed."""
+    frame = _AT["Cut 1"] + 32
+    tip = _at(world, data, frame - 1).data.site("bucket_tip").xpos.copy()
+    data["frames"][frame:, [-12, -10]] += 200
+    _extra_cut(data, frame, _cell(tip[:2] + [0, 0.6]), 200)
+
+
 def _backward(world, data):
     _move(data, [(9, 8, 1)], _AT["Cut 1"] + 32, _bump(13), -0.06)
 
@@ -495,6 +503,7 @@ def _still_flying(world, data):
 _PASS = [
     (_hover, _SAND, {"Cut above soil"}),
     (_cut_away, _SAND, {"Cut away from bucket"}),
+    (_claimed_spill, _SAND, {"Cut away from bucket"}),
     (_backward, _SAND, {"Backward draw"}),
     (_sideways, _SAND, {"Pass 1 missing or misaligned entry"}),
     (_sunk, _SAND, {"Pass 1 underside exceeds 50 mm"}),
@@ -655,7 +664,7 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
     assert errors == ([] if valid else ["Landing away from deposit at frame 1"])
     if valid and pickup:
         tip = np.array([0.025, 0.025 + dx * cut_offset, 0])
-        assert checks._cut_source(w, tip) == pytest.approx((0, pickup))
+        assert checks._cut_source(w, tip) == pytest.approx((0, pickup, 0))
         w._cut_cells += 80
         assert checks._cut_source(w, tip)[1] == 0
 
@@ -863,7 +872,7 @@ def test_cuts_above_the_soil_are_forgiven_only_a_little_a_frame_and_in_total(gra
     ],
 )
 def test_spill_that_lands_at_once_hides_a_cut_only_where_it_fell(
-    recording, world, monkeypatch, ahead, aside, account, credited
+    recording, world, ahead, aside, account, credited
 ):
     data = deepcopy(recording.data)
     frame, kg = _AT["Cut 1"] + 32, 0.5
@@ -873,11 +882,9 @@ def test_spill_that_lands_at_once_hides_a_cut_only_where_it_fell(
     data["frames"][frame:, [-12, account]] += kg
     _extra_cut(data, frame, _cell(tip[:2] + [ahead, aside]), kg)
     w = _at(world, data, frame - 1)
-    found = checks._cut_source(w, tip)[1]
-    monkeypatch.setattr(checks, "_landed_at_once", lambda *_: 0.0)
-    unseen = checks._cut_source(w, tip)[1]
-    assert unseen < before + 0.9 * kg
-    assert found == pytest.approx(before + kg if credited else unseen, abs=1e-6)
+    _, seen, hidden = checks._cut_source(w, tip)
+    assert seen < before + 0.9 * kg
+    assert seen + hidden == pytest.approx(before + kg if credited else seen, abs=1e-6)
 
 
 @pytest.mark.parametrize(("soil", "kg"), [(0.0, 0.016), (0.0, 1e-6), (2**-20, 1.0)])
