@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 from time import monotonic
 
@@ -106,6 +107,8 @@ def train(path, controls, seconds, blocks, seed=17, resume=None, *, physics_devi
                 or resume.name != parent["file"] or digest(resume) != parent["sha256"]):
             raise ValueError("Incompatible checkpoint")
         block, used = old["next"], old["charged_s"]
+        parent = dict(parent, run=os.path.relpath(resume.parent, path),
+                      report=digest(resume.parent / "run.json"))
     if seconds + used > MAX_SECONDS:
         raise ValueError("Campaign wall budget")
     path.mkdir(parents=True)
@@ -163,21 +166,35 @@ def train(path, controls, seconds, blocks, seed=17, resume=None, *, physics_devi
         publish()
 
 
+def origin(run, report):
+    """The folder and report where a run was first started, before any resume."""
+    while (parent := report["parent"]) is not None:
+        run = run / parent.get("run", "missing")
+        file = run / "run.json"
+        if not file.is_file() or digest(file) != parent["report"]:
+            raise ValueError("Missing or changed parent run")
+        old, last = read(file), {k: v for k, v in parent.items() if k not in ("run", "report")}
+        if old["config"] != report["config"] or old["checkpoints"][-1] != last:
+            raise ValueError("Settings changed when the run was resumed")
+        report = old
+    return run, report
+
+
 def compare(path, run, index, seconds, *, physics_device="cpu"):
     start = monotonic()
     torch.set_num_threads(1)
     report = read(run / "run.json")
     if (report["status"] != "complete" or report["config"]["identity"] != identity(physics_device)
-            or report["parent"] is not None or not 0 <= index < len(MATCHED)):
-        raise ValueError("Expected completed fresh run and a fixed development case")
+            or not 0 <= index < len(MATCHED)):
+        raise ValueError("Expected a completed run and a fixed development case")
+    first, started = origin(run, report)
     path.mkdir(parents=True)
     case = MATCHED[index]
     env = Cycle(deadline=start + seconds, physics_device=physics_device)
     try:
-        for label, item in zip(("initial", "candidate"), (
-            report["checkpoints"][0], report["checkpoints"][-1],
-        ), strict=True):
-            checkpoint_path = run / item["file"]
+        for label, folder, item in (("initial", first, started["checkpoints"][0]),
+                                    ("candidate", run, report["checkpoints"][-1])):
+            checkpoint_path = folder / item["file"]
             if digest(checkpoint_path) != item["sha256"]:
                 raise ValueError("Damaged checkpoint")
             model = PPO.load(checkpoint_path, env=env, device="cpu")
