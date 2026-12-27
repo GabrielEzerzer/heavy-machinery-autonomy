@@ -671,3 +671,34 @@ def test_nonfinite_ground_under_lip_is_a_fault(device):
     with pytest.raises(RuntimeError, match="invalid soil"):
         bed.step(0, -0.2, velocity=(-1, 0, 0))
         bed.tool.check()
+
+
+def test_a_cut_the_bucket_keeps_spills_exactly_nothing(device):
+    from hma.world.cutting import _share
+
+    @wp.kernel
+    def share(
+        kg_per_m: wp.float64,
+        cut: wp.array(dtype=wp.float64),
+        kept: wp.array(dtype=wp.float64),
+        room: wp.float64,
+        out: wp.array(dtype=wp.vec3d),
+    ):
+        k = wp.tid()
+        taken, captured, spill = _share(kg_per_m, cut[k], kept[k], room)
+        out[k] = wp.vec3d(taken, captured, spill)
+
+    def run(cut, kept, room):
+        out = wp.empty(len(cut), dtype=wp.vec3d, device=device)
+        cut, kept = (wp.array(a, dtype=wp.float64, device=device) for a in (cut, kept))
+        wp.launch(share, len(cut), [4.0625, cut, kept, room], [out], device=device)
+        return out.numpy().T
+
+    cut = np.random.default_rng(0).uniform(1e-6, 0.1, 10_000)
+    taken, captured, spill = run(cut, cut, 400.0)
+    np.testing.assert_array_equal(captured, taken)
+    np.testing.assert_array_equal(spill, 0)
+    for kept, room in ((cut / 2, 400.0), (cut * 0, 400.0), (cut, 1e-6)):
+        taken, captured, spill = run(cut, kept, room)
+        assert np.all(spill > 0)
+        np.testing.assert_allclose(captured + spill, taken, rtol=1e-12)
