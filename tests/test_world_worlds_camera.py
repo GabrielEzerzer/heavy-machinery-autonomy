@@ -1,7 +1,6 @@
 """Cameras of many worlds. Stand-in views run the real scene and noise but never draw."""
 
 import hashlib
-import os
 
 import numpy as np
 import pytest
@@ -178,7 +177,7 @@ def test_a_camera_needs_something_to_deliver(view):
         Worlds(2, **view)
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1 for OpenGL")
+@pytest.mark.cuda
 @pytest.mark.parametrize("colour", [True, False])
 def test_cuda_worlds_draw_the_images_of_single_trials(colour):
     jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 83)]
