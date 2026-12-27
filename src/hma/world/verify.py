@@ -21,6 +21,11 @@ _TIE_M = 2e-6
 _ABOVE_SOIL_M = 0.01
 _SAMPLES = 16
 _SPIN_RAD_S = 0.01
+_SPILL_POINT = (-0.05, 0.0, 1.07)
+_SPILL_SIDE_M = 0.485
+_SPREAD_M = 0.30
+_STRAY_KG = 0.05
+_STRAY_TOTAL_KG = 1.0
 
 
 def _overlap(w, name):
@@ -62,8 +67,42 @@ def _centres(w, cells):
     return (np.column_stack(np.divmod(cells, len(w.height))) + 0.5) * w._dx - 10
 
 
+def _landed_at_once(w, frame):
+    """Side spill that left the lip and landed within the frame, so no packet records it."""
+    before, after = (
+        w._packets[slice(*w._packet_offsets[i : i + 2]), 3].sum() for i in (frame - 1, frame)
+    )
+    _, _, spill, dump = w._frames[frame, -12:-8] - w._frames[frame - 1, -12:-8]
+    landed = before + spill + dump - after - _impacts(w, frame)[2].sum()
+    return min(spill, max(0.0, landed - dump))
+
+
+def _beside_lip(w, frame, points):
+    """Whether side spill leaving the lip during the frame could have landed on each point."""
+    d = mj.MjData(w.model)
+    paths = []
+    for row in w._frames[frame - 1 : frame + 1]:
+        d.qpos[:] = row[: w.model.nq]
+        mj.mj_fwdKinematics(w.model, d)
+        turn = d.body("bucket").xmat.reshape(3, 3)
+        paths.append((d.body("bucket").xpos + turn @ _SPILL_POINT, turn[:, 1].copy()))
+    (a, p), (b, q) = paths
+    reached = np.zeros(len(points), bool)
+    for side in (-1, 1):
+        start, end = a[:2] + side * _SPILL_SIDE_M * p[:2], b[:2] + side * _SPILL_SIDE_M * q[:2]
+        along = end - start
+        t = ((points - start) @ along / max(along @ along, 1e-12)).clip(0, 1)[:, None]
+        offset = points - start - t * along
+        outward = offset @ (side * (p + q)[:2] / 2)
+        near = np.linalg.norm(offset, axis=1) < max(w._dx, _SPREAD_M)
+        reached |= near & (outward > -max(0.75 * w._dx, 0.06))
+    return reached
+
+
 def _cut_source(w, tip):
+    """Ground height at the cut, the removal seen there and more that landed spill could hide."""
     frame = w.index + 1
+    hint = 0.0
     change = slice(w._offsets[frame], w._offsets[frame + 1])
     cells = w._cells[change]
     mass = w.height.ravel()[cells].astype(float) + w.compaction.ravel()[cells]
@@ -79,13 +118,21 @@ def _cut_source(w, tip):
         sources = local & (gross > 0)
         obscured = sources & (gross > loss)
         if obscured.any() and w._slots is not None:
+            hidden = (gross - loss)[obscured]
             _, end, landed = _impacts(w, frame)
+            covered = np.zeros(len(hidden), bool)
             if len(end):
                 near = _near(end[:, :2], xy[obscured])
                 covered = _near(xy[obscured], end[:, :2])
-                supported += min(landed[near].sum(), (gross - loss)[obscured][covered].sum())
+                supported += min(landed[near].sum(), hidden[covered].sum())
+            direct = _landed_at_once(w, frame)
+            if direct > 1e-8:
+                beside = _beside_lip(w, frame, xy[obscured])
+                left = hidden[covered | beside].sum() - (supported - loss[local].sum())
+                hint = min(direct, hidden[beside].sum(), left)
         supported = min(supported, gross[sources].sum())
-    return w.height.ravel()[ids[sources]].max(initial=-2), supported
+        hint = min(hint, gross[sources].sum() - supported)
+    return w.height.ravel()[ids[sources]].max(initial=-2), supported, hint
 
 
 def _lips(w):
@@ -163,7 +210,8 @@ def _standing_cuts(w, lips=None):
     forward and started the frame within a cell of it. After that, hold every sample it crossed to
     its height there, so a pickup recorded too small leaves nothing standing.
     A cell with more pickup than its samples or its depth of soil could supply explains nothing
-    later. Recordings without pickup columns yield nothing.
+    later. Rebuilt samples are not exact, so a few grams a frame may stay unexplained, up to a
+    total for the whole recording. Recordings without pickup columns yield nothing.
     """
     if w._cut_offsets is None:
         return
@@ -174,6 +222,7 @@ def _standing_cuts(w, lips=None):
     compaction, mean, moved = np.zeros((3, n * n))
     samples = np.zeros((n * n, _SAMPLES))
     doubtful = np.zeros(n * n, bool)
+    unexplained = 0.0
 
     def level(cells):
         top, old = height[cells, None], mean[cells, None]
@@ -209,7 +258,8 @@ def _standing_cuts(w, lips=None):
             local = level(cells)
             above = height[cells] + 2
             strain = np.divide(compaction[cells], above, out=np.zeros_like(above), where=above > 0)
-            cut = w._cut_kg[change] / (w.soil.density * dx**2 * (1 + strain)) * _SAMPLES
+            unit = w.soil.density * dx**2 * (1 + strain) / _SAMPLES
+            cut = w._cut_kg[change] / unit
             raised = [arrived(end, cells) for end in path[1:-1]]
             floor, when = _crossings(path, points(cells), raised, dx)
             newest, _ = _crossings(path[-2:], points(cells))
@@ -218,7 +268,11 @@ def _standing_cuts(w, lips=None):
                 depth + np.minimum(depth, _ABOVE_SOIL_M), local - newest + _ABOVE_SOIL_M
             )
             within = np.minimum(reach.sum(axis=1), above * _SAMPLES)
-            doubtful[cells] |= cut > within
+            stray = (np.maximum(0, cut - within) * unit).sum()
+            if stray <= _STRAY_KG and unexplained + stray <= _STRAY_TOTAL_KG:
+                unexplained += stray
+            else:
+                doubtful[cells] |= cut > within
             supplied = not doubtful[cells].any()
             order = np.argsort(when, axis=1, kind="stable")
             depth = np.take_along_axis(depth, order, axis=1)
@@ -236,6 +290,22 @@ def _standing_cuts(w, lips=None):
 
 def _supplied(cuts, frame):
     return next((supplied for i, supplied in cuts if i == frame), False)
+
+
+def _cut_faults(source, cut, tip_z, cuts, frame):
+    """Name what is wrong with a frame's cut.
+
+    Spill that landed at once may explain a loss that cannot be seen, but only where soil the lip
+    crossed could supply the pickup.
+    """
+    surface, seen, hidden = source
+    above = tip_z > surface + _ABOVE_SOIL_M
+    short = seen + 1e-5 < 0.9 * cut
+    supplied = not (above or short) or _supplied(cuts, frame)
+    if above and not supplied:
+        yield f"Cut above soil at frame {frame}"
+    if short and (not supplied or seen + hidden + 1e-5 < 0.9 * cut):
+        yield f"Cut away from bucket at frame {frame}"
 
 
 def _pass(w, number, failures):
@@ -258,14 +328,10 @@ def _pass(w, number, failures):
         previous = tip.copy()
         cut = w._frames[w.index + 1, -12] - w.inventory[0]
         if cut > 1e-8:
-            surface, removed = _cut_source(w, previous)
+            source = _cut_source(w, previous)
         w.step()
         if cut > 1e-8:
-            above = min(tip[2], previous[2]) > surface + _ABOVE_SOIL_M
-            if above and not _supplied(cuts, w.index):
-                failures.append(f"Cut above soil at frame {w.index}")
-            if removed + 1e-5 < 0.9 * cut:
-                failures.append(f"Cut away from bucket at frame {w.index}")
+            failures.extend(_cut_faults(source, cut, min(tip[2], previous[2]), cuts, w.index))
         travel = tip - previous
         axis = w.data.body("bucket").xmat.reshape(3, 3) @ [0.134, 0, 0.124]
         if entry is None and w.inventory[0] > before["cut_kg"]:
@@ -633,18 +699,14 @@ def _events(w, failures):
             prev = tip.copy()
             cut, _, spill, dump = w._frames[i, -12:-8] - w.inventory
             if cut > 1e-8:
-                h, loss = _cut_source(w, prev)
+                source = _cut_source(w, prev)
             prior_air = w.airborne
             w.index = i
             w._restore(i - 1)
             mj.mj_fwdPosition(w.model, w.data)
             land = prior_air + spill + dump - w.airborne
             if cut > 1e-8:
-                if loss + 1e-5 < 0.9 * cut:
-                    failures.append(f"Cut away from bucket at frame {i}")
-                above = min(tip[2], prev[2]) > h + _ABOVE_SOIL_M
-                if above and not _supplied(cuts, i):
-                    failures.append(f"Cut above soil at frame {i}")
+                failures.extend(_cut_faults(source, cut, min(tip[2], prev[2]), cuts, i))
             for name in (*_RUNNERS, "bucket_shell", "bucket_cheek_1", "bucket_cheek_2"):
                 nearest, depth, _ = _overlap(w, name)
                 if name in _RUNNERS:
