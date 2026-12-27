@@ -135,7 +135,7 @@ A rewrite that should change nothing can pass every comparison on the processor 
 
 One rewrite of the cutting kernel passed the test suite on the processor and gave byte-identical recordings there. On the card, a clay dig on 50 mm cells matched the original until frame 62. There it had 13 packets of loose soil where the original had 7. The extra ones weighed about 1e-20 kg.
 
-The bucket had kept everything it cut, so the spill should have been exactly zero:
+The bucket had kept everything it cut, so the spill should have been exactly zero. The kernel worked it out like this:
 
 ```python
 captured = min(kg_per_m * scoop, room)
@@ -144,7 +144,7 @@ spill = cut * kg_per_m - captured
 
 With `scoop` equal to `cut` and room to spare, both sides are the same product rounded the same way. A compiler may instead fuse the multiplication and the subtraction into one operation that rounds once, at the end. The exact product then meets the rounded one, and their difference is the rounding error. Its size fits what the packets weighed, though the compiled code was not inspected. Moving `kg_per_m` from a kernel argument into a struct was enough to set it off.
 
-Naming the product `kg_per_m * cut` once and using that for the spill and the soil count brought the original dig back. It still depends on the compiler, so [an exact zero remains to be done](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/issues/226).
+The cutting kernel no longer leaves this to the compiler. `_share` in `cutting.py` sets the spill to zero whenever the whole cut entered the bucket and there was room for it. A test checks this on random cuts, on the processor and on the card.
 
 To check a rewrite:
 
