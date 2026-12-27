@@ -237,7 +237,7 @@ def _relax_cell(
 
 
 @wp.kernel
-def _relax_cuda(
+def _relax(
     clock: wp.array(dtype=int),
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
@@ -318,88 +318,7 @@ def _relax_cuda(
 
 
 @wp.kernel
-def _relax_cpu(
-    clock: wp.array(dtype=int),
-    height: wp.array3d(dtype=float),
-    compaction: wp.array3d(dtype=float),
-    surface: wp.array3d(dtype=wp.vec2),
-    ceiling: wp.array3d(dtype=float),
-    pose: wp.array2d(dtype=wp.transform),
-    has_ceiling: wp.array(dtype=int),
-    dirty_strip: wp.array2d(dtype=wp.vec3i),
-    dirty_count: wp.array(dtype=int),
-    dx: float,
-    rise: float,
-    rate: float,
-):
-    w, i = wp.tid()
-    if clock[w] != 0:
-        return
-    h_rows = height.shape[1]
-    h_cols = height.shape[2]
-    im = wp.max(0, i - 1)
-    ip = wp.min(h_rows - 1, i + 1)
-    side = ceiling.shape[1]
-    use_ceil = has_ceiling[w] != 0
-    origin = wp.vec2i(0, 0)
-    if use_ceil:
-        origin = _window_start(pose[w, 1], dx, h_rows, h_cols, side)
-    a0 = height[w, im, 0]
-    b0 = height[w, i, 0]
-    c0 = height[w, ip, 0]
-    a1 = a0
-    b1 = b0
-    c1 = c0
-    for bj in range((h_cols + _BLOCK - 1) // _BLOCK):
-        j0 = bj * _BLOCK
-        j1 = wp.min(j0 + _BLOCK, h_cols)
-        changed_bits = wp.int32(0)
-        for j in range(j0, j1):
-            jnext = wp.min(h_cols - 1, j + 1)
-            a2 = height[w, im, jnext]
-            b2 = height[w, i, jnext]
-            c2 = height[w, ip, jnext]
-            lo = wp.min(
-                wp.min(wp.min(a0, b0), wp.min(c0, a1)),
-                wp.min(wp.min(c1, a2), wp.min(b2, c2)),
-            )
-            hi = wp.max(
-                wp.max(wp.max(a0, b0), wp.max(c0, a1)),
-                wp.max(wp.max(c1, a2), wp.max(b2, c2)),
-            )
-            moved = wp.int32(0)
-            if hi - b1 > rise or b1 - lo > rise:
-                moved = _relax_cell(
-                    height,
-                    compaction,
-                    surface,
-                    ceiling,
-                    w,
-                    i,
-                    j,
-                    b1,
-                    h_rows,
-                    h_cols,
-                    use_ceil,
-                    origin,
-                    side,
-                    rise,
-                    rate,
-                )
-            if moved == 0 and _negative_zero(b1):
-                surface[w, i, j] = wp.vec2(0.0, compaction[w, i, j])
-                moved = 1
-            if moved != 0:
-                changed_bits = changed_bits | (1 << (j - j0))
-            a0, b0, c0 = a1, b1, c1
-            a1, b1, c1 = a2, b2, c2
-        if changed_bits != 0:
-            idx = wp.atomic_add(dirty_count, w, 1)
-            dirty_strip[w, idx] = wp.vec3i(i, bj, changed_bits)
-
-
-@wp.kernel
-def _commit_cuda(
+def _commit(
     clock: wp.array(dtype=int),
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
@@ -438,43 +357,6 @@ def _commit_cuda(
         wp.atomic_add(bed_change, w, slid)
 
 
-@wp.kernel
-def _commit_cpu(
-    clock: wp.array(dtype=int),
-    height: wp.array3d(dtype=float),
-    compaction: wp.array3d(dtype=float),
-    surface: wp.array3d(dtype=wp.vec2),
-    dirty_strip: wp.array2d(dtype=wp.vec3i),
-    dirty_count: wp.array(dtype=int),
-    has_ceiling: wp.array(dtype=int),
-    dirty_ceiling: wp.array(dtype=int),
-    with_pose: int,
-    bed_change: wp.array(dtype=wp.float64),
-):
-    w = wp.tid()
-    if clock[w] != 0:
-        return
-    if with_pose != 0:
-        dirty_ceiling[w] = has_ceiling[w]
-    cnt = dirty_count[w]
-    slid = wp.float64(0.0)
-    for idx in range(cnt):
-        entry = dirty_strip[w, idx]
-        i = entry[0]
-        j0 = entry[1] * _BLOCK
-        bits = entry[2]
-        for bit in range(_BLOCK):
-            if (bits & (1 << bit)) != 0:
-                j = j0 + bit
-                updated = surface[w, i, j]
-                slid += wp.float64(updated[0]) - wp.float64(height[w, i, j])
-                slid += wp.float64(updated[1]) - wp.float64(compaction[w, i, j])
-                height[w, i, j] = updated[0]
-                compaction[w, i, j] = updated[1]
-    if bed_change and slid != wp.float64(0.0):
-        wp.atomic_add(bed_change, w, slid)
-
-
 class Avalanche:
     def __init__(self, count, dx, dt, device, soil=SAND, bounds=None):
         self.device = wp.get_device(device)
@@ -502,10 +384,10 @@ class Avalanche:
         self.rate = min(1 / 8, _DIFFUSIVITY * self.period * dt / (2 * dx**2)) * _UNITS
         self.rise = dx * (soil.friction + soil.cohesion / (soil.density * 9.81 * _SLIP_DEPTH))
         self.change = None
-        self._is_cuda = self.device.is_cuda
-        self._steel_lanes = min(4096, max(512, 8192 // count)) if self._is_cuda else 1
-        self._prep_lanes = 256 if self._is_cuda else 1
-        self._commit_lanes = 512 if self._is_cuda else 1
+        steel = min(4096, max(512, 8192 // count))
+        self._steel_lanes, self._prep_lanes, self._commit_lanes = (
+            (steel, 256, 512) if self.device.is_cuda else (1, 1, 1)
+        )
 
     def apply(self, height, compaction, pose=None, points=None):
         self.tick()
@@ -567,82 +449,44 @@ class Avalanche:
         count, h_rows, h_cols = height.shape
         with_pose = 1 if pose is not None else 0
         active_pose = self._dummy_pose if pose is None else pose
-        if self._is_cuda:
-            nrows = (h_rows + _BLOCK - 1) // _BLOCK
-            wp.launch(
-                _relax_cuda,
-                (count, nrows, h_cols),
-                [
-                    self.clock,
-                    height,
-                    compaction,
-                    self.surface,
-                    self.ceiling,
-                    active_pose,
-                    self._has_ceiling,
-                    self._dirty_strip,
-                    self._dirty_count,
-                    self.dx,
-                    self.rise,
-                    self.rate,
-                ],
-                device=self.device,
-            )
-            wp.launch(
-                _commit_cuda,
-                (count, self._commit_lanes),
-                [
-                    self.clock,
-                    height,
-                    compaction,
-                    self.surface,
-                    self._dirty_strip,
-                    self._dirty_count,
-                    self._has_ceiling,
-                    self._dirty_ceiling,
-                    with_pose,
-                    self._commit_lanes,
-                    self.change,
-                ],
-                device=self.device,
-            )
-        else:
-            wp.launch(
-                _relax_cpu,
-                (count, h_rows),
-                [
-                    self.clock,
-                    height,
-                    compaction,
-                    self.surface,
-                    self.ceiling,
-                    active_pose,
-                    self._has_ceiling,
-                    self._dirty_strip,
-                    self._dirty_count,
-                    self.dx,
-                    self.rise,
-                    self.rate,
-                ],
-                device=self.device,
-            )
-            wp.launch(
-                _commit_cpu,
-                count,
-                [
-                    self.clock,
-                    height,
-                    compaction,
-                    self.surface,
-                    self._dirty_strip,
-                    self._dirty_count,
-                    self._has_ceiling,
-                    self._dirty_ceiling,
-                    with_pose,
-                    self.change,
-                ],
-                device=self.device,
-            )
+        nrows = (h_rows + _BLOCK - 1) // _BLOCK
+        wp.launch(
+            _relax,
+            (count, nrows, h_cols),
+            [
+                self.clock,
+                height,
+                compaction,
+                self.surface,
+                self.ceiling,
+                active_pose,
+                self._has_ceiling,
+                self._dirty_strip,
+                self._dirty_count,
+                self.dx,
+                self.rise,
+                self.rate,
+            ],
+            device=self.device,
+        )
+        wp.launch(
+            _commit,
+            (count, self._commit_lanes),
+            [
+                self.clock,
+                height,
+                compaction,
+                self.surface,
+                self._dirty_strip,
+                self._dirty_count,
+                self._has_ceiling,
+                self._dirty_ceiling,
+                with_pose,
+                self._commit_lanes,
+                self.change,
+            ],
+            device=self.device,
+        )
 
     def reset(self, mask=None):
         if mask is None:

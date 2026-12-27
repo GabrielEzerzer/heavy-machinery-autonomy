@@ -173,7 +173,7 @@ def test_reset_forgets_the_bucket_of_an_interrupted_pass(device, monkeypatch, ma
     launch = wp.launch
 
     def interrupted(kernel, *args, **kwargs):
-        if kernel in (avalanche._relax_cpu, avalanche._relax_cuda):
+        if kernel is avalanche._relax:
             raise KeyboardInterrupt
         return launch(kernel, *args, **kwargs)
 
