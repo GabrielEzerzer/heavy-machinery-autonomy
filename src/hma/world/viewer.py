@@ -9,18 +9,21 @@ import numpy as np
 
 _SPEEDS = (0.125, 0.25, 0.5, 1, 2, 4)
 _PANEL = (0.09, 0.11, 0.14)
-_DIG_TARGET = (4.0, 1.1, 1.2)
-_DIG_VIEW = (16.5, 125, -29)
 _HEAP = 0.5
 _MOUND, _MOUND_BACK, _MOUND_HEIGHT = np.array([0.45, 0.39, 0.32]), -0.75, 0.42
 _LOAD_RGBA = (0.46, 0.33, 0.21, 1)
 
 
+def _readout(viewport, context, left, right, corner=mj.mjtGridPos.mjGRID_TOPLEFT):
+    mj.mjr_overlay(mj.mjtFont.mjFONT_NORMAL, corner, viewport, left, right, context)
+
+
 class _Viewer:
+    view = (0, 0, 0.55), 7, 118, -27
+
     def home(self):
         camera = mj.MjvCamera()
-        camera.lookat[:] = (0, 0, 0.55)
-        camera.distance, camera.azimuth, camera.elevation = 7, 118, -27
+        camera.lookat[:], camera.distance, camera.azimuth, camera.elevation = self.view
         return camera
 
     def __init__(self, world):
@@ -138,13 +141,11 @@ class _Viewer:
         )
         self.panel(window, viewport, context, controls)
         if self.help:
-            mj.mjr_overlay(
-                mj.mjtFont.mjFONT_NORMAL,
-                mj.mjtGridPos.mjGRID_TOPLEFT,
+            _readout(
                 viewport,
+                context,
                 "Space\nRight arrow\nR\n- / +\nHome\nLeft drag\nRight drag\nWheel\nF1\nEsc",
                 "Play / pause\nStep\nReset\nSpeed\nCamera home\nOrbit\nPan\nZoom\nKeys\nClose",
-                context,
             )
 
     def panel(self, window, viewport, context, *rows):
@@ -180,11 +181,7 @@ class _Viewer:
 
 
 class _Cycle(_Viewer):
-    def home(self):
-        camera = mj.MjvCamera()
-        camera.lookat[:] = (3.0, 1.3, 1.9)
-        camera.distance, camera.azimuth, camera.elevation = 11, 135, -18
-        return camera
+    view = (3.0, 1.3, 1.9), 11, 135, -18
 
     def advance(self, now):
         super().advance(now)
@@ -206,14 +203,12 @@ class _Cycle(_Viewer):
         phase = command(d.time, self.world.combined)[0]
         source = "Replay" if self.world.trace is not None else self.world.device
         load = "Overload" if self.world.payload == NEAR_LIFT_KG else "Retained load"
-        mj.mjr_overlay(
-            mj.mjtFont.mjFONT_NORMAL,
-            mj.mjtGridPos.mjGRID_TOPLEFT,
+        _readout(
             viewport,
+            context,
             f"ZX120    {source}\n{load}\nBase speed\nSwing\nTip height",
             f"{phase}\n{self.world.payload} kg\n{np.linalg.norm(d.qvel[:3]):.2f} m/s\n"
             f"{np.degrees(d.qpos[7]):.1f} deg\n{d.site('bucket_tip').xpos[2]:.2f} m",
-            context,
         )
         if self.world.hydraulic:
             from hma.world.hydraulic import track_loads
@@ -221,14 +216,13 @@ class _Cycle(_Viewer):
             s = self.world.reading
             left, right = track_loads(self.world.model, d) / 1000
             status = "Limited" if s["limited"] else "Available"
-            mj.mjr_overlay(
-                mj.mjtFont.mjFONT_NORMAL,
-                mj.mjtGridPos.mjGRID_TOPRIGHT,
+            _readout(
                 viewport,
+                context,
                 "Supply\nPressure\nFlow\nShaft\nL / R kN",
                 f"{status}\n{s['rail'] / 1e6:.1f} MPa\n{s['flow'].sum() * 60000:.0f} L/min\n"
                 f"{s['shaft'] / 1000:.1f} kW\n{left:.1f} / {right:.1f}",
-                context,
+                mj.mjtGridPos.mjGRID_TOPRIGHT,
             )
 
 
@@ -275,17 +269,13 @@ def _material(world, scene):
 
 
 class _Dig(_Cycle):
+    view = (4.0, 1.1, 1.2), 16.5, 125, -29
+
     def __init__(self, world):
         super().__init__(world)
         self.shown = None
         self.scale = None
         self.start = 0.0 if world.job is None else world.job.bed(world._dx)
-
-    def home(self):
-        camera = mj.MjvCamera()
-        camera.lookat[:] = _DIG_TARGET
-        camera.distance, camera.azimuth, camera.elevation = _DIG_VIEW
-        return camera
 
     def decorate(self, scene, context):
         from hma.world.surface import paint
@@ -311,36 +301,29 @@ class _Dig(_Cycle):
         w = self.world
         excavated, carried, spill, dumped = w.inventory
         left, right = np.asarray(w.loads) / 1000
-        mj.mjr_overlay(
-            mj.mjtFont.mjFONT_NORMAL,
-            mj.mjtGridPos.mjGRID_TOPLEFT,
+        _readout(
             viewport,
+            context,
             f"ZX120    {w.device}\nSoil\nIn bucket\nIn flight\nReleased\nSpill\nExcavated",
             f"{w.stage}\n{w.material.replace('-', ' ')}\n{carried:,.0f} kg"
             f"\n{w.airborne:,.0f} kg\n{dumped:,.0f} kg"
             f"\n{spill:,.0f} kg\n{excavated:,.0f} kg",
-            context,
         )
-        mj.mjr_overlay(
-            mj.mjtFont.mjFONT_NORMAL,
-            mj.mjtGridPos.mjGRID_TOPRIGHT,
+        _readout(
             viewport,
+            context,
             "Tracks L / R\nForce at tool\nShaft",
             f"{left:.1f} / {right:.1f} kN\n{w.tool_force / 1000:.1f} kN\n{w.shaft / 1000:.1f} kW",
-            context,
+            mj.mjtGridPos.mjGRID_TOPRIGHT,
         )
 
 
 class _Support(_Viewer):
-    def home(self):
-        camera = mj.MjvCamera()
+    @property
+    def view(self):
         if self.world.side_reach:
-            camera.lookat[:] = (0, 3.2, 1.35)
-            camera.distance, camera.azimuth, camera.elevation = 14.5, -28, -16
-        else:
-            camera.lookat[:] = (1.25, 0, 1.5)
-            camera.distance, camera.azimuth, camera.elevation = 10, -118, -14
-        return camera
+            return (0, 3.2, 1.35), 14.5, -28, -16
+        return (1.25, 0, 1.5), 10, -118, -14
 
     def toolbar(self, window, viewport, context):
         from hma.world.support import reactions
@@ -351,14 +334,13 @@ class _Support(_Viewer):
         model, data = self.world.model, self.world.data
         left, right = reactions(model, data)
         height = data.body("base").xpos[2] * 1000
-        mj.mjr_overlay(
-            mj.mjtFont.mjFONT_NORMAL,
-            mj.mjtGridPos.mjGRID_TOPRIGHT,
+        _readout(
             viewport,
+            context,
             "ZX120    Locked joints\nBase height\nLeft track\nRight track\nTotal support",
             f"CPU snapshot\n{height:+.2f} mm\n{left / 1000:.2f} kN\n"
             f"{right / 1000:.2f} kN\n{(left + right) / 1000:.2f} kN",
-            context,
+            mj.mjtGridPos.mjGRID_TOPRIGHT,
         )
 
 
@@ -462,9 +444,7 @@ class _Inspector(_Viewer):
         if self.help:
             left += "\nA/Q   S/W\nD/E   G/T\n1 to 6   R\nDrag L/R   Wheel\nHome   Esc"
             right += "\nSwing   Boom\nArm   Bucket\nPoses   Reset\nOrbit/Pan   Zoom\nFrame   Close"
-        mj.mjr_overlay(
-            mj.mjtFont.mjFONT_NORMAL, mj.mjtGridPos.mjGRID_TOPLEFT, viewport, left, right, context
-        )
+        _readout(viewport, context, left, right)
 
 
 def lighting(scene):
