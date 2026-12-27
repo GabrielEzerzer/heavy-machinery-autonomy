@@ -55,9 +55,11 @@ The patch covers the trench floor plus 0.5 m and was fixed before any estimate e
 | --- | --- | --- | --- | --- |
 | 19, 25 mm, 256 Hz | 100% | 25 mm | 5.3% | 0% |
 | 19, 25 mm, 512 Hz | 100% | 25 mm | 4.9% | 0% |
-| 7, 100 mm, 256 Hz | 100% | 18 mm | 5.1% | 0.1% |
-| 42, 100 mm, 256 Hz | 100% | 25 mm | 9.0% | 0% |
+| 7, 100 mm, 256 Hz | 83% | 17 mm | 5.7% | 0% |
+| 42, 100 mm, 256 Hz | 100% | 18 mm | 6.8% | 0% |
 | Goal | at least 70% | at most 50 mm | at most 10% | at most 2% |
+
+Site 7 compares less because the bucket swings in about 0.3 m above ground the map has not seen. Within 0.3 m the map assumes a touch, and there the measured height dips just below it, so 17% of the patch starts as `DISTURBED`.
 
 The raised and parked cases flagged no change in the patch. Parked compares 78% to 84% of the patch because the bucket hides the rest. The first version missed 13.6% on site 19 at 100 mm and failed. The sinking correction came from that failure, and sites 7 and 42 were first recorded after it was in place.
 
