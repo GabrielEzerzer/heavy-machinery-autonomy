@@ -132,14 +132,16 @@ def test_small_leak_is_caught_even_while_braking(monkeypatch, tick, fault):
 def test_push_at_a_wrong_pressure_is_caught(monkeypatch, device):
     import warp as wp
 
-    from hma.world import batch, dig
+    if device == "cpu":
+        from hma.world.dig import mj as solver
+    else:
+        from hma.world.batch import mjw as solver
 
     @wp.kernel
     def push(ctrl: wp.array2d[float]):
         w, j = wp.tid()
         ctrl[w, j] *= 1.05
 
-    solver = dig.mj if device == "cpu" else batch.mjw
     name = "mj_step2" if device == "cpu" else "step2"
     step = getattr(solver, name)
 
