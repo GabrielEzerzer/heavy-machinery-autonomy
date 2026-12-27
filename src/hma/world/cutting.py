@@ -465,6 +465,16 @@ def _pour(
         flight.emit(state, w, lane + 1, opening + arm, speed + change, packet, wp.vec3())
 
 
+@wp.func
+def _share(kg_per_m: F, cut: F, scoop: F, room: F):
+    taken = kg_per_m * cut
+    captured = wp.min(kg_per_m * scoop, room)
+    spill = taken - captured
+    if scoop == cut and taken <= room:
+        spill = F(0.0)
+    return taken, captured, spill
+
+
 @wp.kernel
 def _cut(
     bed: _Bed,
@@ -615,9 +625,7 @@ def _cut(
                 state.error[w] = obstruction
         flow = soil.capacity * wp.sqrt(0.5 * slide / wp.length(outlet))
         dumped = wp.min(carried, wp.float64(flow * dt))
-    taken = kg_per_m * cut
-    captured = wp.min(kg_per_m * scoop, room)
-    spill = taken - captured
+    taken, captured, spill = _share(kg_per_m, cut, scoop, room)
     carried += captured - dumped
     if spill > wp.float64(0.0):
         for lane in range(2):
