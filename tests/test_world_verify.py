@@ -56,6 +56,12 @@ def recording(tmp_path_factory):
     return SimpleNamespace(path=path, data=data, live=live.earthwork(), result=verify(path))
 
 
+@pytest.fixture
+def exact(monkeypatch):
+    """Refuse even a gram the checker cannot explain."""
+    monkeypatch.setattr(checks, "_STRAY_KG", 0.0)
+
+
 @pytest.fixture(scope="module")
 def world(recording):
     return Dig(replay=recording.path)
@@ -634,6 +640,7 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
         _offsets=np.array([0, 0, len(cells)]),
         _cells=cells,
         _values=values,
+        _frames=np.zeros((2, 12)),
         _packet_offsets=np.array([0, 1, 1]),
         _slots=np.array([1]),
         _packets=np.array([[0.025, 0.025, 0.002, 1.0]]),
@@ -712,6 +719,7 @@ def _samples(cell, n, dx):
     return (np.array(divmod(cell, n)) + 0.5 - n / 2) * dx + offset * dx / 16
 
 
+@pytest.mark.usefixtures("exact")
 def test_cut_above_cell_mean_needs_standing_soil_under_the_lip():
     w, ends, shaved, means = _shaved_wall()
     assert len(shaved) > 5 and max(means) < -0.02 - 0.05
@@ -749,6 +757,7 @@ def test_cut_above_cell_mean_needs_standing_soil_under_the_lip():
 
 @pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
 @pytest.mark.parametrize("short", [1e-3, 2e-5])
+@pytest.mark.usefixtures("exact")
 def test_standing_soil_just_past_the_lip_supplies_nothing(dx, short):
     edge, pitch, half = -4 * dx * round(0.1 / dx), dx / 16, 0.425
     passes = ((edge + pitch + half, -0.15), (edge + pitch / 2 + short + half, -0.05))
@@ -789,6 +798,7 @@ def _continued(w, ends, frame, later):
 
 
 @pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+@pytest.mark.usefixtures("exact")
 def test_soil_that_arrives_after_the_lip_adds_no_credit(dx):
     w, ends, shaved, _ = _shaved_wall(dx)
     for frame in shaved[:-1]:
@@ -803,6 +813,7 @@ def test_soil_that_arrives_after_the_lip_adds_no_credit(dx):
 
 @pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
 @pytest.mark.parametrize("step", [(0, 0, 0), (0, 0, 0.5), (0, 0, 4), (0.01, 0, 0.5)])
+@pytest.mark.usefixtures("exact")
 def test_lip_that_stops_moving_forward_drops_its_claim(dx, step):
     w, ends, shaved, _ = _shaved_wall(dx)
     for frame in shaved[:-1]:
@@ -819,7 +830,8 @@ def test_lip_that_stops_moving_forward_drops_its_claim(dx, step):
             assert not _continued(w, ends, frame, later)
 
 
-def test_lip_above_the_soil_never_collects_a_little_in_many_frames():
+@pytest.mark.parametrize(("grams", "forgiven"), [(0, 100), (0.1, 100), (48, 20), (52, 0)])
+def test_cuts_above_the_soil_are_forgiven_only_a_little_a_frame_and_in_total(grams, forgiven):
     n, dx, frames = 40, 0.1, 100
     across = np.array([0.0, 1.0, 0.0])
     lips = [(np.array([0.5 * np.sin(i / 5), 0.0, 0.3]), across) for i in range(frames)]
@@ -834,12 +846,42 @@ def test_lip_above_the_soil_never_collects_a_little_in_many_frames():
         _values=np.zeros((0, 2)),
         _cut_offsets=np.arange(frames + 1) * len(cells),
         _cut_cells=np.tile(cells, frames),
-        _cut_kg=np.full(frames * len(cells), 1.5e-4),
+        _cut_kg=np.full(frames * len(cells), grams / 1000 / len(cells)),
     )
-    assert not any(checks._standing_cuts(w, lips))
+    assert list(checks._standing_cuts(w, lips)) == [True] * forgiven + [False] * (frames - forgiven)
+
+
+@pytest.mark.parametrize(
+    ("ahead", "aside", "account", "credited"),
+    [
+        (0, 0.5, -10, True),
+        (0, -0.5, -10, True),
+        (0, 0.5, -9, False),
+        (0, 0, -10, False),
+        (0.5, 0.5, -10, False),
+        (-0.5, -0.5, -10, False),
+    ],
+)
+def test_spill_that_lands_at_once_hides_a_cut_only_where_it_fell(
+    recording, world, monkeypatch, ahead, aside, account, credited
+):
+    data = deepcopy(recording.data)
+    frame, kg = _AT["Cut 1"] + 32, 0.5
+    w = _at(world, data, frame - 1)
+    tip = w.data.site("bucket_tip").xpos.copy()
+    before = checks._cut_source(w, tip)[1]
+    data["frames"][frame:, [-12, account]] += kg
+    _extra_cut(data, frame, _cell(tip[:2] + [ahead, aside]), kg)
+    w = _at(world, data, frame - 1)
+    found = checks._cut_source(w, tip)[1]
+    monkeypatch.setattr(checks, "_landed_at_once", lambda *_: 0.0)
+    unseen = checks._cut_source(w, tip)[1]
+    assert unseen < before + 0.9 * kg
+    assert found == pytest.approx(before + kg if credited else unseen, abs=1e-6)
 
 
 @pytest.mark.parametrize(("soil", "kg"), [(0.0, 0.016), (0.0, 1e-6), (2**-20, 1.0)])
+@pytest.mark.usefixtures("exact")
 def test_bed_floor_supplies_no_more_than_the_soil_on_it(soil, kg):
     n, cell = 40, 820
     w = SimpleNamespace(
