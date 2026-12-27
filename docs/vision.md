@@ -41,7 +41,7 @@ Rain, dust, sun, vibration, lens distortion, rolling shutter and texture failure
 
 ## How the map stays honest
 
-[onboard.py](../src/hma/world/onboard.py) reads the packets alone. The map starts when the gyro and accelerometer first hold still for half a second, with its origin under the swing axis. Sensor noise can delay that. On site 42 it happened 1.8 s in, after the arm had started to move. Each image uses the joint angles measured at its own exposure time. A repeated, stale, unmatched or future-dated image is refused, as is any image after the tracks turn by more than 50 mm. The machine's own nominal shape masks the boom, arm and bucket.
+[onboard.py](../src/hma/world/onboard.py) reads the packets alone. The map starts when the gyro and accelerometer first hold still for half a second, with its origin under the swing axis. Sensor noise can delay that past the scripted second of settling, so a recording holds the arm still until the map has started, for at most 5 s. Each image uses the joint angles measured at its own exposure time. A repeated, stale, unmatched or future-dated image is refused, as is any image after the tracks turn by more than 50 mm. The machine's own nominal shape masks the boom, arm and bucket.
 
 [memory.py](../src/hma/world/memory.py) keeps up to four surfaces in each 50 mm column, so the ground and a raised bucket load can share a location. Each has a height, uncertainty and time last seen. A surface disappears after four images look through it. When the measured bucket position touches the ground, or the bucket tips a load, nearby surfaces become `DISTURBED` until seen again. Ground that was never seen stays `UNKNOWN`. `terrain()` returns the highest surface in each column with its age, uncertainty and state.
 
@@ -55,9 +55,11 @@ The patch covers the trench floor plus 0.5 m and was fixed before any estimate e
 | --- | --- | --- | --- | --- |
 | 19, 25 mm, 256 Hz | 100% | 25 mm | 5.3% | 0% |
 | 19, 25 mm, 512 Hz | 100% | 25 mm | 4.9% | 0% |
-| 7, 100 mm, 256 Hz | 100% | 18 mm | 5.1% | 0.1% |
-| 42, 100 mm, 256 Hz | 100% | 25 mm | 9.0% | 0% |
+| 7, 100 mm, 256 Hz | 83% | 17 mm | 5.7% | 0% |
+| 42, 100 mm, 256 Hz | 100% | 18 mm | 6.8% | 0% |
 | Goal | at least 70% | at most 50 mm | at most 10% | at most 2% |
+
+Site 7 compares less because the bucket swings in about 0.3 m above ground the map has not seen. Within 0.3 m the map assumes a touch, and there the measured height dips just below it, so 17% of the patch starts as `DISTURBED`.
 
 The raised and parked cases flagged no change in the patch. Parked compares 78% to 84% of the patch because the bucket hides the rest. The first version missed 13.6% on site 19 at 100 mm and failed. The sinking correction came from that failure, and sites 7 and 42 were first recorded after it was in place.
 
@@ -91,7 +93,7 @@ def ground():
     return view["height"], view["state"] == CURRENT, onboard.now_s - view["seen_s"]
 ```
 
-Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old height for reference, so check the state before using it. Nothing is mapped until the gyro and accelerometer have held still for half a second. Heights are relative to the machine at that moment, about 24 mm below the site datum after it settles. No sensor reports that offset, so a driver needs a surveyed start to compare the map with its assignment. Rebuilding took about 30 ms per packet on a desktop CPU and reading `terrain()` about as long again. A control tick is 31 ms.
+Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old height for reference, so check the state before using it. Nothing is mapped until the gyro and accelerometer have held still for half a second. Hold the arm still until `onboard.start_s` is set, or the map levels itself on a moving machine. Heights are relative to the machine at that moment, about 24 mm below the site datum after it settles. No sensor reports that offset, so a driver needs a surveyed start to compare the map with its assignment. Rebuilding took about 30 ms per packet on a desktop CPU and reading `terrain()` about as long again. A control tick is 31 ms.
 
 ## Why a small map
 
