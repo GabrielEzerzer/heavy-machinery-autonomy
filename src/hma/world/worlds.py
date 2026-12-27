@@ -15,7 +15,7 @@ from hma.world.monitor import ContactScreen, Monitor, raise_fault, support
 from hma.world.scenario import Scenario
 from hma.world.sensors import UNREADABLE, Sensors, measure, observe, readable, signals
 from hma.world.terrain import SOIL, Terrain
-from hma.world.trials import _MAX, _MIN, Trials, _check, _targets
+from hma.world.trials import _MAX, _MIN, Trials, _check, _check_camera, _targets
 
 
 def _views(source, i, *names):
@@ -56,12 +56,14 @@ class _World(Trials):
         self._terrain = self._engine.terrain
         self._traces = []
 
-    def begin(self, job):
+    def begin(self, job, views):
         self._begin((job,))
         self._sensors = [Sensors(job.rng(10), ideal=self.ideal)]
         bed = job.bed(self.dx)[None]
         self._terrain.height.assign(bed)
         self._engine.monitor.audit.initial.assign(bed.sum(axis=(1, 2), dtype=float))
+        if self.camera:
+            self._film(job, views)
         self._active = True
 
     def fail(self, error):
@@ -86,12 +88,26 @@ class Worlds:
 
     A simulation fault ends only that world's attempt. An error of the shared physics step ends
     every attempt. After an attempt ends, its soil stays readable until the next step or reset.
+    With a camera, every world has its own exposure clock, delay and noise. They take turns to draw.
     """
 
-    def __init__(self, count, *, device="cuda:0", horizon=72 * FPS, **settings):
-        if device == "cpu" or settings.get("camera"):
-            raise ValueError("Expected a CUDA device without cameras")
+    def __init__(
+        self,
+        count,
+        *,
+        device="cuda:0",
+        horizon=72 * FPS,
+        camera=False,
+        depth=False,
+        colour=True,
+        **settings,
+    ):
+        if device == "cpu":
+            raise ValueError("Expected a CUDA device")
+        _check_camera(camera, depth, colour)
         block = Trials(count, device=device, horizon=horizon, **settings)
+        block.camera, block.depth, block.colour = camera, depth, colour
+        self._stage, self._views = block, None
         self.count, self.horizon = count, horizon
         self.terrain = block._terrain
         self.soil_properties = block.soil
@@ -146,9 +162,15 @@ class Worlds:
                         world._failed(error)
                         world.close()
                 self._parked[:] = False
+                self._close_views()
             finally:
                 self._batch.wait()
             raise
+
+    def _close_views(self):
+        if self._views is not None:
+            self._views.close()
+            self._views = None
 
     def _restore(self, requested=()):
         """Return the requested worlds, and idle ones that moved, to the starting pose."""
@@ -177,27 +199,56 @@ class Worlds:
         for i in jobs:
             self._worlds[i].close()
         self._restore(jobs)
+        stage = self._stage
+        if stage.camera and self._views is None:
+            from hma.world.camera import Views
+
+            self._views = Views(stage, colour=stage.colour, depth=stage.depth)
         for i, job in jobs.items():
             self._parked[i] = False
-            self._worlds[i].begin(job)
+            self._worlds[i].begin(job, self._views)
         return self._observe(*self._sample(list(jobs), {}))
+
+    def _photograph(self, live, faults):
+        """The images each world delivers now, before another decision can move the soil."""
+        if not self._stage.camera:
+            return {}
+        from hma.world.camera import pose
+
+        t, r = self.terrain, self._batch.report
+        if any(self._worlds[i]._camera.exposing for i in live):
+            soil = [a.numpy() for a in (t.height, t.tool.inventory, t.tool.particles)]
+        images = {}
+        for i in live:
+            world = self._worlds[i]
+            try:
+                if world._camera.exposing:
+                    pose(self._stage, r["q"][i], r["v"][i], *(a[i] for a in soil))
+                images[i] = world._camera.observe(world.tick)
+            except ValueError as error:
+                faults[i] = world.fail(error)
+        return images
 
     def _sample(self, live, faults):
         """Fail the worlds whose state cannot be read. Keep what the others need for a packet."""
         good = readable(*_signals(self._batch.report[live]))
         for i in np.array(live, int)[~good].tolist():
             faults[i] = self._worlds[i].fail(ValueError(UNREADABLE))
+        images = self._photograph([i for i in live if i not in faults], faults)
         live = [i for i in live if i not in faults]
         worlds = [self._worlds[i] for i in live]
         sensors, ticks = [w._sensors[0] for w in worlds], [w.tick for w in worlds]
-        return live, sensors, ticks, self._batch.report[live]
+        return live, sensors, ticks, self._batch.report[live], images
 
     @staticmethod
-    def _observe(live, sensors, ticks, rows):
-        return dict(zip(live, observe(sensors, ticks, *_signals(rows)), strict=True))
+    def _observe(live, sensors, ticks, rows, images):
+        packets = dict(zip(live, observe(sensors, ticks, *_signals(rows)), strict=True))
+        for i, seen in images.items():
+            packets[i].update(seen)
+        return packets
 
     @staticmethod
-    def _measure(live, sensors, ticks, rows):
+    def _measure(live, sensors, ticks, rows, images):
         return live, signals(*measure(sensors, ticks, *_signals(rows)))
 
     def step(self, actions):
@@ -293,7 +344,7 @@ class Worlds:
         return self._shared(self._observe, *due)
 
     def readings(self):
-        """What packets would return, as the worlds read and one array per signal, a row for each.
+        """What packets would return without images: the worlds read and one array per signal.
 
         Faster than packets with many worlds. Call one of the two for each decision.
         """
@@ -332,3 +383,4 @@ class Worlds:
             self._shared(self._batch.collect)
         self._due = None
         self.stop(*range(self.count), reason=reason)
+        self._close_views()

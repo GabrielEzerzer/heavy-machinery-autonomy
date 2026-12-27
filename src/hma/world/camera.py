@@ -7,9 +7,10 @@ from collections import deque
 import mujoco as mj
 import numpy as np
 
+from hma.world.articulation import sync
 from hma.world.depth import DepthSensor
 from hma.world.dig import FPS
-from hma.world.surface import _GROUND
+from hma.world.surface import _GROUND, update_surface
 from hma.world.viewer import _material, _scene
 
 WIDTH, HEIGHT = 320, 180
@@ -19,6 +20,15 @@ _YAW, _DOWN = np.radians([-15, 24])
 _HEADING = np.array([np.cos(_YAW), np.sin(_YAW), 0])
 _FORWARD = np.cos(_DOWN) * _HEADING - [0, 0, np.sin(_DOWN)]
 _UP = np.sin(_DOWN) * _HEADING + [0, 0, np.cos(_DOWN)]
+
+
+def pose(world, q, v, height, inventory, particles):
+    """Set the machine and soil that the next exposure draws."""
+    world.data.qpos[:], world.data.qvel[:] = q, v
+    sync(world.model, world.data)
+    update_surface(world.model, height)
+    world.inventory = inventory
+    world.particles = particles[particles[:, 3] > 0]
 
 
 def _update_scene(world, scene):
@@ -121,31 +131,50 @@ class _DepthView(_CabView):
         return near * far / (near + buffer[::-1].astype(float) * (far - near))
 
 
+class Views:
+    """Drawing buffers for one camera, or for the cameras of several worlds in turn."""
+
+    def __init__(self, world, *, colour=True, depth=False):
+        self.colour = self.depth = None
+        try:
+            self.colour = _CabView(world) if colour else None
+            self.depth = _DepthView(world) if depth else None
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        for view in (self.colour, self.depth):
+            if view is not None:
+                view.close()
+        self.colour = self.depth = None
+
+
 class Camera:
     """Sample at 16 Hz with one frame of delay. Ideal mode samples every tick without delay.
 
     A depth generator adds a depth image of each exposure. A dropped depth frame repeats the last
     one with its own source time while colour continues. Depth alone skips drawing the colour image
-    and keeps the same clock and depth noise.
+    and keeps the same clock and depth noise. A camera closes the views it opened, never views it
+    was given.
     """
 
-    def __init__(self, world, rng, *, ideal=False, depth_rng=None, colour=True):
+    def __init__(self, world, rng, *, ideal=False, depth_rng=None, colour=True, views=None):
         if not colour and depth_rng is None:
             raise ValueError("Expected colour, depth or both")
         self._closed = False
-        self._view = _CabView(world) if colour else None
+        self._owned = (
+            Views(world, colour=colour, depth=depth_rng is not None) if views is None else None
+        )
+        shown = views or self._owned
+        self._view, self._range = shown.colour, shown.depth
         self._rng = rng
         self._ideal = ideal
         self._frames = deque(maxlen=1 if ideal else 2)
         self._tick = 0
-        self._depth = self._range = None
+        self._depth = None
         if depth_rng is not None:
             self._depth = DepthSensor(depth_rng, intrinsics(), mount(), ideal=ideal)
-            try:
-                self._range = _DepthView(world)
-            except Exception:
-                self.close()
-                raise
 
     @property
     def exposing(self):
@@ -178,7 +207,6 @@ class Camera:
         if self._closed:
             return
         self._closed = True
-        for view in (self._view, self._range):
-            if view is not None:
-                view.close()
+        if self._owned is not None:
+            self._owned.close()
         self._frames.clear()
