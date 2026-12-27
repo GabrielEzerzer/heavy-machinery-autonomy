@@ -1,6 +1,5 @@
 """Impact work from the change in gravitational potential of the soil columns."""
 
-import os
 
 import numpy as np
 import pytest
@@ -12,11 +11,6 @@ wp = pytest.importorskip("warp")
 DX = 0.1
 KG_PER_M = SAND.density * DX**2
 G = 9.81
-
-
-@pytest.fixture(params=["cpu", "cuda:0"] if os.environ.get("HMA_TEST_CUDA") == "1" else ["cpu"])
-def device(request):
-    return request.param
 
 
 def impact(

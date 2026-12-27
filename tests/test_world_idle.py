@@ -1,6 +1,5 @@
 """A site skips the bucket's work only when that work would change nothing."""
 
-import os
 
 import mujoco as mj
 import numpy as np
@@ -25,11 +24,6 @@ def model():
     model = articulated_model(tracks=True, soil_dx=DX)
     model.opt.timestep = 1 / 256
     return model
-
-
-@pytest.fixture(params=["cpu", "cuda:0"] if os.getenv("HMA_TEST_CUDA") == "1" else ["cpu"])
-def device(request):
-    return request.param
 
 
 def _turn(a, b):

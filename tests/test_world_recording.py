@@ -1,7 +1,6 @@
 """State evidence for arbitrary drivers and independent checks of individual damaged channels."""
 
 import json
-import os
 from pathlib import Path
 
 import mujoco as mj
@@ -16,6 +15,7 @@ pytest.importorskip("warp")
 
 from hma.world.qualify import _cases
 from hma.world.trials import Trials, read_inputs
+from test_world_trials import signed
 
 
 @pytest.fixture(scope="module")
@@ -287,7 +287,7 @@ def test_candidate_has_fine_grid_and_both_drivers():
     assert len(_cases("campaign")) == 6
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
+@pytest.mark.cuda
 def test_lane_trace_isolation(tmp_path):
     jobs = [Scenario(2), Scenario(83)]
     env = Trials(2, dx=0.1, device="cuda:0", horizon=240)
@@ -433,27 +433,19 @@ def test_qualification_rejects_shifted_arm(trace, tmp_path, monkeypatch):
 @pytest.mark.parametrize("mismatch", [False, True])
 def test_campaign_checks_every_machine(trace, tmp_path, monkeypatch, mismatch):
     from hma.world import qualify
-    from hma.world.trials import _binding
 
     with np.load(trace) as archive:
         inputs = {
             k: archive[k] for k in archive.files if not k.startswith("w0_") and k != "signals"
         }
-    config = json.loads(inputs["config"].item())
-    del config["input_sha256"]
-    config["trace"] = False
-    signature = _binding(config, inputs["actions"], inputs["claims"])
-    inputs["config"] = json.dumps(dict(config, input_sha256=signature))
-    config["expected_model"] = "0" * 64
-    config["input_sha256"] = _binding(config, inputs["actions"], inputs["claims"])
+    inputs = signed(inputs, trace=False)
+    other = signed(inputs, expected_model="0" * 64)
 
     def measure(path, *args):
         files = {}
         for i in range(6):
             batch = path.with_name(f"{path.stem}-{i}.npz")
-            if mismatch and i == 5:
-                inputs["config"] = json.dumps(config)
-            np.savez(batch, **inputs)
+            np.savez(batch, **(other if mismatch and i == 5 else inputs))
             files[batch.name] = qualify._digest(batch)
         return dict(inputs=files, results=[{}] * 6, failures=[], inspect_wall=False)
 
@@ -545,7 +537,7 @@ def test_average_velocity_covers_the_steps_since_the_last_reading_or_reset(monke
     assert not world.take_velocity(8).any()
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
+@pytest.mark.cuda
 def test_cuda_average_velocity_restarts_with_its_site_and_moves_nothing():
     job = Scenario(83)
     commands = np.repeat(job.commands()[:40, None], 2, axis=1)

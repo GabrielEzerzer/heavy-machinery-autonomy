@@ -1,6 +1,5 @@
 """Shared-shaft acceptance on rigid ground, with independent oil and motor balances."""
 
-import os
 
 import mujoco as mj
 import numpy as np
@@ -11,8 +10,6 @@ from hma.world.drive import RADIUS
 from hma.world.hydraulic import COMPLIANCE, demands, track_loads
 from hma.world.transmission import LIMIT, lever, targets, volume
 from hma.world.viewer import _Cycle
-
-CUDA = pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
 
 
 def _balance(replay):
@@ -106,10 +103,10 @@ def reference(request, tmp_path_factory):
     "device,hz",
     [
         ("cpu", 512),
-        pytest.param("cuda:0", 256, marks=CUDA),
-        pytest.param("cuda:0", 512, marks=CUDA),
-        pytest.param("batch", 256, marks=CUDA),
-        pytest.param("batch", 512, marks=CUDA),
+        pytest.param("cuda:0", 256, marks=pytest.mark.cuda),
+        pytest.param("cuda:0", 512, marks=pytest.mark.cuda),
+        pytest.param("batch", 256, marks=pytest.mark.cuda),
+        pytest.param("batch", 512, marks=pytest.mark.cuda),
     ],
 )
 def test_device_and_rate(reference, device, hz, tmp_path):
@@ -145,7 +142,7 @@ def test_device_and_rate(reference, device, hz, tmp_path):
     assert work == pytest.approx(base[3], rel=0.1)
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=CUDA)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.cuda)])
 def test_pressure_commands_repeat_after_reset_and_independent_world_steps(device):
     a = Cycle(hydraulic=True, device=device, combined=True)
     b = Cycle(hydraulic=True, device=device)

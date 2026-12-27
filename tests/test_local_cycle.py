@@ -58,39 +58,32 @@ def test_transfer_capped_by_both_net_changes_and_only_paid_once():
     assert transfer.result()["value"] == -LIMIT
 
 
-@pytest.mark.parametrize("case", [
-    "noop", "empty", "no_contact", "unrelated", "boundary_push", "spill", "wrong_pile",
-    "occluded", "interrupted", "missing_motion", "uncertain", "still_loaded", "no_release",
-])
+BROKEN = {
+    "empty": (1, dict(source=EMPTY)),
+    "no_contact": (0, dict(contact=False)),
+    "unrelated": (3, dict(destination=None)),
+    "boundary_push": (4, dict(low=0.01)),
+    "spill": (2, dict(pitch=1.5)),
+    "wrong_pile": (4, dict(lip=(4.0, 3.0, 1.6))),
+    "interrupted": (2, dict(low=0.2)),
+    "uncertain": (3, dict(destination=Load(120, 130))),
+    "still_loaded": (5, dict(destination=LOAD)),
+    "no_release": (4, dict(pitch=2.9)),
+}
+
+
+@pytest.mark.parametrize("case", ["noop", "occluded", "missing_motion", *BROKEN])
 def test_two_changes_are_insufficient_without_a_supported_transfer(case):
-    samples = chain()
-    gain = GAIN
+    samples, gain = chain(), GAIN
     if case == "noop":
         samples = []
-    elif case == "empty":
-        samples[1] = replace(samples[1], source=EMPTY)
-    elif case == "no_contact":
-        samples[0] = replace(samples[0], contact=False)
-    elif case == "unrelated":
-        samples[3] = replace(samples[3], destination=None)
-    elif case == "boundary_push":
-        samples[4] = replace(samples[4], low=0.01)
-    elif case == "spill":
-        samples[2] = replace(samples[2], pitch=1.5)
-    elif case == "wrong_pile":
-        samples[4] = replace(samples[4], lip=(4.0, 3.0, 1.6))
     elif case == "occluded":
         gain = dict(GAIN, status="insufficient_view")
-    elif case == "interrupted":
-        samples[2] = replace(samples[2], low=0.2)
     elif case == "missing_motion":
         del samples[2]
-    elif case == "uncertain":
-        samples[3] = replace(samples[3], destination=Load(120, 130))
-    elif case == "still_loaded":
-        samples[5] = replace(samples[5], destination=LOAD)
-    elif case == "no_release":
-        samples[4] = replace(samples[4], pitch=2.9)
+    else:
+        i, change = BROKEN[case]
+        samples[i] = replace(samples[i], **change)
     result = inspect(samples, gain=gain).result()
     assert result["transfer_m3"] == 0
     assert result["value"] <= 0
@@ -147,33 +140,28 @@ def terrain(t):
     )}
 
 
-@pytest.mark.parametrize("case", [
-    "valid", "stale", "withheld", "disturbed", "unknown", "no_before", "premature",
-    "misaligned", "redistributed", "wrong_area",
-])
+AREA, BORDER, RING = ZONE.regions()
+DAMAGE = {
+    "stale": (3, "seen_s", AREA, 1.9),
+    "withheld": (3, "seen_s", RING, np.nan),
+    "disturbed": (3, "state", AREA, DISTURBED),
+    "unknown": (3, "state", AREA, UNKNOWN),
+    "no_before": (1, "state", AREA, UNKNOWN),
+    "premature": (3, "seen_s", AREA, 2),
+    "misaligned": (3, "height", RING, 0.031),
+    "redistributed": (3, "height", AREA & (np.indices(AREA.shape)[0] < 240), -0.12),
+    "wrong_area": (3, "height", BORDER, 0.25),
+}
+
+
+@pytest.mark.parametrize("case", ["valid", *DAMAGE])
 def test_destination_needs_paired_aligned_recent_coverage(case):
-    a, b = terrain(1), terrain(3)
-    area, border, ring = ZONE.regions()
-    b["height"][area] = 0.12
-    if case == "stale":
-        b["seen_s"][area] = 1.9
-    elif case == "withheld":
-        b["seen_s"][ring] = np.nan
-    elif case == "disturbed":
-        b["state"][area] = DISTURBED
-    elif case == "unknown":
-        b["state"][area] = UNKNOWN
-    elif case == "no_before":
-        a["state"][area] = UNKNOWN
-    elif case == "premature":
-        b["seen_s"][area] = 2
-    elif case == "misaligned":
-        b["height"][ring] = 0.031
-    elif case == "redistributed":
-        b["height"][area & (np.indices(area.shape)[0] < 240)] = -0.12
-    elif case == "wrong_area":
-        b["height"][border] = 0.25
-    result = deposit(ZONE, a, b, 1, 2, 3, 0.05, (2.0, 4.0, 1.6))
+    views = {t: terrain(t) for t in (1, 3)}
+    views[3]["height"][AREA] = 0.12
+    if case != "valid":
+        t, layer, region, value = DAMAGE[case]
+        views[t][layer][region] = value
+    result = deposit(ZONE, *views.values(), 1, 2, 3, 0.05, (2.0, 4.0, 1.6))
     if case == "valid":
         assert result["status"] == "measurable"
     elif case == "wrong_area":

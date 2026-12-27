@@ -1,6 +1,5 @@
 """Dry track-bed mechanics, with native contacts disabled on the articulated machine."""
 
-import os
 
 import mujoco as mj
 import numpy as np
@@ -448,7 +447,7 @@ def test_articulated_settlement_travel_braking_turn_and_pit_refinement():
         assert np.max(np.ptp(runs, axis=0)) < 0.005
 
 
-@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_graph_matches_cpu():
     cpu = _Bed(count=7)
     pose = cpu.pose.numpy()[:, 0]

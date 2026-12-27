@@ -1,6 +1,5 @@
 """Clearance follows the simulated pose through hydraulic motion and batched substeps."""
 
-import os
 
 import mujoco as mj
 import numpy as np
@@ -63,7 +62,7 @@ def test_cpu_dig_rejects_house_contact_before_advancing_soil():
     assert world.data.time == 0
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_batch_latches_contact_in_one_world_even_after_retraction():
     from hma.world.batch import Batch
 

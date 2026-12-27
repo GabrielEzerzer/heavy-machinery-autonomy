@@ -2,7 +2,6 @@
 Bound impact by one step of free travel plus the critically damped peak v*tau/e.
 Use the other scenes' 1e-4 state tolerance for float32 drift and device agreement."""
 
-import os
 
 import mujoco as mj
 import numpy as np
@@ -154,7 +153,7 @@ def test_drop_and_timestep_refinement(cpu_drops):
     np.testing.assert_allclose(loads, fine_loads, atol=FORCE_TOL)
 
 
-@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_matches_cpu_during_release(cpu_drops):
     side_reach, drops = cpu_drops
     for hz, (cpu, _, _) in drops.items():

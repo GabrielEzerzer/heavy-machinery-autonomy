@@ -1,6 +1,5 @@
 """Prescribed lip motions on flat and previously worked beds."""
 
-import os
 from dataclasses import replace
 
 import numpy as np
@@ -9,11 +8,6 @@ import pytest
 from hma.world.material import SAND, SOILS
 
 wp = pytest.importorskip("warp")
-
-
-@pytest.fixture(params=["cpu", "cuda:0"] if os.environ.get("HMA_TEST_CUDA") == "1" else ["cpu"])
-def device(request):
-    return request.param
 
 
 class Bed:

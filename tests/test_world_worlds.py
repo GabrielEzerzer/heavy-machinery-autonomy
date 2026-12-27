@@ -1,4 +1,3 @@
-import os
 import re
 from types import SimpleNamespace
 
@@ -451,7 +450,7 @@ def _signals(packet):
     return np.r_[packet["timestamp"], vector(packet)]
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_worlds_match_single_trials_after_restarts_with_soil_cut_and_falling():
     jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 83)]
     plans = [np.concatenate([(r := job.commands())[:235:6], r[235:345:2]]) for job in jobs]
@@ -512,7 +511,7 @@ def _turns(envs, plans, soil):
     return seen
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_blocks_that_take_turns_dig_as_each_does_alone():
     jobs = [[Scenario(s, sensor_seed=s) for s in pair] for pair in ((7, 19), (83, 19))]
     plans = [

@@ -2,7 +2,6 @@
 Float32 tolerances allow 5 ppm momentum loss in one impact and 1e-4 drift over 640 steps.
 """
 
-import os
 
 import mujoco
 import numpy as np
@@ -10,13 +9,7 @@ import pytest
 
 from hma.world.physics import World
 
-CUDA = os.environ.get("HMA_TEST_CUDA") == "1"
 G = 9.81
-
-
-@pytest.fixture(params=["cpu", "cuda:0"] if CUDA else ["cpu"])
-def device(request):
-    return request.param
 
 
 def test_empty_is_only_a_ground_plane(device):
@@ -128,7 +121,7 @@ def test_rejects_bad_inputs_before_advancing():
     assert world.data.time == 0
 
 
-@pytest.mark.skipif(not CUDA, reason="set HMA_TEST_CUDA=1 for the local GPU gate")
+@pytest.mark.cuda
 @pytest.mark.parametrize("scene", ["drop", "slide", "collision"])
 def test_cuda_matches_cpu_before_and_after_contact(scene):
     gpu, cpu = World(scene), World(scene, device="cpu")

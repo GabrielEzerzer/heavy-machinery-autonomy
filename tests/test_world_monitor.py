@@ -1,6 +1,5 @@
 """Check per-substep accounting independently of the 32 Hz excavation recording."""
 
-import os
 
 import numpy as np
 import pytest
@@ -343,7 +342,7 @@ def test_invalid_intermediate_sample_is_rejected(monkeypatch, name, value):
         w._cpu(w.commands[:3])
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_graph_and_masked_reset():
     from hma.world.articulation import articulated_model
     from hma.world.batch import Batch
@@ -375,7 +374,7 @@ def test_cuda_graph_and_masked_reset():
     assert all(not values.any() for values in batch.monitor.read().values())
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_graph_catches_offsetting_work_and_loss(monkeypatch):
     import warp as wp
 
