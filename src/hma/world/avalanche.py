@@ -21,6 +21,26 @@ _REACH = 2.0
 _BLOCK = 16
 
 
+@wp.struct
+class _Slope:
+    clock: wp.array(dtype=int)
+    busy: wp.array(dtype=int)
+    height: wp.array3d(dtype=float)
+    compaction: wp.array3d(dtype=float)
+    surface: wp.array3d(dtype=wp.vec2)
+    ceiling: wp.array3d(dtype=float)
+    has_ceiling: wp.array(dtype=int)
+    dirty_ceiling: wp.array(dtype=int)
+    window_max: wp.array(dtype=float)
+    strips: wp.array2d(dtype=wp.vec3i)
+    strip_count: wp.array(dtype=int)
+    lo: wp.vec3
+    hi: wp.vec3
+    dx: float
+    rise: float
+    rate: float
+
+
 @wp.func
 def _aabb_world(pose: wp.transform, lo: wp.vec3, hi: wp.vec3):
     wlo = wp.vec3(wp.inf, wp.inf, wp.inf)
@@ -38,96 +58,66 @@ def _aabb_world(pose: wp.transform, lo: wp.vec3, hi: wp.vec3):
 
 
 @wp.kernel
-def _tick(
-    clock: wp.array(dtype=int),
-    period: int,
-    has_ceiling: wp.array(dtype=int),
-    window_max: wp.array(dtype=float),
-    dirty_count: wp.array(dtype=int),
-):
+def _tick(s: _Slope, period: int):
     w = wp.tid()
-    c = (clock[w] + 1) % period
-    clock[w] = c
+    c = (s.clock[w] + 1) % period
+    s.clock[w] = c
     if c == 0:
-        has_ceiling[w] = 0
-        window_max[w] = -wp.inf
-        dirty_count[w] = 0
+        s.has_ceiling[w] = 0
+        s.window_max[w] = -wp.inf
+        s.strip_count[w] = 0
 
 
 @wp.kernel
-def _reset(
-    clock: wp.array(dtype=int), dirty_ceiling: wp.array(dtype=int), mask: wp.array(dtype=wp.bool)
-):
+def _reset(s: _Slope, mask: wp.array(dtype=wp.bool)):
     w = wp.tid()
     if mask[w]:
-        clock[w] = 0
-        dirty_ceiling[w] = 1
+        s.clock[w] = 0
+        s.dirty_ceiling[w] = 1
 
 
 @wp.kernel
-def _prep_ceiling(
-    clock: wp.array(dtype=int),
-    height: wp.array3d(dtype=float),
-    ceiling: wp.array3d(dtype=float),
-    pose: wp.array2d(dtype=wp.transform),
-    lo: wp.vec3,
-    hi: wp.vec3,
-    dx: float,
-    dirty_ceiling: wp.array(dtype=int),
-    window_max: wp.array(dtype=float),
-    busy: wp.array(dtype=int),
-    lanes: int,
-):
+def _prep_ceiling(s: _Slope, pose: wp.array2d(dtype=wp.transform), lanes: int):
     w, lane = wp.tid()
-    if clock[w] != 0 or busy[w] == 0:
+    if s.clock[w] != 0 or s.busy[w] == 0:
         return
-    side = ceiling.shape[1]
-    if dirty_ceiling[w] != 0:
+    side = s.ceiling.shape[1]
+    if s.dirty_ceiling[w] != 0:
         for k in range(lane, side * side, lanes):
-            ceiling[w, k // side, k % side] = wp.inf
-    n = height.shape[1]
-    wlo, whi = _aabb_world(pose[w, 1], lo, hi)
-    i0 = wp.clamp(int(wp.floor(wlo[0] / dx + 0.5 * float(n))) - 2, 0, n - 1)
-    i1 = wp.clamp(int(wp.floor(whi[0] / dx + 0.5 * float(n))) + 2, 0, n - 1)
-    j0 = wp.clamp(int(wp.floor(wlo[1] / dx + 0.5 * float(n))) - 2, 0, n - 1)
-    j1 = wp.clamp(int(wp.floor(whi[1] / dx + 0.5 * float(n))) + 2, 0, n - 1)
+            s.ceiling[w, k // side, k % side] = wp.inf
+    n = s.height.shape[1]
+    wlo, whi = _aabb_world(pose[w, 1], s.lo, s.hi)
+    i0 = wp.clamp(int(wp.floor(wlo[0] / s.dx + 0.5 * float(n))) - 2, 0, n - 1)
+    i1 = wp.clamp(int(wp.floor(whi[0] / s.dx + 0.5 * float(n))) + 2, 0, n - 1)
+    j0 = wp.clamp(int(wp.floor(wlo[1] / s.dx + 0.5 * float(n))) - 2, 0, n - 1)
+    j1 = wp.clamp(int(wp.floor(whi[1] / s.dx + 0.5 * float(n))) + 2, 0, n - 1)
     rows = i1 - i0 + 1
     cols = j1 - j0 + 1
     top = wp.float32(-wp.inf)
     for k in range(lane, rows * cols, lanes):
         i = i0 + k // cols
         j = j0 + k % cols
-        top = wp.max(top, height[w, i, j])
-    if top > window_max[w]:
-        wp.atomic_max(window_max, w, top)
+        top = wp.max(top, s.height[w, i, j])
+    if top > s.window_max[w]:
+        wp.atomic_max(s.window_max, w, top)
 
 
 @wp.kernel
 def _steel(
-    clock: wp.array(dtype=int),
-    ceiling: wp.array3d(dtype=float),
-    pose: wp.array2d(dtype=wp.transform),
-    points: wp.array(dtype=wp.vec3),
-    lo: wp.vec3,
-    hi: wp.vec3,
-    dx: float,
-    n: int,
-    window_max: wp.array(dtype=float),
-    has_ceiling: wp.array(dtype=int),
-    lanes: int,
+    s: _Slope, pose: wp.array2d(dtype=wp.transform), points: wp.array(dtype=wp.vec3), lanes: int
 ):
     w, lane = wp.tid()
-    if clock[w] != 0:
+    if s.clock[w] != 0:
         return
     bucket = pose[w, 1]
-    top = window_max[w]
-    wlo, _ = _aabb_world(bucket, lo, hi)
+    top = s.window_max[w]
+    wlo, _ = _aabb_world(bucket, s.lo, s.hi)
     if wlo[2] - 1.0e-5 > top:
         return
-    side = ceiling.shape[1]
-    origin = _start(bucket, dx, n, side)
-    rows = int(wp.ceil(0.4 / dx))
-    cols = int(wp.ceil(2.0 * _WIDTH / dx))
+    n, side = s.height.shape[1], s.ceiling.shape[1]
+    origin = _start(bucket, s.dx, n, side)
+    rows = int(wp.ceil(0.4 / s.dx))
+    cols = int(wp.ceil(2.0 * _WIDTH / s.dx))
     total = points.shape[0] + (rows + 1) * (cols + 1)
     hit = wp.int32(0)
     for k in range(lane, total, lanes):
@@ -140,37 +130,22 @@ def _steel(
             y = _WIDTH * (float(index % (cols + 1)) / float(cols) - 0.5)
             point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
         p = wp.transform_point(pose[w, 1], point)
-        i = int(wp.floor(p[0] / dx + 0.5 * float(n)))
-        j = int(wp.floor(p[1] / dx + 0.5 * float(n)))
+        i = int(wp.floor(p[0] / s.dx + 0.5 * float(n)))
+        j = int(wp.floor(p[1] / s.dx + 0.5 * float(n)))
         if i >= 0 and j >= 0 and i < n and j < n:
             u = i - origin[0]
             v = j - origin[1]
             if p[2] <= top and u >= 0 and u < side and v >= 0 and v < side:
                 hit = 1
-                if p[2] < ceiling[w, u, v]:
-                    wp.atomic_min(ceiling, w, u, v, p[2])
+                if p[2] < s.ceiling[w, u, v]:
+                    wp.atomic_min(s.ceiling, w, u, v, p[2])
     if hit != 0:
-        has_ceiling[w] = 1
+        s.has_ceiling[w] = 1
 
 
 @wp.func
 def _negative_zero(h: float):
     return h == 0.0 and 1.0 / h < 0.0
-
-
-@wp.struct
-class _Slope:
-    clock: wp.array(dtype=int)
-    height: wp.array3d(dtype=float)
-    compaction: wp.array3d(dtype=float)
-    surface: wp.array3d(dtype=wp.vec2)
-    ceiling: wp.array3d(dtype=float)
-    has_ceiling: wp.array(dtype=int)
-    strips: wp.array2d(dtype=wp.vec3i)
-    strip_count: wp.array(dtype=int)
-    dx: float
-    rise: float
-    rate: float
 
 
 @wp.func
@@ -319,18 +294,13 @@ def _relax_cpu(s: _Slope, pose: wp.array2d(dtype=wp.transform)):
 
 @wp.kernel
 def _commit(
-    s: _Slope,
-    step: wp.vec2i,
-    dirty_ceiling: wp.array(dtype=int),
-    with_pose: int,
-    lanes: int,
-    bed_change: wp.array(dtype=wp.float64),
+    s: _Slope, step: wp.vec2i, with_pose: int, lanes: int, bed_change: wp.array(dtype=wp.float64)
 ):
     w, lane = wp.tid()
     if s.clock[w] != 0:
         return
     if lane == 0 and with_pose != 0:
-        dirty_ceiling[w] = s.has_ceiling[w]
+        s.dirty_ceiling[w] = s.has_ceiling[w]
     slid = wp.float64(0.0)
     for k in range(lane, s.strip_count[w], lanes):
         strip = s.strips[w, k]
@@ -354,34 +324,31 @@ class Avalanche:
         lo, hi = ([-_REACH] * 3, [_REACH] * 3) if bounds is None else bounds
         lip = np.array(_TIP) + [[-0.134, -0.5 * _WIDTH, -0.124], [0, 0.5 * _WIDTH, 0]]
         lo, hi = np.minimum(lo, lip[0]), np.maximum(hi, lip[1])
-        self._lo, self._hi = wp.vec3(*lo), wp.vec3(*hi)
         reach = np.linalg.norm(np.maximum(np.abs(lo), np.abs(hi)))
         side = min(n, 2 * math.ceil(reach / dx) + 5)
-        self.surface = wp.empty((count, n, n), dtype=wp.vec2, device=self.device)
-        self.ceiling = wp.full((count, side, side), value=wp.inf, dtype=float, device=self.device)
-        self._has_ceiling = wp.zeros(count, dtype=int, device=self.device)
         self._dirty_ceiling = wp.zeros(count, dtype=int, device=self.device)
         self.busy = wp.ones(count, dtype=int, device=self.device)
-        self._window_max = wp.full(count, value=-wp.inf, dtype=float, device=self.device)
         self._dummy_pose = wp.zeros((count, 2), dtype=wp.transform, device=self.device)
-        nrows = (n + _BLOCK - 1) // _BLOCK
-        self._dirty_strip = wp.empty((count, nrows * n), dtype=wp.vec3i, device=self.device)
-        self._dirty_count = wp.zeros(count, dtype=int, device=self.device)
-        self.dx = dx
         hz = 32 if dx >= 0.1 else 64 if dx >= 0.05 else 256
         self.period = max(1, round(1 / (dt * hz)))
-        self.rate = min(1 / 8, _DIFFUSIVITY * self.period * dt / (2 * dx**2)) * _UNITS
-        self.rise = dx * (soil.friction + soil.cohesion / (soil.density * 9.81 * _SLIP_DEPTH))
+        self._slope = s = _Slope()
+        s.clock, s.dirty_ceiling = self.clock, self._dirty_ceiling
+        s.surface = wp.empty((count, n, n), dtype=wp.vec2, device=self.device)
+        self.ceiling = wp.full((count, side, side), wp.inf, dtype=float, device=self.device)
+        s.ceiling = self.ceiling
+        s.has_ceiling = wp.zeros(count, dtype=int, device=self.device)
+        s.window_max = wp.full(count, value=-wp.inf, dtype=float, device=self.device)
+        strips = math.ceil(n / _BLOCK) * n
+        s.strips = wp.empty((count, strips), dtype=wp.vec3i, device=self.device)
+        s.strip_count = wp.zeros(count, dtype=int, device=self.device)
+        s.lo, s.hi, s.dx = wp.vec3(*lo), wp.vec3(*hi), dx
+        s.rise = dx * (soil.friction + soil.cohesion / (soil.density * 9.81 * _SLIP_DEPTH))
+        s.rate = min(1 / 8, _DIFFUSIVITY * self.period * dt / (2 * dx**2)) * _UNITS
         self.change = None
-        self._is_cuda = self.device.is_cuda
-        self._slope = slope = _Slope()
-        slope.clock, slope.surface, slope.ceiling = self.clock, self.surface, self.ceiling
-        slope.has_ceiling = self._has_ceiling
-        slope.strips, slope.strip_count = self._dirty_strip, self._dirty_count
-        slope.dx, slope.rise, slope.rate = dx, self.rise, self.rate
-        self._steel_lanes = min(4096, max(512, 8192 // count)) if self._is_cuda else 1
-        self._prep_lanes = 256 if self._is_cuda else 1
-        self._commit_lanes = 512 if self._is_cuda else 1
+        cuda = self.device.is_cuda
+        self._steel_lanes = min(4096, max(512, 8192 // count)) if cuda else 1
+        self._prep_lanes = 256 if cuda else 1
+        self._commit_lanes = 512 if cuda else 1
 
     def apply(self, height, compaction, pose=None, points=None):
         self.tick()
@@ -389,74 +356,32 @@ class Avalanche:
             self.steel(height, pose, points)
         self.relax(height, compaction, pose)
 
+    def _launch(self, kernel, shape, *args):
+        wp.launch(kernel, shape, [self._slope, *args], device=self.device)
+
     def tick(self):
-        wp.launch(
-            _tick,
-            self.clock.shape,
-            [self.clock, self.period, self._has_ceiling, self._window_max, self._dirty_count],
-            device=self.device,
-        )
+        self._launch(_tick, self.clock.shape, self.period)
 
     def steel(self, height, pose, points):
         """Hold back the soil under the bucket's steel."""
-        count, n, _ = height.shape
-        wp.launch(
-            _prep_ceiling,
-            (count, self._prep_lanes),
-            [
-                self.clock,
-                height,
-                self.ceiling,
-                pose,
-                self._lo,
-                self._hi,
-                self.dx,
-                self._dirty_ceiling,
-                self._window_max,
-                self.busy,
-                self._prep_lanes,
-            ],
-            device=self.device,
-        )
-        wp.launch(
-            _steel,
-            (count, self._steel_lanes),
-            [
-                self.clock,
-                self.ceiling,
-                pose,
-                points,
-                self._lo,
-                self._hi,
-                self.dx,
-                n,
-                self._window_max,
-                self._has_ceiling,
-                self._steel_lanes,
-            ],
-            device=self.device,
-        )
+        count, lanes = len(self.clock), self._steel_lanes
+        self._slope.height, self._slope.busy = height, self.busy
+        self._launch(_prep_ceiling, (count, self._prep_lanes), pose, self._prep_lanes)
+        self._launch(_steel, (count, lanes), pose, points, lanes)
 
     def relax(self, height, compaction, pose=None):
         """Let slopes above repose run."""
         count, n, _ = height.shape
-        slope, cuda = self._slope, self._is_cuda
-        slope.height, slope.compaction = height, compaction
-        shape = (count, math.ceil(n / _BLOCK), n) if cuda else (count, n)
-        wp.launch(
-            _relax_cuda if cuda else _relax_cpu,
-            shape,
-            [slope, self._dummy_pose if pose is None else pose],
-            device=self.device,
-        )
+        self._slope.height, self._slope.compaction = height, compaction
+        active = self._dummy_pose if pose is None else pose
+        if self.device.is_cuda:
+            self._launch(_relax_cuda, (count, math.ceil(n / _BLOCK), n), active)
+            step = wp.vec2i(1, 0)
+        else:
+            self._launch(_relax_cpu, (count, n), active)
+            step = wp.vec2i(0, 1)
         lanes = self._commit_lanes
-        step = wp.vec2i(1, 0) if cuda else wp.vec2i(0, 1)
-        wp.launch(
-            _commit,
-            (count, lanes),
-            [slope, step, self._dirty_ceiling, int(pose is not None), lanes, self.change],
-            device=self.device,
-        )
+        self._launch(_commit, (count, lanes), step, int(pose is not None), lanes, self.change)
 
     def reset(self, mask=None):
         if mask is None:
@@ -466,5 +391,4 @@ class Avalanche:
         if not isinstance(mask, np.ndarray) or mask.shape != self.clock.shape or mask.dtype != bool:
             raise ValueError("Expected one boolean per world")
         selected = wp.array(mask, dtype=wp.bool, device=self.device)
-        args = [self.clock, self._dirty_ceiling, selected]
-        wp.launch(_reset, self.clock.shape, args, device=self.device)
+        self._launch(_reset, self.clock.shape, selected)
