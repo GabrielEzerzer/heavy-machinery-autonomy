@@ -1,5 +1,4 @@
 import json
-import os
 import sys
 
 import numpy as np
@@ -571,7 +570,7 @@ def test_contact_screen_matches_independent_mesh_interpolation():
     )
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
+@pytest.mark.cuda
 def test_seeded_batch_isolation_and_cpu_parity():
     jobs = [Scenario(0), Scenario(19)]
     cmds = np.stack([j.commands(challenge=True) for j in jobs], axis=1)

@@ -1,6 +1,5 @@
 """A uniform pour from the 850 mm opening, before any impact or surface spreading."""
 
-import os
 
 import numpy as np
 import pytest
@@ -12,11 +11,6 @@ WIDTH = 0.85
 G = 9.81
 DROP = G * (0.68 - 0.4 * np.tan(np.pi / 6))
 LENGTH = np.hypot(0.68, 0.4)
-
-
-@pytest.fixture(params=["cpu", "cuda:0"] if os.environ.get("HMA_TEST_CUDA") == "1" else ["cpu"])
-def device(request):
-    return request.param
 
 
 def test_shifted_catches_and_longitudinal_flux_refine_with_rate(device):

@@ -1,4 +1,3 @@
-import os
 
 import mujoco as mj
 import numpy as np
@@ -147,7 +146,7 @@ def test_depth_stream_is_separate_and_follows_the_sensor_seed():
     assert other.rng(12).random() == Scenario(8).rng(12).random() != draws[2]
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1 for OpenGL")
+@pytest.mark.cuda
 def test_rendered_depth_matches_rays_and_keeps_colour_pixels(machine):  # noqa: F811  # noqa: F811
     model, data = machine.model, machine.data
     bed = np.zeros((200, 200))

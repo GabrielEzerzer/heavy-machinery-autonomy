@@ -1,6 +1,5 @@
 """Bucket steel on a dry bed, independent of lip removal and payload forces."""
 
-import os
 from dataclasses import replace
 
 import mujoco as mj
@@ -469,7 +468,7 @@ def test_contact_worked_out_side_by_side_never_changes_the_result(grid, monkeypa
     assert skipped > 0 and (within > 0) == (rows != 0) and (without > 0 or rows is None)
 
 
-@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_graph_matches_cpu(grid):
     cpu = Bed(grid, 3)
     cpu.pose.numpy()[1, 1] = [0, 0, 1.05, 0, 1, 0, 0]
@@ -499,7 +498,7 @@ def test_cuda_graph_matches_cpu(grid):
             cpu.v.numpy()[:, 1] *= -1
 
 
-@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_contact_does_not_depend_on_the_rows_it_gets(grid, monkeypatch):
     from hma.world import shell
 

@@ -1,6 +1,5 @@
 """Force, work and ground reactions on the free machine, in SI units."""
 
-import os
 
 import mujoco as mj
 import numpy as np
@@ -204,7 +203,7 @@ def test_depth_pose_intersects_ground_with_boom_and_arm(machine):
     assert {"boom", "arm"} <= {machine.geom(j).name for _, j in d.contact.geom}
 
 
-@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_loaded_teeth_and_rollers_fit_on_device():
     m = articulated_model(600, tracks=True)
     target = np.radians([0, -26, 105, 47])

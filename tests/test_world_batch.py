@@ -1,7 +1,5 @@
 """Compare device-resident cycles with the native hydraulic reference."""
 
-import os
-
 import mujoco as mj
 import numpy as np
 import pytest
@@ -10,9 +8,7 @@ from hma.world import hydraulic, transmission
 from hma.world.cycle import Cycle, command
 from hma.world.drive import RADIUS, ROLLERS
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1"
-)
+pytestmark = pytest.mark.cuda
 
 
 def _block(world, n):

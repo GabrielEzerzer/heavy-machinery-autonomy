@@ -1,6 +1,5 @@
 """Cross-check force and motion transforms and the excavation recording on a tracked base."""
 
-import os
 
 import mujoco as mj
 import numpy as np
@@ -9,8 +8,6 @@ import pytest
 from hma.world.articulation import articulated_model
 from hma.world.dig import FPS, Dig, schedule
 from hma.world.surface import heights
-
-CUDA = pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
 
 
 def test_no_hidden_floor_or_retained_mass():
@@ -152,7 +149,7 @@ def _entry(w, number):
     assert entry
 
 
-@CUDA
+@pytest.mark.cuda
 def test_persistent_cuts_replay_and_reset(tmp_path):
     from hma.world.viewer import _Dig
 
@@ -238,7 +235,7 @@ def test_persistent_cuts_replay_and_reset(tmp_path):
         Dig(replay=path)
 
 
-@CUDA
+@pytest.mark.cuda
 def test_port_response_and_soil_isolation():
     from hma.world.batch import Batch
     from hma.world.terrain import Terrain

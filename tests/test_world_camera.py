@@ -1,4 +1,3 @@
-import os
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -106,7 +105,7 @@ def test_view_follows_house_and_excludes_viewer_annotations(world):
         assert soil.texid == soil.matid == -1
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1 for OpenGL")
+@pytest.mark.cuda
 def test_synced_soil_occludes_bucket_without_changing_dynamics(world):
     m, d = world.model, world.data
     q, v, ctrl = d.qpos.copy(), d.qvel.copy(), d.ctrl.copy()

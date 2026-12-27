@@ -1,6 +1,5 @@
 """Dry soil on isolated patches of the column bed."""
 
-import os
 
 import numpy as np
 import pytest
@@ -8,11 +7,6 @@ import pytest
 from hma.world.material import SAND, SOILS
 
 wp = pytest.importorskip("warp")
-
-
-@pytest.fixture(params=["cpu", "cuda:0"] if os.getenv("HMA_TEST_CUDA") == "1" else ["cpu"])
-def device(request):
-    return request.param
 
 
 class Bed:
@@ -209,7 +203,7 @@ def test_reset_forgets_the_bucket_of_an_interrupted_pass(device, monkeypatch, ma
         assert a.numpy()[0].tobytes() == b.numpy()[0].tobytes()
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_graph_matches_cpu_on_full_grid():
     h = np.zeros((2, 400, 400), dtype=np.float32)
     h[0, 110:121, 104:157] = -0.35

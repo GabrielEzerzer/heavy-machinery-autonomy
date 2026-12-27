@@ -1,7 +1,6 @@
 """State evidence for arbitrary drivers and independent checks of individual damaged channels."""
 
 import json
-import os
 from pathlib import Path
 
 import mujoco as mj
@@ -287,7 +286,7 @@ def test_candidate_has_fine_grid_and_both_drivers():
     assert len(_cases("campaign")) == 6
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
+@pytest.mark.cuda
 def test_lane_trace_isolation(tmp_path):
     jobs = [Scenario(2), Scenario(83)]
     env = Trials(2, dx=0.1, device="cuda:0", horizon=240)
@@ -545,7 +544,7 @@ def test_average_velocity_covers_the_steps_since_the_last_reading_or_reset(monke
     assert not world.take_velocity(8).any()
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="requires CUDA")
+@pytest.mark.cuda
 def test_cuda_average_velocity_restarts_with_its_site_and_moves_nothing():
     job = Scenario(83)
     commands = np.repeat(job.commands()[:40, None], 2, axis=1)

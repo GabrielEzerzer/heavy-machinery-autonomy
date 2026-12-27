@@ -1,4 +1,3 @@
-import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -49,7 +48,7 @@ def test_observation_and_update():
             assert np.any(old != weight.numpy())
 
 
-@pytest.mark.skipif(os.environ.get("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 @pytest.mark.parametrize("count,hz", [(1, 256), (3, 512), (3, 1024)])
 def test_schedule(count, hz):
     stride = hz // 32

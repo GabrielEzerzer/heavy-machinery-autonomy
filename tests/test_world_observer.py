@@ -1,6 +1,5 @@
 """Pressure and encoder feedback under unmeasured tool loads."""
 
-import os
 
 import mujoco as mj
 import numpy as np
@@ -64,7 +63,7 @@ def test_full_bucket_step_is_detected_after_motion_and_held(hz):
     assert abs(height[0] - height[-1]) < 0.005
 
 
-@pytest.mark.skipif(os.getenv("HMA_TEST_CUDA") != "1", reason="set HMA_TEST_CUDA=1")
+@pytest.mark.cuda
 def test_cuda_observes_only_after_motion_and_resets_one_history():
     import warp as wp
 
