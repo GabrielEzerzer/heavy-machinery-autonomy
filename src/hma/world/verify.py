@@ -135,11 +135,13 @@ def _cut_source(w, tip):
     return w.height.ravel()[ids[sources]].max(initial=-2), supported, hint
 
 
-def _lips(w):
-    d = mj.MjData(w.model)
+def _lips(w, before=0):
+    """Yield the lip's middle and direction in every frame, or as many seconds before its end."""
+    m, d = w.model, mj.MjData(w.model)
     for row in w._frames:
-        d.qpos[:] = row[: w.model.nq]
-        mj.mj_fwdKinematics(w.model, d)
+        d.qpos[:] = row[: m.nq]
+        mj.mj_integratePos(m, d.qpos, -row[m.nq : m.nq + m.nv], before)
+        mj.mj_fwdKinematics(m, d)
         yield d.site("bucket_tip").xpos.copy(), d.body("bucket").xmat.reshape(3, 3)[:, 1].copy()
 
 
@@ -209,6 +211,8 @@ def _standing_cuts(w, lips=None):
     an earlier crossing still supplies soil that stood there then, while the lip keeps moving
     forward and started the frame within a cell of it. After that, hold every sample it crossed to
     its height there, so a pickup recorded too small leaves nothing standing.
+    The cutter last saw the lip one physics step before the frame ended. A slow lip chatters, so
+    either pose may be the one that reached a sample.
     A cell with more pickup than its samples or its depth of soil could supply explains nothing
     later. Rebuilt samples are not exact, so a few grams a frame may stay unexplained, up to a
     total for the whole recording. Recordings without pickup columns yield nothing.
@@ -239,7 +243,8 @@ def _standing_cuts(w, lips=None):
         return np.where(under[at] == cells, moved[cells] - before[at], 0).repeat(_SAMPLES)
 
     path, picked = [], False
-    for frame, lip in enumerate(_lips(w) if lips is None else lips):
+    ends, earlier = (_lips(w), _lips(w, 1 / w.hz)) if lips is None else (lips, lips)
+    for frame, (lip, seen) in enumerate(zip(ends, earlier, strict=True)):
         for start, end in _follow(path, lip, dx, picked):
             cells, before = end[2:]
             floor, _ = _crossings((start, end), points(cells))
@@ -262,7 +267,10 @@ def _standing_cuts(w, lips=None):
             cut = w._cut_kg[change] / unit
             raised = [arrived(end, cells) for end in path[1:-1]]
             floor, when = _crossings(path, points(cells), raised, dx)
-            newest, _ = _crossings(path[-2:], points(cells))
+            newest = np.minimum(
+                *(_crossings((*path[-2:-1], end), points(cells))[0] for end in (path[-1], seen))
+            )
+            floor = np.where(np.isinf(when), newest, floor)
             depth = np.maximum(0, local - floor)
             reach = np.maximum(
                 depth + np.minimum(depth, _ABOVE_SOIL_M), local - newest + _ABOVE_SOIL_M
