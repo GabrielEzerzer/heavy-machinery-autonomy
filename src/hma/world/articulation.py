@@ -12,7 +12,7 @@ from hma.machine.cylinders import SWING_SPEED, SWING_TORQUE
 from hma.world.balance import PAYLOAD_CENTRE, _bodies
 from hma.world.excavator import Excavator, inspector_xml
 from hma.world.linkage import sync_linkage
-from hma.world.support import _vector
+from hma.world.support import _vector, add_soles
 
 _ATTACHED = {
     "base": (),
@@ -60,22 +60,6 @@ def _inertials(base, rig, payload_kg, tracks):
         )
 
 
-def _soles(base):
-    for side, sign in (("left", 1), ("right", -1)):
-        ET.SubElement(
-            base,
-            "geom",
-            name=f"{side}_sole",
-            type="box",
-            pos=f"0 {sign * mass.GAUGE / 2} .05",
-            size=f"{mass.TUMBLER} {mass.SHOE_WIDTH / 2} .05",
-            contype="1",
-            conaffinity="1",
-            group="3",
-            rgba="0 0 0 0",
-        )
-
-
 def articulated_model(payload_kg=0.0, *, tracks=False, soil_dx=None) -> mj.MjModel:
     """The retained load is a point fixed inside the bucket. Key 0 starts on grade."""
     if not np.isfinite(payload_kg) or payload_kg < 0:
@@ -114,7 +98,7 @@ def articulated_model(payload_kg=0.0, *, tracks=False, soil_dx=None) -> mj.MjMod
     else:
         if soil_dx is not None:
             raise ValueError("Deformable ground requires moving tracks")
-        _soles(base)
+        add_soles(base)
     ET.SubElement(
         ET.SubElement(root, "keyframe"),
         "key",

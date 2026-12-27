@@ -15,6 +15,22 @@ def _vector(values):
     return " ".join(map(str, values))
 
 
+def add_soles(base):
+    for side, sign in (("left", 1), ("right", -1)):
+        ET.SubElement(
+            base,
+            "geom",
+            name=f"{side}_sole",
+            type="box",
+            pos=f"0 {sign * GAUGE / 2} .05",
+            size=f"{TUMBLER} {SHOE_WIDTH / 2} .05",
+            contype="1",
+            conaffinity="1",
+            group="3",
+            rgba="0 0 0 0",
+        )
+
+
 def support_model(*, side_reach: bool = False) -> mj.MjModel:
     root, files = inspector_xml()
     rig = Excavator(source=(root, files))
@@ -46,19 +62,7 @@ def support_model(*, side_reach: bool = False) -> mj.MjModel:
             )
         body.extend(part.findall("geom"))
         body.extend(part.findall("site"))
-    for side, sign in (("left", 1), ("right", -1)):
-        ET.SubElement(
-            base,
-            "geom",
-            name=f"{side}_sole",
-            type="box",
-            pos=f"0 {sign * GAUGE / 2} .05",
-            size=f"{TUMBLER} {SHOE_WIDTH / 2} .05",
-            contype="1",
-            conaffinity="1",
-            group="3",
-            rgba="0 0 0 0",
-        )
+    add_soles(base)
     ET.SubElement(ET.SubElement(root, "keyframe"), "key")
     return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"), assets=files)
 

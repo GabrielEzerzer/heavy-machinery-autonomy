@@ -3,7 +3,7 @@
 import mujoco
 import numpy as np
 
-from hma.machine.collision import link_pieces, link_triangles
+from hma.machine.collision import boom_pieces, link_triangles
 
 
 def _hull_planes(model, geom):
@@ -31,7 +31,7 @@ def _hull_planes(model, geom):
 
 def test_every_boom_vertex_lies_inside_a_piece():
     spec = mujoco.MjSpec()
-    for name, points in link_pieces("boom").items():
+    for name, points in boom_pieces().items():
         spec.add_mesh(name=name, uservert=points.ravel().tolist())
         spec.worldbody.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_MESH, meshname=name)
     model = spec.compile()

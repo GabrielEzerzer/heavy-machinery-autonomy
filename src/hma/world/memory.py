@@ -232,42 +232,33 @@ class Memory:
         height = height[np.arange(len(column)), layer]
         return state, np.where(state == UNKNOWN, np.nan, height), (column, layer)
 
-    def sample(self, index):
-        """What terrain() holds at these [ix, iy] cells, without reading the rest of the map."""
-        axis = np.arange(self._n)
-        column = axis[index[0]] * self._n + axis[index[1]]
-        state, height, i = self._top(column.ravel())
+    def _view(self, column, shape):
+        state, height, i = self._top(column)
         known = state != UNKNOWN
 
         def view(a):
-            return np.where(known, a, np.nan).reshape(column.shape)
+            return np.where(known, a, np.nan).reshape(shape)
 
         return {
             "height": view(height),
             "variance": view(self._var[i]),
             "sigma": view(np.sqrt(self._var[i] + self._bias[i])),
             "seen_s": view(self._time[i]),
-            "state": state.reshape(column.shape),
+            "state": state.reshape(shape),
         }
+
+    def sample(self, index):
+        """What terrain() holds at these [ix, iy] cells, without reading the rest of the map."""
+        axis = np.arange(self._n)
+        column = axis[index[0]] * self._n + axis[index[1]]
+        return self._view(column.ravel(), column.shape)
 
     def terrain(self):
         """Highest confirmed surface per column, indexed [ix, iy]. Unseen columns stay NaN.
 
         A disturbed column keeps its last height for reference and is no measurement of now.
         """
-        state, height, i = self._top(np.arange(len(self._z)))
-        known = state != UNKNOWN
-
-        def view(a):
-            return np.where(known, a, np.nan).reshape(self._n, self._n)
-
-        return {
-            "height": view(height),
-            "variance": view(self._var[i]),
-            "sigma": view(np.sqrt(self._var[i] + self._bias[i])),
-            "seen_s": view(self._time[i]),
-            "state": state.reshape(self._n, self._n),
-        }
+        return self._view(np.arange(len(self._z)), (self._n, self._n))
 
 
 def change(before, after):
