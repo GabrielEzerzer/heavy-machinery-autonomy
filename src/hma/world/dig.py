@@ -74,6 +74,25 @@ def schedule(*, legacy=False):
     return np.vstack(rows), stages
 
 
+def _starts_ok(starts, count):
+    return (
+        starts.shape == (count + 1,)
+        and starts.dtype == np.int64
+        and starts[0] == starts[1] == 0
+        and (starts[1:] >= starts[:-1]).all()
+    )
+
+
+def _cells_ok(starts, cells, count, dx):
+    return (
+        _starts_ok(starts, count)
+        and cells.ndim == 1
+        and cells.dtype == np.int32
+        and cells.size == starts[-1]
+        and ((cells >= 0) & (cells < round(20 / dx) ** 2)).all()
+    )
+
+
 class Dig:
     scene = "dig"
     frame_dt = 1 / FPS
@@ -190,18 +209,10 @@ class Dig:
         if self.index:
             self.loads[:] = terrain.tracks.loads.numpy()[0]
             self.wrench[:] = terrain.wrench.numpy()[0, 1]
-        if (
-            not np.isfinite(self.data.qpos).all()
-            or not np.isfinite(self.data.qvel).all()
-            or not np.isfinite(self.data.ctrl).all()
-            or not np.isfinite(self.inventory).all()
-            or not np.isfinite(packets).all()
-            or not np.isfinite(self.loads).all()
-            or not np.isfinite(self.wrench).all()
-            or not np.isfinite(self.height).all()
-            or not np.isfinite(self.compaction).all()
-            or not np.isfinite(self.oil.reshape(1).view(np.float64)).all()
-            or self.data.time != self.index / FPS
+        d, oil = self.data, self.oil.reshape(1).view(np.float64)
+        states = (d.qpos, d.qvel, d.ctrl, self.inventory, packets, self.loads, self.wrench, oil)
+        if d.time != self.index / FPS or not all(
+            np.isfinite(a).all() for a in (*states, self.height, self.compaction)
         ):
             raise RuntimeError("Invalid excavation dynamics")
 
@@ -418,11 +429,7 @@ class Dig:
             or not all(
                 isinstance(a, np.ndarray) for a in (f, offsets, cells, values, packets, starts)
             )
-            or starts.shape != (count + 1,)
-            or starts.dtype != np.int64
-            or starts[0] != 0
-            or starts[1] != 0
-            or np.any(starts[1:] < starts[:-1])
+            or not _starts_ok(starts, count)
             or np.any(np.diff(starts) > 30 * self.hz)
             or packets.shape != (starts[-1], 4)
             or packets.dtype != np.float64
@@ -438,16 +445,7 @@ class Dig:
             or (f[:, -11] > self.soil.capacity + 1e-6).any()
             or np.any(np.diff(f[:, [-12, -10, -9]], axis=0) < -1e-6)
             or not np.allclose(f[:, -12], f[:, -11:-8].sum(axis=1), atol=1e-5)
-            or offsets.shape != (count + 1,)
-            or offsets.dtype != np.int64
-            or offsets[0] != 0
-            or offsets[1] != 0
-            or np.any(offsets[1:] < offsets[:-1])
-            or cells.ndim != 1
-            or cells.dtype != np.int32
-            or offsets[-1] != cells.size
-            or np.any(cells < 0)
-            or np.any(cells >= round(20 / self._dx) ** 2)
+            or not _cells_ok(offsets, cells, count, self._dx)
             or values.shape != (cells.size, 2)
             or values.dtype != np.float32
             or not np.isfinite(values).all()
@@ -492,16 +490,7 @@ class Dig:
         offsets, cells, kg = self._cut_offsets, self._cut_cells, self._cut_kg
         if (
             not all(isinstance(a, np.ndarray) for a in (offsets, cells, kg))
-            or offsets.shape != (len(self._frames) + 1,)
-            or offsets.dtype != np.int64
-            or offsets[0] != 0
-            or offsets[1] != 0
-            or np.any(offsets[1:] < offsets[:-1])
-            or cells.ndim != 1
-            or cells.dtype != np.int32
-            or cells.size != offsets[-1]
-            or np.any(cells < 0)
-            or np.any(cells >= round(20 / self._dx) ** 2)
+            or not _cells_ok(offsets, cells, len(self._frames), self._dx)
             or kg.shape != cells.shape
             or kg.dtype != np.float64
             or not np.isfinite(kg).all()
