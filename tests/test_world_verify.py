@@ -154,7 +154,6 @@ def _found(check, *args):
     return failures
 
 
-
 def _kind(failure):
     return re.sub(r" at frame \d+$", "", failure)
 
@@ -669,8 +668,11 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
         assert checks._cut_source(w, tip)[1] == 0
 
 
-def _shaved_wall(dx=0.025, passes=((0.0078, -0.15), (0.0, -0.02))):
-    """Cut a trench whose edge splits a row of cells, then shave the part still standing."""
+def _shaved_wall(dx=0.025, passes=((0.0078, -0.15), (0.0, -0.02)), pace=1 / 256, chatter=0.0):
+    """Cut a trench whose edge splits a row of cells, then shave the part still standing.
+
+    The lip can chatter forward and back on alternate steps.
+    """
     n, hz = 48, 256
     tool = Cutting(1, dx, 1 / hz, "cpu")
     tool.record_cuts(True)
@@ -681,15 +683,16 @@ def _shaved_wall(dx=0.025, passes=((0.0078, -0.15), (0.0, -0.02))):
     wrench = wp.zeros_like(velocity)
     pitch = np.radians(215)
     pose.numpy()[0, 1, 3:] = [0, np.sin(pitch / 2), 0, np.cos(pitch / 2)]
-    ends, steps = [], []
+    ends, after, steps = [], [], []
 
     def place(x, y, z, speed=0):
         pose.numpy()[0, 1, :3] = [x - 1.23 * np.sin(pitch), y, z - 1.23 * np.cos(pitch)]
         velocity.numpy()[0, 1, 3] = speed
         tool.apply(height, compaction, pose, velocity, wrench)
 
-    def keep(x, y, z):
+    def keep(x, y, z, later=0.0):
         ends.append((np.array([x, y, z]), np.array([0.0, 1.0, 0.0])))
+        after.append((np.array([x + later, y, z]), ends[-1][1]))
         cut = tool.take_cuts()[0].reshape(-1, round(20 / dx))[:n, :n].ravel()
         steps.append((height.numpy()[0].ravel().copy(), cut))
 
@@ -699,15 +702,17 @@ def _shaved_wall(dx=0.025, passes=((0.0078, -0.15), (0.0, -0.02))):
             keep(0.25, y, level)
         for frame in range(12):
             for step in range(1, 9):
-                x = 0.25 - (8 * frame + step) / hz
+                x = 0.25 - (8 * frame + step) * pace - chatter * (-1) ** step
                 place(x, y, z, -1)
-            keep(x, y, z)
+            keep(x, y, z, 2 * chatter - pace)
         place(x, y, 0.3)
         keep(x, y, 0.3)
     cuts = [np.flatnonzero(cut) for _, cut in steps]
     w = SimpleNamespace(
         job=None,
         soil=_SAND,
+        hz=hz,
+        after=after,
         _dx=dx,
         height=np.zeros((n, n)),
         _offsets=np.arange(len(steps) + 1) * n * n,
@@ -837,6 +842,63 @@ def test_lip_that_stops_moving_forward_drops_its_claim(dx, step):
         for wait in (0, 1, 100):
             later = [(ends[frame], {}, {}), *[(off, {}, {})] * wait, (off, {}, claim)]
             assert not _continued(w, ends, frame, later)
+
+
+@pytest.mark.parametrize("chatter", [-1e-4, 1e-4])
+@pytest.mark.usefixtures("exact")
+def test_slow_lip_that_chatters_can_cut_a_sample_neither_frame_reached(monkeypatch, chatter):
+    w, seen, *_ = _shaved_wall(passes=[(0.0, -0.15)], pace=6e-5, chatter=chatter)
+    monkeypatch.setattr(checks, "_lips", lambda w, before=0: seen if before else w.after)
+    assert w._cut_offsets[-1] > 0
+    assert all(checks._standing_cuts(w))
+
+
+@pytest.mark.usefixtures("exact")
+def test_recorded_velocity_cannot_put_a_hovering_lip_in_the_soil(monkeypatch):
+    w, cutting, shaved, _ = _shaved_wall()
+    hovering = [(e + [0, 0, 0.05 * (i in shaved)], a) for i, (e, a) in enumerate(cutting)]
+    monkeypatch.setattr(checks, "_lips", lambda w, before=0: cutting if before else hovering)
+    result = list(checks._standing_cuts(w))
+    assert not any(result[i] for i in shaved)
+
+
+@pytest.mark.usefixtures("exact")
+def test_small_pickup_after_a_chatter_leaves_nothing_standing(monkeypatch):
+    n, dx, across = 48, 0.025, np.array([0.0, 1.0, 0.0])
+    path = [(0.026, 0.3), (0.026, -0.15), (0.0244, -0.15), (0.0244, 0.3), (0.026, -0.12)]
+    ends = [(np.array([x, 0.0, z]), across) for x, z in [*path, (0.023, -0.12)]]
+    seen = [*ends[:2], (np.array([0.024, 0.0, -0.15]), across), *ends[3:]]
+    first, second = 0.004, 0.003
+    height = -(first + np.array([0, second])) / _SAND.density / dx**2
+    w = SimpleNamespace(
+        job=None,
+        soil=_SAND,
+        hz=256,
+        _dx=dx,
+        height=np.zeros((n, n)),
+        _offsets=np.array([0, 0, 0, 1, 1, 1, 2]),
+        _cells=np.full(2, 24 * n + 24),
+        _values=np.column_stack((height, np.zeros(2))),
+        _cut_offsets=np.array([0, 0, 0, 1, 1, 1, 2]),
+        _cut_cells=np.full(2, 24 * n + 24),
+        _cut_kg=np.array([first, second]),
+    )
+    monkeypatch.setattr(checks, "_lips", lambda w, before=0: seen if before else ends)
+    assert list(checks._standing_cuts(w)) == [True] * 5 + [False]
+
+
+def test_lip_can_be_found_a_physics_step_before_the_frame_ended():
+    w = Dig(device="cpu", dx=0.1)
+    d, tips = w.data, []
+    d.qvel[:] = np.linspace(-0.3, 0.4, w.model.nv)
+    for _ in range(2):
+        mj.mj_fwdKinematics(w.model, d)
+        tips.append(d.site("bucket_tip").xpos.copy())
+        frame = np.r_[d.qpos, d.qvel]
+        mj.mj_integratePos(w.model, d.qpos, d.qvel, 1 / 256)
+    run = SimpleNamespace(model=w.model, _frames=[frame])
+    found = [next(checks._lips(run, before))[0] for before in (1 / 256, 0)]
+    np.testing.assert_allclose(found, tips, atol=1e-9)
 
 
 @pytest.mark.parametrize(("grams", "forgiven"), [(0, 100), (0.1, 100), (48, 20), (52, 0)])
