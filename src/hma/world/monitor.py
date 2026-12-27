@@ -185,13 +185,14 @@ class Monitor:
         self.totals = wp.zeros(terrain.count, dtype=Totals, device=terrain.device)
         self.audit = None
 
-    def reset(self, data, oil, power, key=None):
+    def reset(self, data, oil, lag, power, key=None):
         if self.totals.device.is_cpu:
             self.totals.zero_()
             q = wp.array(data.qpos[None], dtype=F, copy=False, device="cpu")
             force = wp.array(data.qfrc_actuator[None], dtype=F, copy=False, device="cpu")
             sample = oil.reshape(1).view(Sample.numpy_dtype())
             oil = wp.array(sample, dtype=Sample, copy=False, device="cpu")
+            lag = wp.array(lag, dtype=F, copy=False, device="cpu")
             self.flags = np.zeros(1, dtype=np.int32)
             flags = wp.array(self.flags, dtype=int, copy=False, device="cpu")
         else:
@@ -200,7 +201,7 @@ class Monitor:
         if self.audit is not None:
             self.audit.restart(oil, key)
         self._q = q
-        self._oil, self._flags = oil, flags
+        self._oil, self._lag, self._flags = oil, lag, flags
         self._inputs = [
             F(self.dt),
             F(power),
@@ -220,7 +221,7 @@ class Monitor:
     def observe(self):
         wp.launch(_observe, len(self.totals), self._inputs, device=self.totals.device)
         if self.audit is not None:
-            self.audit.observe(self._oil, self._flags)
+            self.audit.observe(self._oil, self._lag, self._flags)
         if self.totals.device.is_cpu and self.flags[0]:
             check_balance(self.flags)
             raise RuntimeError("Invalid excavation substep. Discard run.")
@@ -288,6 +289,7 @@ def _audit(
     kg_per_m: F,
     dt: F,
     oil: wp.array[Sample],
+    lag: wp.array[F],
     inv: wp.array2d[F],
     air: wp.array[F],
     change: wp.array[F],
@@ -300,7 +302,7 @@ def _audit(
     stored[w] = s.stored
     flags[w] = flags[w] | _balance(change[w] * kg_per_m, inv, air, w)
     tolerance = F(0.02) * s.shaft * dt + F(1e-6)
-    if wp.abs(residual) > tolerance or wp.abs(residual - s.residual) > F(1e-6):
+    if not wp.abs(residual + lag[w]) <= tolerance or wp.abs(residual - s.residual) > F(1e-6):
         flags[w] = flags[w] | _ENERGY
 
 
@@ -348,12 +350,12 @@ class Audit:
         self.change.zero_()
         self.stored.assign(np.asarray(stored, dtype=float).reshape(-1).copy())
 
-    def observe(self, oil, flags):
+    def observe(self, oil, lag, flags):
         t = self.terrain
         if self.whole:
             self.end(flags)
         soil = [t.tool.inventory, t.tool.airborne, self.change]
-        args = [t.tool._kg_per_m, F(t.dt), oil, *soil, self.stored, flags]
+        args = [t.tool._kg_per_m, F(t.dt), oil, lag, *soil, self.stored, flags]
         wp.launch(_audit, t.count, args, device=t.device)
 
     def end(self, flags):
