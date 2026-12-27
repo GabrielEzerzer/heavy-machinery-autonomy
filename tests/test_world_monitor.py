@@ -157,6 +157,26 @@ def test_push_at_a_wrong_pressure_is_caught(monkeypatch, device):
             env.step(row)
 
 
+def test_wrongly_expected_pressure_cannot_excuse_itself(monkeypatch):
+    env, commands = _braking("cpu")
+    circuit = env._cpu.circuit
+    apply, sweep = circuit.apply, circuit._sweep
+
+    def push(*args, **kwargs):
+        def wrong(swept):
+            result, bypass = sweep(swept)
+            return result._replace(mean=1.05 * result.mean), bypass
+
+        circuit._sweep = wrong
+        apply(*args, **kwargs)
+        circuit._sweep = sweep
+
+    monkeypatch.setattr(circuit, "apply", push)
+    with pytest.raises(RuntimeError, match="substep hydraulic energy"):
+        for row in commands[:64]:
+            env.step(row)
+
+
 def test_work_uses_solver_force_and_not_requested_torque():
     w = Dig(device="cpu", dx=0.1)
     w.model.actuator_gear[1, 0] *= 0.5
