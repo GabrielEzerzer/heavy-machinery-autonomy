@@ -41,7 +41,7 @@ Rain, dust, sun, vibration, lens distortion, rolling shutter and texture failure
 
 ## How the map stays honest
 
-[onboard.py](../src/hma/world/onboard.py) reads the packets alone. The map starts when the gyro and accelerometer first hold still for half a second, with its origin under the swing axis. Sensor noise can delay that. On site 42 it happened 1.8 s in, after the arm had started to move. Each image uses the joint angles measured at its own exposure time. A repeated, stale, unmatched or future-dated image is refused, as is any image after the tracks turn by more than 50 mm. The machine's own nominal shape masks the boom, arm and bucket.
+[onboard.py](../src/hma/world/onboard.py) reads the packets alone. The map starts when the gyro and accelerometer first hold still for half a second, with its origin under the swing axis. Sensor noise can delay that past the scripted second of settling, so a recording holds the arm still until the map has started, for at most 5 s. Each image uses the joint angles measured at its own exposure time. A repeated, stale, unmatched or future-dated image is refused, as is any image after the tracks turn by more than 50 mm. The machine's own nominal shape masks the boom, arm and bucket.
 
 [memory.py](../src/hma/world/memory.py) keeps up to four surfaces in each 50 mm column, so the ground and a raised bucket load can share a location. Each has a height, uncertainty and time last seen. A surface disappears after four images look through it. When the measured bucket position touches the ground, or the bucket tips a load, nearby surfaces become `DISTURBED` until seen again. Ground that was never seen stays `UNKNOWN`. `terrain()` returns the highest surface in each column with its age, uncertainty and state.
 
@@ -91,7 +91,7 @@ def ground():
     return view["height"], view["state"] == CURRENT, onboard.now_s - view["seen_s"]
 ```
 
-Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old height for reference, so check the state before using it. Nothing is mapped until the gyro and accelerometer have held still for half a second. Heights are relative to the machine at that moment, about 24 mm below the site datum after it settles. No sensor reports that offset, so a driver needs a surveyed start to compare the map with its assignment. Rebuilding took about 30 ms per packet on a desktop CPU and reading `terrain()` about as long again. A control tick is 31 ms.
+Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old height for reference, so check the state before using it. Nothing is mapped until the gyro and accelerometer have held still for half a second. Hold the arm still until `onboard.start_s` is set, or the map levels itself on a moving machine. Heights are relative to the machine at that moment, about 24 mm below the site datum after it settles. No sensor reports that offset, so a driver needs a surveyed start to compare the map with its assignment. Rebuilding took about 30 ms per packet on a desktop CPU and reading `terrain()` about as long again. A control tick is 31 ms.
 
 ## Why a small map
 
