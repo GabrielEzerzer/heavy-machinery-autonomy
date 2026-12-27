@@ -2,11 +2,11 @@
 The tool pays for any increase in gravitational energy in addition to dissipative drag.
 """
 
-import mujoco as mj
 import numpy as np
 import warp as wp
 
 from hma.machine.kinematics import BUCKET_LENGTH
+from hma.world import balance
 from hma.world.balance import PAYLOAD_CENTRE
 from hma.world.cutting import _TOOTH, _WIDTH
 from hma.world.footprint import _DAMPING, _DEPTH
@@ -129,17 +129,8 @@ def _triangles(
 ):
     prefixes = tuple("bucket_" + part for part in parts)
     for i in np.flatnonzero(model.geom_bodyid == model.body("bucket").id):
-        geom = model.geom(i)
-        if not geom.name.startswith(prefixes):
-            continue
-        mesh = geom.dataid[0]
-        start = model.mesh_vertadr[mesh]
-        vertices = model.mesh_vert[start : start + model.mesh_vertnum[mesh]]
-        rotation = np.empty(9)
-        mj.mju_quat2Mat(rotation, geom.quat)
-        points = vertices @ rotation.reshape(3, 3).T + geom.pos
-        start = model.mesh_faceadr[mesh]
-        yield points[model.mesh_face[start : start + model.mesh_facenum[mesh]]]
+        if model.geom(i).name.startswith(prefixes):
+            yield balance._triangles(model, model.geom(i))
 
 
 def _samples(model, spacing):
