@@ -15,6 +15,17 @@ pytest.importorskip("warp")
 from hma.world.experiment import main, run
 from hma.world.trials import Trials, _binding, _check, _identity, _read_inputs, read_inputs
 
+LATER = ("trace", "original_attempt", "scoring")
+
+
+def signed(trial, drop=(), **changes):
+    config = json.loads(trial["config"].item())
+    for key in ("input_sha256", *drop):
+        config.pop(key, None)
+    config |= changes
+    config["input_sha256"] = _binding(config, trial["actions"], trial["claims"])
+    return dict(trial, config=np.array(json.dumps(config)))
+
 
 @pytest.fixture(scope="module")
 def recorded_trial(tmp_path_factory):
@@ -59,11 +70,7 @@ def test_replay_reports_whether_states_were_compared(recorded_trial, tmp_path, m
     assert other["scoring"]["recorded"] == scoring.rule()
     with np.load(path) as data:
         commands = dict(data)
-    config = json.loads(commands["config"].item())
-    config["schema"] = 2
-    del config["original_attempt"], config["input_sha256"], config["scoring"], config["trace"]
-    config["input_sha256"] = _binding(config, commands["actions"], commands["claims"])
-    np.savez(path, **dict(commands, config=json.dumps(config)))
+    np.savez(path, **signed(commands, LATER, schema=2))
     replay(False, "unknown", "unknown")
     np.savez(path, **recorded_trial)
     replay(True)
@@ -114,19 +121,16 @@ def test_scoring_is_bound_to_inputs_and_unknown_on_legacy_traces(
 ):
     path = tmp_path / "trial.npz"
     config = json.loads(recorded_trial["config"].item())
-    config["scoring"]["limits"]["max_off_target"] = 0.0
+    rule = config["scoring"]
+    rule["limits"]["max_off_target"] = 0.0
     np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
     with pytest.raises(ValueError, match="Invalid trial inputs"):
         read_inputs(path)
-    del config["input_sha256"], config["scoring"]["units"]["max_off_target"]
-    config["input_sha256"] = _binding(config, recorded_trial["actions"], recorded_trial["claims"])
-    np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
+    del rule["units"]["max_off_target"]
+    np.savez(path, **signed(recorded_trial, scoring=rule))
     with pytest.raises(ValueError, match="Invalid recorded scoring rule"):
         read_inputs(path)
-    config["schema"] = 2
-    del config["scoring"], config["input_sha256"], config["trace"], config["original_attempt"]
-    config["input_sha256"] = _binding(config, recorded_trial["actions"], recorded_trial["claims"])
-    np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
+    np.savez(path, **signed(recorded_trial, LATER, schema=2))
     unknown = dict(recorded=None, current=scoring.rule(), comparison="unknown")
     report = verify(path)
     assert report["failures"] == [] and report["scoring"] == unknown
@@ -207,9 +211,7 @@ def test_attempt_is_bound_and_cannot_contradict_scored_trace(recorded_trial, tmp
     np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
     with pytest.raises(ValueError, match="Invalid trial inputs"):
         read_inputs(path)
-    del config["input_sha256"]
-    config["input_sha256"] = _binding(config, recorded_trial["actions"], recorded_trial["claims"])
-    np.savez(path, **dict(recorded_trial, config=json.dumps(config)))
+    np.savez(path, **signed(recorded_trial, original_attempt=config["original_attempt"]))
     with pytest.raises(ValueError, match="original trial attempt"):
         read_inputs(path)
 
@@ -239,11 +241,7 @@ def test_reader_checks_soil_on_command_archives(recorded_trial, tmp_path):
     np.savez(path, **commands)
     with pytest.raises(ValueError, match="Missing state evidence"):
         read_inputs(path)
-    config = json.loads(commands["config"].item())
-    del config["input_sha256"]
-    config["trace"] = False
-    config["input_sha256"] = _binding(config, commands["actions"], commands["claims"])
-    commands["config"] = np.array(json.dumps(config))
+    commands = signed(commands, trace=False)
     del commands["soil"]
     np.savez(path, **commands)
     with pytest.raises(ValueError, match="soil"):
@@ -261,15 +259,13 @@ def test_reader_checks_soil_on_command_archives(recorded_trial, tmp_path):
 
 def test_reader_checks_every_lane(recorded_trial, tmp_path):
     data = recorded_trial.copy()
-    config = json.loads(data.pop("config").item())
-    config["jobs"] *= 2
-    config["site_sha256"] = _identity([Scenario(**j) for j in config["jobs"]], config["dx"])
+    config = json.loads(data["config"].item())
+    jobs = config["jobs"] * 2
+    site = _identity([Scenario(**j) for j in jobs], config["dx"])
     for key in ("actions", "issued", "signals", "mean_velocity"):
         data[key] = data[key].repeat(2, axis=1)
     data["claims"] = data["claims"].repeat(2)
-    del config["input_sha256"]
-    config["input_sha256"] = _binding(config, data["actions"], data["claims"])
-    data["config"] = json.dumps(config)
+    data = signed(data, jobs=jobs, site_sha256=site)
     data.update({"w1_" + k[3:]: v for k, v in recorded_trial.items() if k.startswith("w0_")})
     path = tmp_path / "batch.npz"
     np.savez(path, **data)
@@ -379,28 +375,21 @@ def test_depth_is_recorded_only_when_requested(recorded_trial, tmp_path):
     commands = {
         key: value
         for key, value in recorded_trial.items()
-        if key not in ("config", "signals") and not key.startswith("w0_")
+        if key != "signals" and not key.startswith("w0_")
     }
     path = tmp_path / "depth.npz"
-    for camera, depth in ((True, True), (False, True), (True, 1)):
-        config.pop("input_sha256", None)
-        config |= dict(camera=camera, depth=depth, trace=False)
-        config["input_sha256"] = _binding(config, commands["actions"], commands["claims"])
-        np.savez(path, config=json.dumps(config), **commands)
-        if camera and depth is True:
-            settings = read_inputs(path)[0]
-            assert Trials(**settings).depth
-        else:
-            with pytest.raises(ValueError):
-                read_inputs(path)
-    for depth, colour in ((True, False), (False, False), (True, 0)):
-        config.pop("input_sha256")
-        config |= dict(camera=True, depth=depth, colour=colour)
-        config["input_sha256"] = _binding(config, commands["actions"], commands["claims"])
-        np.savez(path, config=json.dumps(config), **commands)
-        if depth and colour is False:
-            settings = read_inputs(path)[0]
-            assert not Trials(**settings).colour
+    for changes, valid in (
+        (dict(camera=True, depth=True), True),
+        (dict(camera=False, depth=True), False),
+        (dict(camera=True, depth=1), False),
+        (dict(camera=True, depth=True, colour=False), True),
+        (dict(camera=True, depth=False, colour=False), False),
+        (dict(camera=True, depth=True, colour=0), False),
+    ):
+        np.savez(path, **signed(commands, trace=False, **changes))
+        if valid:
+            env = Trials(**read_inputs(path)[0])
+            assert env.depth and env.colour is changes.get("colour", True)
         else:
             with pytest.raises(ValueError):
                 read_inputs(path)

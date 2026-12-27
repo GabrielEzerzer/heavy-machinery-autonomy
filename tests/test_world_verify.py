@@ -142,6 +142,13 @@ def test_command_line_exits_on_failed_checks_and_invalid_input(
         assert stop.value.code == 1
 
 
+def _found(check, *args):
+    failures = []
+    check(*args, failures)
+    return failures
+
+
+
 def _kind(failure):
     return re.sub(r" at frame \d+$", "", failure)
 
@@ -372,9 +379,7 @@ def long_dig(request):
 
 
 def _motion(device, w, **changes):
-    failures = []
-    checks._motion(SimpleNamespace(**{**vars(w), **changes}), device, failures)
-    return failures
+    return _found(checks._motion, SimpleNamespace(**{**vars(w), **changes}), device)
 
 
 def test_sound_long_dig_passes_only_with_the_average_velocity(long_dig):
@@ -508,8 +513,7 @@ _PASS = [
 def test_each_pass_check_rejects_only_its_damage(world, recording, damage, soil, expected):
     data = deepcopy(recording.data)
     damage(world, data)
-    failures = []
-    _pass(_load(world, data, soil), 1, failures)
+    failures = _found(_pass, _load(world, data, soil), 1)
     assert {_kind(f) for f in failures} == expected
 
 
@@ -522,8 +526,7 @@ def test_packet_above_bed_cannot_vanish(recording):
     world._packets[start:end, 2][affected] += 0.4
     last = start + np.flatnonzero(affected)[-1]
     arrival = np.searchsorted(world._packet_offsets, last, side="right")
-    failures = []
-    checks._terrain_events(world, failures)
+    failures = _found(checks._terrain_events, world)
     assert failures == [f"Packet disappeared above ground at frame {arrival}"]
 
 
@@ -533,8 +536,7 @@ def test_remote_mass_transfer_cannot_cancel_by_next_tick(recording, world):
     _edit(data, 40, _SIDE, 1, until=41)
     _edit(data, 40, 39999, -1, until=41)
     w = _load(world, data)
-    failures = []
-    checks._terrain_events(w, failures)
+    failures = _found(checks._terrain_events, w)
     assert failures == ["Unexplained terrain change at frame 40"]
 
 
@@ -551,8 +553,7 @@ def test_missing_deposit_is_detected_before_next_update_restores_column(recordin
     data["cells"] = np.delete(data["cells"], drop)
     data["values"] = np.delete(data["values"], drop, axis=0)
     data["offsets"][frame + 1 :] -= 1
-    failures = []
-    checks._terrain_events(_load(world, data), failures)
+    failures = _found(checks._terrain_events, _load(world, data))
     assert failures == [f"Unbalanced local soil transfer at frame {i}" for i in (frame, frame + 1)]
 
 
@@ -564,8 +565,7 @@ def test_pile_must_form_near_landing(recording, world):
         order = np.argsort(cells[a:b])
         cells[a:b] = cells[a:b][order]
         data["values"][a:b] = data["values"][a:b][order]
-    failures = []
-    checks._terrain_events(_load(world, data), failures)
+    failures = _found(checks._terrain_events, _load(world, data))
     assert [_kind(f) for f in failures] == ["Landing away from deposit"]
 
 
@@ -585,8 +585,7 @@ def test_summary_cannot_undercut_recorded_samples(world, recording, monkeypatch,
     monkeypatch.setitem(w.summary, key, 0)
     if key == "shaft_j":
         monkeypatch.setitem(w.summary, "residual_j", 0.0)
-    errors = []
-    checks._measurements(w, errors)
+    errors = _found(checks._measurements, w)
     assert errors == [f"Recorded {key} below observed samples"]
 
 

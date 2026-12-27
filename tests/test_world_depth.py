@@ -66,24 +66,34 @@ def test_lost_frame_repeats_the_old_exposure_with_its_own_time(monkeypatch):
     np.testing.assert_array_equal(second["depth_mm"], first["depth_mm"])
 
 
-def test_depth_shares_the_delayed_exposure_and_leaves_colour_noise_alone(monkeypatch):
+@pytest.fixture
+def views(monkeypatch):
+    opened = []
+
     class View:
         def __init__(self, _):
             self.count = 0
+            opened.append(self)
+
+        def next(self):
+            self.count = self.count % 6 + 1
+            return self.count
 
         def frame(self):
-            self.count += 1
-            return np.full((180, 320, 3), 40 * self.count, np.uint8)
+            return np.full((180, 320, 3), 40 * self.next(), np.uint8)
 
         def range(self):
-            self.count += 1
-            return np.full((180, 320), float(self.count))
+            return np.full((180, 320), float(self.next()))
 
         def close(self):
-            pass
+            opened.remove(self)
 
     monkeypatch.setattr(camera, "_CabView", View)
     monkeypatch.setattr(camera, "_DepthView", View)
+    return opened
+
+
+def test_depth_shares_the_delayed_exposure_and_leaves_colour_noise_alone(monkeypatch, views):
     monkeypatch.setattr(depth, "FRAME_LOSS", 0)
     plain = camera.Camera(None, np.random.default_rng(5))
     both = camera.Camera(None, np.random.default_rng(5), depth_rng=np.random.default_rng(6))
@@ -101,24 +111,7 @@ def test_depth_shares_the_delayed_exposure_and_leaves_colour_noise_alone(monkeyp
         assert np.median(packet["depth_mm"]) == pytest.approx(1000 * exposure, rel=0.02)
 
 
-def test_depth_alone_draws_no_colour_and_delivers_the_same_packets(monkeypatch):
-    views = []
-
-    class View:
-        def __init__(self, _):
-            views.append(self)
-
-        def frame(self):
-            return np.zeros((180, 320, 3), np.uint8)
-
-        def range(self):
-            return np.full((180, 320), 3.0)
-
-        def close(self):
-            views.remove(self)
-
-    monkeypatch.setattr(camera, "_CabView", View)
-    monkeypatch.setattr(camera, "_DepthView", View)
+def test_depth_alone_draws_no_colour_and_delivers_the_same_packets(views):
     with pytest.raises(ValueError, match="colour, depth"):
         camera.Camera(None, None, colour=False)
     both = camera.Camera(None, np.random.default_rng(5), depth_rng=np.random.default_rng(6))

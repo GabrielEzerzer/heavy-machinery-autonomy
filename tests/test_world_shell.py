@@ -40,6 +40,9 @@ class Bed:
         self.f.zero_()
         self.shell.apply(self.h, self.c, self.pose, self.v, self.f)
 
+    def state(self):
+        return [a.numpy().tobytes() for a in (self.h, self.c, self.f, self.shell.stored)]
+
 
 def test_resting_runner_props_machine_with_lip_clear(grid):
     model, _ = grid
@@ -356,13 +359,7 @@ def test_lifting_clear_or_resetting_leaves_nothing_for_the_next_step(grid):
             bed.pose.numpy()[0, 1, 2] = z
             bed.v.numpy()[:, 1, 3:] = [1, 0, -0.5]
             bed.apply()
-        for a, b in (
-            (used.h, fresh.h),
-            (used.c, fresh.c),
-            (used.f, fresh.f),
-            (used.shell.stored, fresh.shell.stored),
-        ):
-            assert a.numpy().tobytes() == b.numpy().tobytes()
+        assert used.state() == fresh.state()
 
 
 @pytest.mark.parametrize("mask", [None, [True, False]])
@@ -408,13 +405,7 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
             bed.pose.numpy()[~chosen, 1, 2] = z
             bed.v.numpy()[:, 1, 3:] = velocity
             bed.apply()
-        for a, b in (
-            (used.h, fresh.h),
-            (used.c, fresh.c),
-            (used.f, fresh.f),
-            (used.shell.stored, fresh.shell.stored),
-        ):
-            assert a.numpy().tobytes() == b.numpy().tobytes()
+        assert used.state() == fresh.state()
 
 
 @pytest.mark.parametrize("rows", [None, 300, 0])
@@ -450,13 +441,7 @@ def test_contact_worked_out_side_by_side_never_changes_the_result(grid, monkeypa
             for bed in (quick, full):
                 bed.v.numpy()[:, 1] = twist
                 bed.apply()
-            for a, b in (
-                (quick.h, full.h),
-                (quick.c, full.c),
-                (quick.f, full.f),
-                (quick.shell.stored, full.shell.stored),
-            ):
-                assert a.numpy().tobytes() == b.numpy().tobytes()
+            assert quick.state() == full.state()
             work = quick.shell._work
             listed = work.total.numpy()[0], full.shell.bed.chunk_count.numpy().sum()
             assert listed[0] <= listed[1]
@@ -522,8 +507,6 @@ def test_cuda_contact_does_not_depend_on_the_rows_it_gets(grid, monkeypatch):
         for bed in beds:
             bed.v.assign(twist)
             bed.apply()
-        for name in ("h", "c", "f"):
-            assert len({getattr(bed, name).numpy().tobytes() for bed in beds}) == 1
-        assert len({bed.shell.stored.numpy().tobytes() for bed in beds}) == 1
+        assert all(bed.state() == beds[0].state() for bed in beds)
         placed = [(bed.shell._work.base.numpy() >= 0).sum() for bed in beds]
         assert min(placed[:2]) > placed[2] and placed[3] == 0
