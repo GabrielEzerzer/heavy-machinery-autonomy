@@ -9,6 +9,7 @@ import warp as wp
 
 from hma.world.cutting import _TIP, _WIDTH
 from hma.world.material import SAND
+from hma.world.shell import _start
 
 wp.set_module_options({"enable_backward": False})
 
@@ -18,15 +19,6 @@ _UNITS = 2.0**23
 _DIAGONAL = math.sqrt(2)
 _REACH = 2.0
 _BLOCK = 16
-
-
-@wp.func
-def _window_start(pose: wp.transform, dx: float, h_rows: int, h_cols: int, side: int):
-    p = wp.transform_get_translation(pose)
-    return wp.vec2i(
-        int(wp.floor(p[0] / dx + 0.5 * float(h_rows))) - side // 2,
-        int(wp.floor(p[1] / dx + 0.5 * float(h_cols))) - side // 2,
-    )
 
 
 @wp.func
@@ -93,13 +85,12 @@ def _prep_ceiling(
     if dirty_ceiling[w] != 0:
         for k in range(lane, side * side, lanes):
             ceiling[w, k // side, k % side] = wp.inf
-    h_rows = height.shape[1]
-    h_cols = height.shape[2]
+    n = height.shape[1]
     wlo, whi = _aabb_world(pose[w, 1], lo, hi)
-    i0 = wp.clamp(int(wp.floor(wlo[0] / dx + 0.5 * float(h_rows))) - 2, 0, h_rows - 1)
-    i1 = wp.clamp(int(wp.floor(whi[0] / dx + 0.5 * float(h_rows))) + 2, 0, h_rows - 1)
-    j0 = wp.clamp(int(wp.floor(wlo[1] / dx + 0.5 * float(h_cols))) - 2, 0, h_cols - 1)
-    j1 = wp.clamp(int(wp.floor(whi[1] / dx + 0.5 * float(h_cols))) + 2, 0, h_cols - 1)
+    i0 = wp.clamp(int(wp.floor(wlo[0] / dx + 0.5 * float(n))) - 2, 0, n - 1)
+    i1 = wp.clamp(int(wp.floor(whi[0] / dx + 0.5 * float(n))) + 2, 0, n - 1)
+    j0 = wp.clamp(int(wp.floor(wlo[1] / dx + 0.5 * float(n))) - 2, 0, n - 1)
+    j1 = wp.clamp(int(wp.floor(whi[1] / dx + 0.5 * float(n))) + 2, 0, n - 1)
     rows = i1 - i0 + 1
     cols = j1 - j0 + 1
     top = wp.float32(-wp.inf)
@@ -120,8 +111,7 @@ def _steel(
     lo: wp.vec3,
     hi: wp.vec3,
     dx: float,
-    h_rows: int,
-    h_cols: int,
+    n: int,
     window_max: wp.array(dtype=float),
     has_ceiling: wp.array(dtype=int),
     lanes: int,
@@ -135,7 +125,7 @@ def _steel(
     if wlo[2] - 1.0e-5 > top:
         return
     side = ceiling.shape[1]
-    origin = _window_start(bucket, dx, h_rows, h_cols, side)
+    origin = _start(bucket, dx, n, side)
     rows = int(wp.ceil(0.4 / dx))
     cols = int(wp.ceil(2.0 * _WIDTH / dx))
     total = points.shape[0] + (rows + 1) * (cols + 1)
@@ -150,9 +140,9 @@ def _steel(
             y = _WIDTH * (float(index % (cols + 1)) / float(cols) - 0.5)
             point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
         p = wp.transform_point(pose[w, 1], point)
-        i = int(wp.floor(p[0] / dx + 0.5 * float(h_rows)))
-        j = int(wp.floor(p[1] / dx + 0.5 * float(h_cols)))
-        if i >= 0 and j >= 0 and i < h_rows and j < h_cols:
+        i = int(wp.floor(p[0] / dx + 0.5 * float(n)))
+        j = int(wp.floor(p[1] / dx + 0.5 * float(n)))
+        if i >= 0 and j >= 0 and i < n and j < n:
             u = i - origin[0]
             v = j - origin[1]
             if p[2] <= top and u >= 0 and u < side and v >= 0 and v < side:
@@ -197,8 +187,7 @@ def _ceil_at(s: _Slope, w: int, i: int, j: int, origin: wp.vec2i):
 def _window(s: _Slope, pose: wp.array2d(dtype=wp.transform), w: int):
     if s.has_ceiling[w] == 0:
         return wp.vec2i(0, 0)
-    n, m = s.height.shape[1], s.height.shape[2]
-    return _window_start(pose[w, 1], s.dx, n, m, s.ceiling.shape[1])
+    return _start(pose[w, 1], s.dx, s.height.shape[1], s.ceiling.shape[1])
 
 
 @wp.func
@@ -410,7 +399,7 @@ class Avalanche:
 
     def steel(self, height, pose, points):
         """Hold back the soil under the bucket's steel."""
-        count, h_rows, h_cols = height.shape
+        count, n, _ = height.shape
         wp.launch(
             _prep_ceiling,
             (count, self._prep_lanes),
@@ -440,8 +429,7 @@ class Avalanche:
                 self._lo,
                 self._hi,
                 self.dx,
-                h_rows,
-                h_cols,
+                n,
                 self._window_max,
                 self._has_ceiling,
                 self._steel_lanes,
@@ -451,10 +439,10 @@ class Avalanche:
 
     def relax(self, height, compaction, pose=None):
         """Let slopes above repose run."""
-        count, h_rows, h_cols = height.shape
+        count, n, _ = height.shape
         slope, cuda = self._slope, self._is_cuda
         slope.height, slope.compaction = height, compaction
-        shape = (count, math.ceil(h_rows / _BLOCK), h_cols) if cuda else (count, h_rows)
+        shape = (count, math.ceil(n / _BLOCK), n) if cuda else (count, n)
         wp.launch(
             _relax_cuda if cuda else _relax_cpu,
             shape,
