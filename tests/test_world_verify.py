@@ -407,6 +407,41 @@ def test_slow_false_drift_fails_anywhere_in_a_long_dig(long_dig, start, dof):
     ]
 
 
+@pytest.fixture(scope="module", params=["cpu", "cuda:0"])
+def far_roll(request):
+    """Turn the rollers 162 rad at 1024 Hz, then let them creep too slowly to move a single."""
+    precision = float if request.param == "cpu" else np.float32
+    model = articulated_model(tracks=True)
+    speed = np.r_[np.full(270 * FPS, 0.6), np.full(100 * FPS, 1e-3)]
+    frames = np.zeros((len(speed) + 1, _NQ + model.nv))
+    frames[:, :_NQ] = model.key_qpos[0].astype(precision)
+    frames[1:, _NQ + 10 :] = speed[:, None]
+    turned = frames[0, 11:_NQ].astype(precision)
+    for frame, step in enumerate((speed / 1024).astype(precision), 1):
+        for _ in range(1024 // FPS):
+            turned += step
+        frames[frame, 11:_NQ] = turned
+    mean = frames[:, _NQ:].copy()
+    return request.param, SimpleNamespace(model=model, hz=1024, _frames=frames, _mean_velocity=mean)
+
+
+def test_rounding_of_a_far_turned_roller_is_not_a_fault(far_roll):
+    device, w = far_roll
+    drift = np.abs(w._frames[-1, 11] - w._frames[0, 11] - w._mean_velocity[:, 10].sum() / FPS)
+    assert (drift > 0.05) == (device != "cpu")
+    assert _motion(device, w) == []
+
+
+@pytest.mark.parametrize("start", [0, 4000, 9000])
+@pytest.mark.parametrize("shift", [-5e-5, 5e-5])
+def test_a_far_turned_roller_shifted_a_little_every_frame_still_fails(far_roll, start, shift):
+    device, w = far_roll
+    frames = w._frames.copy()
+    frames[start:, 13] += shift * np.arange(len(frames) - start)
+    (failure,) = _motion(device, w, _frames=frames)
+    assert _kind(failure) == "Pose disagrees with velocity"
+
+
 def _hover(world, data):
     _move(data, [(2, 2, 1)], _AT["Cut 1"], _bump(89), 0.3)
 

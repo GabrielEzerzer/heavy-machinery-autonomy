@@ -863,11 +863,28 @@ def _rounding(w, device, a, b, mean):
     return limit
 
 
+def _applied(w, device):
+    """Move positions and joints by the average velocity, rounding every physics step as recorded.
+
+    A graphics card keeps positions in single precision. At a steady speed every step can round
+    the same way, by more the further a roller has turned, and a slow enough step moves nothing.
+    """
+    precision = float if device == "cpu" else np.float32
+    start = np.delete(w._frames[:-1, : w.model.nq], np.s_[3:7], axis=1).astype(precision)
+    step = (np.delete(w._mean_velocity[1:], np.s_[3:6], axis=1) / w.hz).astype(precision)
+    end = start.copy()
+    for _ in range(w.hz // FPS):
+        end += step
+    return end.astype(float) - start
+
+
 def _motion(w, device, failures):
     """Compare every pose step with the velocities, at the frame ends if there is no average."""
     nq, nv = w.model.nq, w.model.nv
     displacement = np.empty(nv)
     drift = np.zeros(nv)
+    slides = np.r_[:3, 6:nv]
+    applied = _applied(w, device) if w._mean_velocity is not None else None
     for frame, (a, b) in enumerate(zip(w._frames[:-1], w._frames[1:], strict=True), 1):
         mj.mj_differentiatePos(w.model, displacement, 1.0, a[:nq], b[:nq])
         error = displacement - (a[nq : nq + nv] + b[nq : nq + nv]) / (2 * FPS)
@@ -876,6 +893,9 @@ def _motion(w, device, failures):
             mean = w._mean_velocity[frame]
             error = displacement - mean / FPS
             wrong |= np.any(np.abs(error) > _rounding(w, device, a, b, mean))
+            exact, rounded = error[slides], displacement[slides] - applied[frame - 1]
+            nearest = np.where(np.abs(exact) < np.abs(rounded), exact, rounded)
+            error[slides] = np.where(exact * rounded > 0, nearest, 0)
         drift += error
         if wrong or np.max(np.abs(drift)) > 0.05:
             failures.append(f"Pose disagrees with velocity at frame {frame}")
