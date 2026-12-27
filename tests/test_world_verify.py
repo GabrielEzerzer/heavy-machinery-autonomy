@@ -432,6 +432,17 @@ def test_rounding_of_a_far_turned_roller_is_not_a_fault(far_roll):
     assert _motion(device, w) == []
 
 
+@pytest.mark.parametrize(("dof", "speed"), [(0, 4e-4), (6, 2e-4)])
+def test_a_base_or_joint_that_never_moves_as_recorded_still_fails(far_roll, dof, speed):
+    device, w = far_roll
+    frames, mean = w._frames.copy(), w._mean_velocity.copy()
+    frames[:, dof + (dof > 5)] = 9 if dof == 0 else 4.5
+    frames[:, _NQ + dof] = mean[1:, dof] = 0
+    mean[1:, dof] = speed
+    (failure,) = _motion(device, w, _frames=frames, _mean_velocity=mean)
+    assert _kind(failure) == "Pose disagrees with velocity"
+
+
 @pytest.mark.parametrize("start", [0, 4000, 9000])
 @pytest.mark.parametrize("shift", [-5e-5, 5e-5])
 def test_a_far_turned_roller_shifted_a_little_every_frame_still_fails(far_roll, start, shift):
