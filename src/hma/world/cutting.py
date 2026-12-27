@@ -615,8 +615,9 @@ def _cut(
                 state.error[w] = obstruction
         flow = soil.capacity * wp.sqrt(0.5 * slide / wp.length(outlet))
         dumped = wp.min(carried, wp.float64(flow * dt))
+    taken = kg_per_m * cut
     captured = wp.min(kg_per_m * scoop, room)
-    spill = cut * kg_per_m - captured
+    spill = taken - captured
     carried += captured - dumped
     if spill > wp.float64(0.0):
         for lane in range(2):
@@ -633,7 +634,7 @@ def _cut(
         _pour(state, w, wp.vec3d(opening), width, wp.vec3d(speed), spin, dumped)
     if spill + dumped > wp.float64(0.0):
         state.cursor[w] = (state.cursor[w] + flight.STREAMS) % state.particles.shape[1]
-    inventory[w, 0] += cut * kg_per_m
+    inventory[w, 0] += taken
     inventory[w, 1] = carried
     inventory[w, 2] += spill
     inventory[w, 3] += dumped
