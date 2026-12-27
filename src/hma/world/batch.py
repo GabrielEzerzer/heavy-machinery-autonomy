@@ -113,6 +113,8 @@ class Batch:
             self._measured_inertia = wp.empty_like(self.d.qvel)
             self._history = wp.empty(count, dtype=gpu.Observer)
             self._position = wp.empty(count, dtype=gpu.Six)
+            self._expected = wp.zeros(count, dtype=gpu.Ports)
+            self._lag = wp.zeros(count, dtype=wp.float64)
             self._samples = wp.empty(count, dtype=gpu.Sample)
             packed = wp.types.vector(hydraulic.SAMPLE.itemsize // 8, wp.float64)
             self.oil = self._samples.view(packed).view(wp.float64)
@@ -147,7 +149,7 @@ class Batch:
             if self.terrain is not None:
                 self.terrain.reset(mask)
             if self.monitor is not None:
-                self.monitor.reset(self.d, self._samples, self._power, key)
+                self.monitor.reset(self.d, self._samples, self._lag, self._power, key)
             if self._velocity_sum is not None:
                 for w in np.flatnonzero(keys == 0).tolist():
                     self._velocity_sum[w].zero_()
@@ -223,6 +225,7 @@ class Batch:
                     self._inertia,
                     self._samples,
                     self._position,
+                    self._expected,
                     d.ctrl,
                 ],
             )
@@ -242,7 +245,9 @@ class Batch:
                     d.qpos,
                     d.qvel,
                     d.ctrl,
+                    self._expected,
                     self._samples,
+                    self._lag,
                     d.overflow,
                 ],
             )

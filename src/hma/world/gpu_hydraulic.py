@@ -261,6 +261,7 @@ def apply(
     inertia: wp.array2d[float],
     oil: wp.array[Sample],
     position: wp.array[Six],
+    expected: wp.array[Ports],
     ctrl: wp.array2d[float],
 ):
     w = wp.tid()
@@ -323,9 +324,12 @@ def apply(
     s.shaft = shaft
     s.limited = limited
     torque = Six()
+    means = Ports()
     for i in range(12):
         end, mean, relief, makeup, bypass = _sweep(s, i, rates[i] * dt, dt)
+        means[i] = mean
         torque[i // 2] += mean * jac[i]
+    expected[w] = means
     for j in range(4):
         ctrl[w, j] = float(torque[j])
     for j in range(2 * ROLLERS):
@@ -348,11 +352,14 @@ def settle(
     q: wp.array2d[float],
     v: wp.array2d[float],
     ctrl: wp.array2d[float],
+    expected: wp.array[Ports],
     oil: wp.array[Sample],
+    lag: wp.array[F],
     overflow: wp.array[int],
 ):
     w = wp.tid()
     s = oil[w]
+    gap = F(0.0)
     previous = s.stored
     s.loss = s.shaft
     s.stored = F(0.0)
@@ -365,6 +372,7 @@ def settle(
             i = 2 * j + k
             swept = SCALE[i] * (length - position[w][j])
             end, mean, relief, makeup, bypass = _sweep(s, i, swept, dt)
+            gap += (expected[w][i] - mean) * swept
             old = s.pressure[i]
             opened = s.command[i] == F(0.0)
             drain = old if opened else F(0.0)
@@ -384,6 +392,7 @@ def settle(
     for j in range(14):
         s.work += F(ctrl[w, j]) * (F(q[w, j + 7]) - F(before[w, j + 7]))
     s.residual = (s.shaft - s.loss) * dt - s.work - (s.stored - previous)
+    lag[w] = gap
     oil[w] = s
     valid = wp.isfinite(s.residual) and wp.isfinite(s.volume_error)
     for j in range(21):
