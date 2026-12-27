@@ -853,6 +853,40 @@ def test_slow_lip_that_chatters_can_cut_a_sample_neither_frame_reached(monkeypat
     assert all(checks._standing_cuts(w))
 
 
+@pytest.mark.usefixtures("exact")
+def test_recorded_velocity_cannot_put_a_hovering_lip_in_the_soil(monkeypatch):
+    w, cutting, shaved, _ = _shaved_wall()
+    hovering = [(e + [0, 0, 0.05 * (i in shaved)], a) for i, (e, a) in enumerate(cutting)]
+    monkeypatch.setattr(checks, "_lips", lambda w, before=0: cutting if before else hovering)
+    result = list(checks._standing_cuts(w))
+    assert not any(result[i] for i in shaved)
+
+
+@pytest.mark.usefixtures("exact")
+def test_small_pickup_after_a_chatter_leaves_nothing_standing(monkeypatch):
+    n, dx, across = 48, 0.025, np.array([0.0, 1.0, 0.0])
+    path = [(0.026, 0.3), (0.026, -0.15), (0.0244, -0.15), (0.0244, 0.3), (0.026, -0.12)]
+    ends = [(np.array([x, 0.0, z]), across) for x, z in [*path, (0.023, -0.12)]]
+    seen = [*ends[:2], (np.array([0.024, 0.0, -0.15]), across), *ends[3:]]
+    first, second = 0.004, 0.003
+    height = -(first + np.array([0, second])) / _SAND.density / dx**2
+    w = SimpleNamespace(
+        job=None,
+        soil=_SAND,
+        hz=256,
+        _dx=dx,
+        height=np.zeros((n, n)),
+        _offsets=np.array([0, 0, 0, 1, 1, 1, 2]),
+        _cells=np.full(2, 24 * n + 24),
+        _values=np.column_stack((height, np.zeros(2))),
+        _cut_offsets=np.array([0, 0, 0, 1, 1, 1, 2]),
+        _cut_cells=np.full(2, 24 * n + 24),
+        _cut_kg=np.array([first, second]),
+    )
+    monkeypatch.setattr(checks, "_lips", lambda w, before=0: seen if before else ends)
+    assert list(checks._standing_cuts(w)) == [True] * 5 + [False]
+
+
 def test_lip_can_be_found_a_physics_step_before_the_frame_ended():
     w = Dig(device="cpu", dx=0.1)
     d, tips = w.data, []

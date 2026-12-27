@@ -18,6 +18,7 @@ _SETTLED_KG = 0.001
 _RUNNERS = ("bucket_runner_1", "bucket_runner_2", "bucket_runner_3")
 _HALF_LIP_M = 0.425
 _TIE_M = 2e-6
+_CHATTER_M = 1e-3
 _ABOVE_SOIL_M = 0.01
 _SAMPLES = 16
 _SPIN_RAD_S = 0.01
@@ -167,10 +168,10 @@ def _follow(path, lip, lag, picked):
     return passed
 
 
-def _beneath(a, b, n, dx):
-    """List the cells around the stretch swept between two lip poses."""
+def _beneath(lips, n, dx):
+    """List the cells around the stretch swept between lip poses."""
     ends = np.array(
-        [lip[0] + side * lip[1] for lip in (a, b) for side in (-_HALF_LIP_M, _HALF_LIP_M)]
+        [lip[0] + side * lip[1] for lip in lips for side in (-_HALF_LIP_M, _HALF_LIP_M)]
     )
     lo = np.floor(ends[:, :2].min(axis=0) / dx + n / 2).astype(int).clip(0, n - 1)
     hi = np.floor(ends[:, :2].max(axis=0) / dx + n / 2).astype(int).clip(0, n - 1)
@@ -212,7 +213,8 @@ def _standing_cuts(w, lips=None):
     forward and started the frame within a cell of it. After that, hold every sample it crossed to
     its height there, so a pickup recorded too small leaves nothing standing.
     The cutter last saw the lip one physics step before the frame ended. A slow lip chatters, so
-    either pose may be the one that reached a sample.
+    either pose may be the one that reached a sample. That pose rests on the recorded velocity, so
+    ignore it more than 1 mm from the frame's end.
     A cell with more pickup than its samples or its depth of soil could supply explains nothing
     later. Rebuilt samples are not exact, so a few grams a frame may stay unexplained, up to a
     total for the whole recording. Recordings without pickup columns yield nothing.
@@ -238,24 +240,30 @@ def _standing_cuts(w, lips=None):
         return (centres[:, None] + lattice).reshape(-1, 2)
 
     def arrived(end, cells):
-        under, before = end[2:]
+        under, before = end[2:4]
         at = np.searchsorted(under, cells).clip(max=len(under) - 1)
         return np.where(under[at] == cells, moved[cells] - before[at], 0).repeat(_SAMPLES)
+
+    def swept(start, end, cells):
+        return np.minimum(*(_crossings((start, lip), points(cells))[0] for lip in (end, end[4])))
 
     path, picked = [], False
     ends, earlier = (_lips(w), _lips(w, 1 / w.hz)) if lips is None else (lips, lips)
     for frame, (lip, seen) in enumerate(zip(ends, earlier, strict=True)):
         for start, end in _follow(path, lip, dx, picked):
-            cells, before = end[2:]
-            floor, _ = _crossings((start, end), points(cells))
+            cells, before = end[2:4]
+            floor = swept(start, end, cells)
             local = level(cells)
             limit = floor + (moved[cells] - before)[:, None]
             high = local > limit + _ABOVE_SOIL_M
             held = high.any(axis=1)
             samples[cells[held]] = np.where(high, limit, local)[held]
             mean[cells[held]] = height[cells[held]]
-        under = _beneath(path[-2] if len(path) > 1 else lip, lip, n, dx)
-        path[-1] = *lip, under, moved[under]
+        shift, turn = (np.linalg.norm(a - b) for a, b in zip(seen, lip, strict=True))
+        seen = seen if shift + _HALF_LIP_M * turn < _CHATTER_M else lip
+        start = path[-2:][0]
+        under = _beneath((start, lip, seen), n, dx)
+        path[-1] = *lip, under, moved[under], seen
         change = slice(*w._cut_offsets[frame : frame + 2])
         cells = w._cut_cells[change]
         supplied, picked = True, len(cells) > 0
@@ -267,10 +275,8 @@ def _standing_cuts(w, lips=None):
             cut = w._cut_kg[change] / unit
             raised = [arrived(end, cells) for end in path[1:-1]]
             floor, when = _crossings(path, points(cells), raised, dx)
-            newest = np.minimum(
-                *(_crossings((*path[-2:-1], end), points(cells))[0] for end in (path[-1], seen))
-            )
-            floor = np.where(np.isinf(when), newest, floor)
+            newest = swept(start, path[-1], cells)
+            floor = np.minimum(floor, newest)
             depth = np.maximum(0, local - floor)
             reach = np.maximum(
                 depth + np.minimum(depth, _ABOVE_SOIL_M), local - newest + _ABOVE_SOIL_M
