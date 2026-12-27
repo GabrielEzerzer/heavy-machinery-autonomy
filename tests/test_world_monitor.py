@@ -76,6 +76,109 @@ def test_balanced_loss_cannot_hide_false_actuator_work(monkeypatch):
     assert env.finish()[0]["positive_work_j"] > 0
 
 
+def _braking(device):
+    """Drive off from rest at 1.4 m/s for one second, then stop the belts at once."""
+    from hma.world.scenario import Scenario
+    from hma.world.trials import Trials
+
+    class Level(Scenario):
+        def bed(self, dx):
+            return np.zeros((round(20 / dx),) * 2, np.float32)
+
+    env = Trials(dx=0.1, device=device)
+    env.reset([Level(1)])
+    start = env.state()[0][0, 7:11]
+    stow = np.radians([0, -55, 140, 98])
+    commands = np.zeros((100, 1, 6))
+    commands[:, 0, :4] = start + (stow - start) * np.minimum(1, np.arange(100) / 64)[:, None]
+    commands[64:96, 0, 4:] = 1.4
+    return env, commands
+
+
+def test_hard_braking_is_not_an_energy_fault(device):
+    env, commands = _braking(device)
+    for row in commands:
+        env.step(row)
+    summary = env._engine.monitor.read()
+    assert summary["max_step_residual_fraction"][0] > 0.04
+    assert abs(summary["residual_j"][0]) < 1e-3 * summary["shaft_j"][0]
+
+
+@pytest.mark.parametrize("tick", [10, 80, 96])
+@pytest.mark.parametrize("fault", ["loss", "stored", "lag"])
+def test_small_leak_is_caught_even_while_braking(monkeypatch, tick, fault):
+    env, commands = _braking("cpu")
+    circuit = env._cpu.circuit
+    settle = circuit.settle
+
+    def damage(data):
+        settle(data)
+        if env.tick == tick:
+            s = circuit.sample
+            leak = 0.025 * s["shaft"] * circuit.dt
+            if fault == "lag":
+                circuit.lag += leak
+            else:
+                s[fault] += leak / (circuit.dt if fault == "loss" else 1)
+                s["residual"] -= leak
+
+    monkeypatch.setattr(circuit, "settle", damage)
+    with pytest.raises(RuntimeError, match="substep hydraulic energy"):
+        for row in commands:
+            env.step(row)
+    assert env.tick == tick
+
+
+def test_push_at_a_wrong_pressure_is_caught(monkeypatch, device):
+    import warp as wp
+
+    if device == "cpu":
+        from hma.world.dig import mj as solver
+    else:
+        from hma.world.batch import mjw as solver
+
+    @wp.kernel
+    def push(ctrl: wp.array2d[float]):
+        w, j = wp.tid()
+        ctrl[w, j] *= 1.05
+
+    name = "mj_step2" if device == "cpu" else "step2"
+    step = getattr(solver, name)
+
+    def advance(model, data):
+        if device == "cpu":
+            data.ctrl *= 1.05
+        else:
+            wp.launch(push, data.ctrl.shape, [data.ctrl], device=device)
+        step(model, data)
+
+    monkeypatch.setattr(solver, name, advance)
+    env, commands = _braking(device)
+    with pytest.raises(RuntimeError, match="substep hydraulic energy"):
+        for row in commands[:64]:
+            env.step(row)
+
+
+def test_wrongly_expected_pressure_cannot_excuse_itself(monkeypatch):
+    env, commands = _braking("cpu")
+    circuit = env._cpu.circuit
+    apply, sweep = circuit.apply, circuit._sweep
+
+    def push(*args, **kwargs):
+        def wrong(swept):
+            result, bypass = sweep(swept)
+            return result._replace(mean=1.05 * result.mean), bypass
+
+        circuit._sweep = wrong
+        apply(*args, **kwargs)
+        circuit._sweep = sweep
+
+    monkeypatch.setattr(circuit, "apply", push)
+    with pytest.raises(RuntimeError, match="substep hydraulic energy"):
+        for row in commands[:64]:
+            env.step(row)
+
+
 def test_work_uses_solver_force_and_not_requested_torque():
     w = Dig(device="cpu", dx=0.1)
     w.model.actuator_gear[1, 0] *= 0.5
@@ -218,13 +321,13 @@ def test_the_soil_each_kernel_reports_is_all_that_changes(monkeypatch):
     start = audit.initial.numpy()[0]
     observe, worst, used, flown = audit.observe, [], set(), []
 
-    def compare(oil, flags):
+    def compare(oil, lag, flags):
         audit.change.numpy()[0] = moved = sum(p.numpy()[0] for p in parts.values())
         bed = sum(a.numpy().sum(dtype=float) for a in (terrain.height, terrain.compaction))
         worst.append(abs(start + moved - bed))
         used.update(name for name in parts if parts[name].numpy()[0])
         flown.append(terrain.tool.airborne.numpy()[0])
-        observe(oil, flags)
+        observe(oil, lag, flags)
 
     monkeypatch.setattr(audit, "observe", compare)
     for row in commands:
@@ -240,10 +343,10 @@ def test_soil_that_no_kernel_reports_is_caught_when_the_bed_is_weighed(sign):
 
     env, audit, commands = _dig(2)
     env.step(commands[0])
-    flags = env._engine.monitor._flags
-    oil = env._engine.monitor._oil
+    monitor = env._engine.monitor
+    flags = monitor._flags
     env._terrain.height.numpy()[0, 10, 10] += sign * 0.05
-    audit.observe(oil, flags)
+    audit.observe(monitor._oil, monitor._lag, flags)
     assert not flags.numpy()[0] & _MASS
     audit.end(flags)
     assert flags.numpy()[0] & _MASS

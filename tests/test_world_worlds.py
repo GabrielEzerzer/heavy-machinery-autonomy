@@ -42,6 +42,7 @@ class Batch:
             overflow=wp.zeros(count, dtype=int, device="cpu"),
         )
         self.samples = wp.zeros(count, dtype=Sample, device="cpu")
+        self.lag = wp.zeros(count, dtype=monitor.F, device="cpu")
         for name in ("shaft", "loss"):
             self.samples.numpy()[name] = pumps.AUXILIARY
         self.terrain = Terrain(model, count, 0.1, "cpu", SAND)
@@ -90,7 +91,7 @@ class Batch:
         inputs += [t.tracks.loads, self.samples, self.monitor.totals, d.overflow]
         for _ in commands:
             wp.launch(monitor._observe, self.count, inputs, device="cpu")
-            self.monitor.audit.observe(self.samples, d.overflow)
+            self.monitor.audit.observe(self.samples, self.lag, d.overflow)
         shown = getattr(self, "report", None)
         self._gather()
         kept = {name: getattr(t if name in SOIL[:2] else t.tool, name) for name in soil}

@@ -186,7 +186,9 @@ class Dig:
                 if self._velocity_sum is not None:
                     self._velocity_sum[:] = 0
                 self.circuit = hydraulic.Circuit(self.model, self.data)
-                self.monitor.reset(self.data, self.circuit.sample, self.circuit.power)
+                self.monitor.reset(
+                    self.data, self.circuit.sample, self.circuit.lag, self.circuit.power
+                )
             self._sample()
         update_surface(self.model, self.height)
 
