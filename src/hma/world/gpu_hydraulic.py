@@ -261,7 +261,6 @@ def apply(
     inertia: wp.array2d[float],
     oil: wp.array[Sample],
     position: wp.array[Six],
-    expected: wp.array[Ports],
     ctrl: wp.array2d[float],
 ):
     w = wp.tid()
@@ -324,12 +323,9 @@ def apply(
     s.shaft = shaft
     s.limited = limited
     torque = Six()
-    means = Ports()
     for i in range(12):
         end, mean, relief, makeup, bypass = _sweep(s, i, rates[i] * dt, dt)
-        means[i] = mean
         torque[i // 2] += mean * jac[i]
-    expected[w] = means
     for j in range(4):
         ctrl[w, j] = float(torque[j])
     for j in range(2 * ROLLERS):
@@ -349,10 +345,10 @@ def settle(
     dt: F,
     position: wp.array[Six],
     before: wp.array2d[float],
+    speed: wp.array2d[float],
     q: wp.array2d[float],
     v: wp.array2d[float],
     ctrl: wp.array2d[float],
-    expected: wp.array[Ports],
     oil: wp.array[Sample],
     lag: wp.array[F],
     overflow: wp.array[int],
@@ -367,12 +363,15 @@ def settle(
     s.work = F(0.0)
     for j in range(6):
         length, slope = _geometry(q, w, j)
+        start, lever = _geometry(before, w, j)
+        rate = lever * _coordinate(speed, w, 6, j)
         c = COMPLIANCE[j]
         for k in range(2):
             i = 2 * j + k
             swept = SCALE[i] * (length - position[w][j])
             end, mean, relief, makeup, bypass = _sweep(s, i, swept, dt)
-            gap += (expected[w][i] - mean) * swept
+            _, expected, _, _, _ = _sweep(s, i, SCALE[i] * rate * dt, dt)
+            gap += (expected - mean) * swept
             old = s.pressure[i]
             opened = s.command[i] == F(0.0)
             drain = old if opened else F(0.0)

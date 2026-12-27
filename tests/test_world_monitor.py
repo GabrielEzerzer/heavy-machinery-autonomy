@@ -129,18 +129,31 @@ def test_small_leak_is_caught_even_while_braking(monkeypatch, tick, fault):
     assert env.tick == tick
 
 
-def test_push_that_the_oil_did_not_give_is_caught(monkeypatch):
-    env, commands = _braking("cpu")
-    circuit = env._cpu.circuit
-    apply = circuit.apply
+def test_push_at_a_wrong_pressure_is_caught(monkeypatch, device):
+    import warp as wp
 
-    def push(data, *args, **kwargs):
-        apply(data, *args, **kwargs)
-        data.ctrl *= 1.1
+    from hma.world import batch, dig
 
-    monkeypatch.setattr(circuit, "apply", push)
+    @wp.kernel
+    def push(ctrl: wp.array2d[float]):
+        w, j = wp.tid()
+        ctrl[w, j] *= 1.05
+
+    solver = dig.mj if device == "cpu" else batch.mjw
+    name = "mj_step2" if device == "cpu" else "step2"
+    step = getattr(solver, name)
+
+    def advance(model, data):
+        if device == "cpu":
+            data.ctrl *= 1.05
+        else:
+            wp.launch(push, data.ctrl.shape, [data.ctrl], device=device)
+        step(model, data)
+
+    monkeypatch.setattr(solver, name, advance)
+    env, commands = _braking(device)
     with pytest.raises(RuntimeError, match="substep hydraulic energy"):
-        for row in commands:
+        for row in commands[:64]:
             env.step(row)
 
 

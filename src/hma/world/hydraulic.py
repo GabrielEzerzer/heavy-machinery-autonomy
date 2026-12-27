@@ -148,7 +148,7 @@ class Circuit:
             self.brake.fill(0)
         if command.shape != (6, 2) or not ((command >= 0) & (command <= transmission.LIMIT)).all():
             raise ValueError("Expected twelve valve pressure requests within port limits")
-        self.qpos = data.qpos[7:].copy()
+        self.before = data.qpos.copy(), data.qvel.copy()
         rate = jac * transmission.rates(data.qvel)[:, None]
         self.open_return = command == 0
         s = self.sample
@@ -177,7 +177,6 @@ class Circuit:
         self.start = np.where(self.open_return, 0, old)
         self.net = (supply.flow - s["return_flow"]) * self.dt
         predicted, _ = self._sweep(rate * self.dt)
-        self.expected = predicted.mean
         data.ctrl[:] = transmission.torques(jac, predicted.mean)
 
     def _sweep(self, swept):
@@ -191,14 +190,18 @@ class Circuit:
         """Settle the oil from the strokes that really happened.
 
         The machine was pushed at the pressure expected from its speed. lag is the energy in J
-        by which that push exceeds the work of the settled oil over the same swept volume.
+        by which that push exceeds the work of the settled oil over the same swept volume. It is
+        worked out afresh from the state before the step, so a push at a wrong pressure shows.
         """
         s = self.sample
+        qpos, qvel = self.before
+        rate = transmission.lever(qpos) * transmission.rates(qvel)[:, None]
+        expected = self._sweep(rate * self.dt)[0].mean
         position = transmission.volume(data.qpos)
         swept = position - self.position
         self.position = position
         result, s["bypass"] = self._sweep(swept)
-        self.lag[0] = np.sum((self.expected - result.mean) * swept)
+        self.lag[0] = np.sum((expected - result.mean) * swept)
         drain = s["pressure"] - self.start
         s["loss"] += np.sum(
             (s["rail"] - result.mean) * (s["flow"] - s["bypass"])
@@ -218,5 +221,5 @@ class Circuit:
         s["pressure"] = result.pressure
         previous = float(s["stored"])
         s["stored"] = chambers.energy(result.pressure, COMPLIANCE)
-        s["work"] = data.ctrl @ (data.qpos[7:] - self.qpos)
+        s["work"] = data.ctrl @ (data.qpos[7:] - qpos[7:])
         s["residual"] = (s["shaft"] - s["loss"]) * self.dt - s["work"] - (s["stored"] - previous)
