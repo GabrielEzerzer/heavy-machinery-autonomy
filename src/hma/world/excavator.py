@@ -1,6 +1,8 @@
 """Stationary ZX120 inspection rig. Poses are prescribed in radians without a dynamics step."""
 
 import xml.etree.ElementTree as ET
+from copy import deepcopy
+from functools import cache
 
 import mujoco as mj
 import numpy as np
@@ -41,6 +43,14 @@ def _clearance_shapes(asset, base, upper, boom):
     for name, points in boom_pieces().items():
         ET.SubElement(asset, "mesh", name=name, vertex=" ".join(map(str, points.ravel())))
         ET.SubElement(boom, "geom", type="mesh", mesh=name, **hidden)
+
+
+@cache
+def _foundation():
+    """The foundation's meshes never change, so they are made once. Callers copy the parts."""
+    parts, files = [ET.Element("part") for _ in range(3)], {}
+    foundation(*parts, files)
+    return parts, files
 
 
 def inspector_xml() -> tuple[ET.Element, dict[str, bytes]]:
@@ -100,7 +110,10 @@ def inspector_xml() -> tuple[ET.Element, dict[str, bytes]]:
     base = ET.SubElement(world, "body", name="base")
     upper = ET.SubElement(base, "body", name="upper", pos=f"0 0 {kinematics.SWING_HEIGHT}")
     ET.SubElement(upper, "joint", name="swing", axis="0 0 1")
-    foundation(asset, base, upper, files)
+    parts, made = _foundation()
+    for target, part in zip((asset, base, upper), parts, strict=True):
+        target.extend(deepcopy(part))
+    files.update(made)
     parent = upper
     offsets = (kinematics.BOOM_PIVOT, (0, 0, kinematics.BOOM_LENGTH), (0, 0, kinematics.ARM_LENGTH))
     for (name, limits), offset in zip(kinematics.JOINT_LIMITS.items(), offsets, strict=True):
