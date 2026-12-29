@@ -77,6 +77,16 @@ The viewer draws the contact heights at cell centres. The flat border is scenery
 - The [controller](../src/hma/world/hydraulic.py) estimates attachment load from measured port pressures, changes in joint speed and nominal dynamics with a 25 ms filter. Changing the hidden soil force alone leaves requests unchanged until measurements respond. Base acceleration can bias the estimate. The simulated measurements are ideal. Zero travel commands use belt speed and its integral to hold the brakes. The integral has a 70 ms time constant and a torque limit. Reversal above 30 mm/s clears the correction.
 - The run stops if the bucket or track bounds leave the bed, base tilt exceeds 60° or soil intersects a sampled point on the belly, boom, arm or upper guard. A [clearance check](../src/hma/world/clearance.py) rejects potential implement interference with the base or house on both rigid and deformable ground. These conservative checks discard the run. They do not model impacts, rollover or every linkage.
 
+### When a cut spills instead of filling the bucket
+
+The [cutting model](../src/hma/world/cutting.py) compares the slopes from the load centre to the lip and through the open mouth. It tests the steeper downhill route. For dry sand, the model predicts sliding if that route slopes down from horizontal by more than the soil’s friction angle. Only the lip route includes extra resistance from cohesion and adhesion to steel. This resistance depends on the load.
+
+If the predicted sliding acceleration is positive, the entire new cut spills at the sides. Otherwise, soil swept into the bucket can fill the space available at the start of the step. Only then does the model check how rotation and outlet burial affect discharge. A buried outlet can therefore keep the old load in the bucket while the whole new cut spills.
+
+Whether a real bucket can loosen soil this way and stay empty, or keep a partial load without taking in more, remains uncertain. [Plow experiments](https://arxiv.org/pdf/1107.5494#page=2) measured a mound ahead of a blade with fins that prevented side loss. [Bucket tests in lunar soil simulant](https://ntrs.nasa.gov/citations/20210024616) measured mass over whole digging arcs. Neither gives the fraction retained during a steep cut, so the model keeps the slide test as an assumption.
+
+To test it, drag empty and partly loaded buckets at fixed angles on both sides of the predicted threshold, with the outlet clear and buried. Distinguish the original load from newly cut soil. Weigh the new soil retained, the mound ahead and the side spill separately.
+
 ### Parking and material transfer
 
 On fresh reference sand at 256 Hz with 100 mm cells, apply 10 kN horizontally at the bucket tip for one second after settling. The table gives forward base motion during the pull. The locked case constrains the rollers for this comparison only.
