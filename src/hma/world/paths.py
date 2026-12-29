@@ -111,32 +111,75 @@ def written(name, hz, *, offset=(0, 0), yaw=0):
     return pose, [(row[0], end) for row, end in zip(stages, ends, strict=True)]
 
 
-def recorded(path, hz):
-    """Bucket pose along a recorded dig until its last load is dumped, joined between frames."""
+def _frames(path):
+    """Bucket pose, its rate of change, cut and held soil in each frame up to the last dump."""
     import mujoco as mj
 
-    from hma.world.dig import FPS, Dig
+    from hma.world.dig import Dig
 
     dig = Dig(replay=path)
-    stages = dig._stages
+    d, stages = dig.data, dig._stages
     count = len(stages) - stages[::-1].index("Dump 2")
     body = dig.model.body("bucket").id
-    knots, rates, speed = np.empty((count + 1, 7)), np.empty((count + 1, 7)), np.empty(6)
+    pose, rate, speed = np.empty((count + 1, 7)), np.empty((count + 1, 7)), np.empty(6)
+    soil = np.empty((count + 1, 2))
     for i in range(count + 1):
         if i:
             dig.step()
-        d = dig.data
         mj.mj_objectVelocity(dig.model, d, mj.mjtObj.mjOBJ_XBODY, body, speed, 0)
         w, x, y, z = d.xquat[body]
-        knots[i] = *d.xpos[body], x, y, z, w
-        rates[i] = *speed[3:], *_spin(speed[:3], knots[i, 3:])
-        if i and knots[i, 3:] @ knots[i - 1, 3:] < 0:
-            knots[i, 3:] *= -1
-            rates[i, 3:] *= -1
-    pose = _hermite(np.arange(count + 1) / FPS, knots, rates, np.arange(count * hz // FPS + 1) / hz)
+        pose[i] = *d.xpos[body], x, y, z, w
+        rate[i] = *speed[3:], *_spin(speed[:3], pose[i, 3:])
+        if i and pose[i, 3:] @ pose[i - 1, 3:] < 0:
+            pose[i, 3:] *= -1
+            rate[i, 3:] *= -1
+        soil[i] = dig.inventory[:2]
+    ends = [(s, i + 1) for i, s in enumerate(stages[:count]) if stages[i + 1] != s]
+    return pose, rate, soil, ends, (dig._dx, dig.hz)
+
+
+def recorded(path, hz):
+    """Bucket pose along a recorded dig until its last load is dumped, joined between frames."""
+    from hma.world.dig import FPS
+
+    pose, rate, _, ends, _ = _frames(path)
+    count = len(pose) - 1
+    pose = _hermite(np.arange(count + 1) / FPS, pose, rate, np.arange(count * hz // FPS + 1) / hz)
     pose[:, 3:] /= np.linalg.norm(pose[:, 3:], axis=1)[:, None]
-    ends = [i for i in range(1, count + 1) if stages[i - 1] != (stages + [None])[i]]
-    return pose, [(stages[i - 1], i * hz // FPS) for i in ends]
+    return pose, [(stage, i * hz // FPS) for stage, i in ends]
+
+
+def _from_line(points, line):
+    """Distance of each point from a line joining many points."""
+    a, step = line[:-1], np.diff(line, axis=0)
+    away = points[:, None] - a
+    along = (away * step).sum(axis=2) / np.maximum((step**2).sum(axis=1), 1e-12)
+    return np.linalg.norm(away - along.clip(0, 1)[:, :, None] * step, axis=2).min(axis=1)
+
+
+def commanded(paths):
+    """What the machines themselves cut, and how far each lip was from the first machine's lip at
+    the same time, and from the nearest point that lip passed within a second of the stage.
+    """
+    from hma.world.dig import FPS
+
+    result, first = [], None
+    for path in paths:
+        pose, _, soil, ends, (dx, hz) = _frames(path)
+        lip = pose[:, :3] + [_turned(p[3:], np.array([0, 0, BUCKET_LENGTH])) for p in pose]
+        first = lip if first is None else first
+        rows, start = [], 0
+        for stage, end in ends:
+            cut, held = soil[end].tolist()
+            a, b = lip[start : end + 1], first[start : end + 1]
+            near = first[max(0, start - FPS) : end + FPS]
+            row = {"stage": stage, "cut_kg": cut, "held_kg": held}
+            row["lip_gap_mm"] = float(np.linalg.norm(a - b, axis=1).max() * 1000)
+            row["path_gap_mm"] = float(_from_line(a, near).max() * 1000)
+            rows.append(row)
+            start = end
+        result.append({"path": path, "cell_mm": dx * 1000, "hz": hz, "rows": rows})
+    return result
 
 
 def _spin(omega, q):
@@ -316,7 +359,9 @@ def main():
         report.append({"path": source, "place": place, "cell_mm": dx * 1000, "hz": hz, **result})
         failures += [f"{source} {place or ''} at {dx * 1000:g} mm, {hz} Hz: {f}" for f in flags]
     identity = provenance(args.device)
-    print(json.dumps({**identity, "cases": report, "failures": failures}, indent=2))
+    machines = commanded(args.recording)
+    report = {**identity, "commanded": machines, "cases": report, "failures": failures}
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

@@ -77,6 +77,21 @@ def test_undamaged_two_pass_recording_passes_every_check(recording):
         assert event["delivery_kg"] == pytest.approx(event["carry_kg"], abs=0.1)
 
 
+def test_following_the_recorded_bucket_alone_picks_up_the_recorded_load(recording):
+    from hma.world.paths import Bed, follow, recorded
+
+    dig = Dig(replay=recording.path)
+    pose, _ = recorded(recording.path, dig.hz)
+    first = int((dig._frames[:, -12] > 0).argmax())
+    start, stop = (frame * dig.hz // FPS for frame in (first - 4, first + 60))
+    bed = Bed(dig.model, 0.1, dig.hz, size=20)
+    (row,), _ = follow(bed, pose[start : stop + 1], [("cut", stop - start)])
+    dig.step(first + 60)
+    assert dig.inventory[1] > 50
+    assert row["cut_kg"] == pytest.approx(dig.inventory[0], rel=0.01)
+    assert row["held_kg"] == pytest.approx(dig.inventory[1], rel=0.01)
+
+
 def test_reference_comparison_limits_change_and_needs_a_passing_reference(recording):
     reference = recording.result
     assert reference["resistance_includes_weight"] is False
