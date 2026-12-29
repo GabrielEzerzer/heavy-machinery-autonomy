@@ -1,22 +1,28 @@
-# Experiment: race ways of running the suite on GitHub's machines. Not for main.
+# Experiment: profile the slowest tests on GitHub's machines. Not for main.
 name: ci
 
 on:
   push:
-    branches: [experiment/ci-layouts]
+    branches: [experiment/ci-profile]
 
 permissions:
   contents: read
 
 jobs:
-  race:
+  profile:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3]
-        layout: [serial, spread, slow1, slow2, rest, slow1-spread, slow2-spread, rest-spread]
+        include:
+          - {name: verify, args: "tests/test_world_verify.py::test_undamaged_two_pass_recording_passes_every_check"}
+          - {name: verify-rest, args: "tests/test_world_verify.py"}
+          - {name: hydraulic, args: "tests/test_world_hydraulic.py::test_device_and_rate"}
+          - {name: idle, args: "tests/test_world_idle.py -k lowered_slowly"}
+          - {name: shell, args: "tests/test_world_shell.py"}
+          - {name: monitor, args: "tests/test_world_monitor.py"}
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,22 +30,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install with uv
-        run: |
-          time python -m pip install -q uv
-          time uv pip install --system torch --index-url https://download.pytorch.org/whl/cpu
-          time uv pip install --system -e ".[dev,train]" pytest-xdist
-          python -c "import torch; assert torch.version.cuda is None"
-      - name: Suite
-        run: |
-          lscpu | grep -E "Model name|^CPU\(s\)|Thread|L3"
-          one="tests/test_world_verify.py tests/test_world_monitor.py tests/test_world_trials.py"
-          two="tests/test_world_hydraulic.py tests/test_world_idle.py tests/test_world_shell.py"
-          case "${{ matrix.layout }}" in
-            slow1*) files="$one" ;;
-            slow2*) files="$two" ;;
-            rest*) files="tests $(printf -- '--ignore=%s ' $one $two)" ;;
-            *) files="tests" ;;
-          esac
-          case "${{ matrix.layout }}" in *spread) files="$files -n 4 --dist loadfile" ;; esac
-          time pytest -q --durations=25 $files
+      - run: |
+          python -m pip install -q uv
+          uv pip install -q --system torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install -q --system -e ".[dev,train]"
+      - run: python tests/prof.py out.prof -q --durations=15 ${{ matrix.args }}
