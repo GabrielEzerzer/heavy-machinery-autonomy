@@ -28,6 +28,7 @@ def provenance(device):
     return dict(
         revision=revision,
         source_sha256=digest.hexdigest(),
+        resistance_includes_weight=False,
         versions=[f"{p}=={version(p)}" for p in packages],
         device=str(device),
     )

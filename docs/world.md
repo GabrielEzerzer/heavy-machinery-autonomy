@@ -133,14 +133,16 @@ Loose and dense sand densities approximate the dry unit weights in [FHWA Table 5
 
 The default uses 25 mm cells and 256 physics steps per second. Repeat the reference script from Python with `Dig(dx=0.025, hz=256)` from [hma.world.dig](../src/hma/world/dig.py). Set `device="cpu"` for the CPU reference. With distributed discharge and a shared steel contact footprint, the [candidate comparison](verification.md) on CUDA gave the following results on sand. The difference is relative to the second load at 1,024 Hz.
 
-| Steps/s | Cell | First load | Second load | Total cut | Positive motor work | Peak resistance | Second load difference |
+The [original comparison](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/tree/2f90234) measured the peak force after adding the carried soil’s weight and before adding payload inertia. This also applies to the interrupted trial below. Current runs subtract the weight from the vertical force before taking the magnitude of the lip and shell force. The machine still feels the full load. The old peak alone cannot tell us the corrected peak, which may occur at a different step.
+
+| Steps/s | Cell | First load | Second load | Total cut | Positive motor work | Peak with weight | Second load difference |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 256 | 50 mm | 319.3 kg | 185.9 kg | 511.7 kg | 194.1 kJ | 21.48 kN | -8.2% |
 | 256 | 25 mm | 322.0 kg | 193.0 kg | 521.4 kg | 195.2 kJ | 20.93 kN | -4.7% |
 | 512 | 25 mm | 316.6 kg | 200.4 kg | 523.7 kg | 195.6 kJ | 21.16 kN | -1.1% |
 | 1,024 | 25 mm | 314.2 kg | 202.5 kg | 523.6 kg | 195.7 kJ | 21.18 kN | Reference |
 
-The default run delivered 515.0 kg. The interrupted trial stopped with 218.6 kg held and 149.6 kg in flight. Its 50 mm and 25 mm results differed by less than 1.2% in cut, release, carried mass, positive work and peak resistance.
+The default run delivered 515.0 kg. The interrupted trial stopped with 218.6 kg held and 149.6 kg in flight. Its 50 mm and 25 mm results differed by less than 1.2% in cut, release, carried mass, positive work and peak force including weight.
 
 The finer spatial check uses local patches at 256 Hz. All 23 measurements on the 25 mm grid passed against 12.5 mm cells. The translated push required 534.97 J against 586.45 J (8.78% low). The repeated 30° and 45° pushes required 127.69 J and 127.50 J against 120.53 J and 118.90 J (5.95% and 7.23% high). The largest interpolated cheek depth was 36.6 mm. Sampling only the nearest column gave 72.6 mm during the 30° reversal, with at most 2.05 cm² above 50 mm in that pass. The largest wall profile RMS difference was 8.1 mm, with a pointwise difference of up to 50.8 mm. These comparisons cover the measured paths and offsets. They do not establish pointwise agreement at a sharp edge.
 

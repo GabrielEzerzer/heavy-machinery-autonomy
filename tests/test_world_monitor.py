@@ -186,21 +186,24 @@ def test_work_uses_solver_force_and_not_requested_torque():
         w.step()
 
 
-def test_resistance_excludes_payload_and_keeps_intermediate_peak(monkeypatch):
+@pytest.mark.parametrize("kg", [0, 50])
+@pytest.mark.parametrize("contact", [0, 500])
+def test_resistance_excludes_payload_and_keeps_intermediate_peak(monkeypatch, kg, contact):
     w = Dig(device="cpu", dx=0.1)
     terrain = w.terrain
     apply = terrain.shell.apply
 
     def load(*args):
         apply(*args)
-        if w.data.time == 1 / w.hz:
-            terrain.wrench.numpy()[0, 1, 3:] = [300, 400, 0]
+        if contact and w.data.time == 1 / w.hz:
+            terrain.wrench.numpy()[0, 1, 3:] += [300, 0, 400]
 
     monkeypatch.setattr(terrain.shell, "apply", load)
-    terrain.tool.inventory.numpy()[0, :2] = 50
+    terrain.tool.inventory.numpy()[0, :2] = kg
     w.step()
-    assert w.tool_force > 0
-    assert w.monitor.read()["peak_resistance_n"][0] == 500
+    if kg:
+        assert w.tool_force > 0
+    assert w.monitor.read()["peak_resistance_n"][0] == pytest.approx(contact, abs=1e-4)
     w.reset()
     assert w.monitor.read()["peak_resistance_n"][0] == 0
 
