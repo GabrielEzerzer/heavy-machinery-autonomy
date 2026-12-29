@@ -1,18 +1,29 @@
 """Integrated checks of the static inspection rig against the drawing and joint geometry."""
 
+import xml.etree.ElementTree as ET
+
 import glfw
 import mujoco as mj
 import numpy as np
 import pytest
 
 from hma.machine.kinematics import forward_kinematics
-from hma.world.excavator import POSES, Excavator
+from hma.world.excavator import POSES, Excavator, inspector_xml
 from hma.world.viewer import _Inspector
 
 
 @pytest.fixture(scope="module")
 def machine():
     return Excavator()
+
+
+def test_editing_one_machine_leaves_the_next_unchanged():
+    root, files = inspector_xml()
+    before, meshes = ET.tostring(root), dict(files)
+    root.find("worldbody/body").clear()
+    files.clear()
+    root, files = inspector_xml()
+    assert ET.tostring(root) == before and files == meshes
 
 
 def test_reference_poses(machine):
