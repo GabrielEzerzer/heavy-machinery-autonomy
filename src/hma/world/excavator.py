@@ -1,6 +1,8 @@
 """Stationary ZX120 inspection rig. Poses are prescribed in radians without a dynamics step."""
 
 import xml.etree.ElementTree as ET
+from copy import deepcopy
+from functools import cache
 
 import mujoco as mj
 import numpy as np
@@ -44,6 +46,13 @@ def _clearance_shapes(asset, base, upper, boom):
 
 
 def inspector_xml() -> tuple[ET.Element, dict[str, bytes]]:
+    """Return a copy the caller may edit. The machine never changes, so its meshes are made once."""
+    root, files = _inspector()
+    return deepcopy(root), files.copy()
+
+
+@cache
+def _inspector():
     root = ET.fromstring(scene_xml("empty"))
     root.remove(root.find("keyframe"))
     root.find("statistic").attrib.update(center="2 0 1.8", extent="11")
