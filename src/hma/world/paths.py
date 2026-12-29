@@ -309,8 +309,11 @@ def compare(case, fine):
     result, failures = [], []
     for row, other in zip(rows, reference, strict=True):
         row = dict(row)
-        change = row.pop("ground") - other["ground"]
-        row["ground_rms_mm"] = float(np.sqrt(np.mean(change[other["ground"] != 0] ** 2)) * 1000)
+        ground = row.pop("ground")
+        change = ground - other["ground"]
+        worked = (ground != 0) | (other["ground"] != 0)
+        rms = np.sqrt((change**2).sum() / max(worked.sum(), 1))
+        row["ground_rms_mm"] = float(rms * 1000)
         row["ground_max_mm"] = float(np.abs(change).max() * 1000)
         row["difference"] = {}
         for key, limit in LIMITS.items():
@@ -361,7 +364,7 @@ def main():
         failures += [f"{source} {place or ''} at {dx * 1000:g} mm, {hz} Hz: {f}" for f in flags]
     identity = provenance(args.device)
     report = {**identity, "commanded": machines, "cases": report, "failures": failures}
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

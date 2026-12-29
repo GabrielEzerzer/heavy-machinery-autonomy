@@ -82,3 +82,5 @@ def test_comparison_reports_each_quantity_and_the_mass_balance():
     result, _ = compare(([moved], trace + [0, 2]), ([row], trace))
     assert result["rows"][0]["ground_rms_mm"] == pytest.approx(30)
     assert (result["cut_gap_kg"], result["held_gap_kg"]) == (0, 2)
+    level = {**row, "ground": np.zeros((1, 2))}
+    assert compare(([level], trace), ([level], trace))[0]["rows"][0]["ground_rms_mm"] == 0
