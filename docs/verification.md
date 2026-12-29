@@ -86,7 +86,7 @@ Two runs of the same commands at different cell sizes or timesteps differ for tw
 
 The three written paths cover entry, level carry, lift and level dump, a 250 mm sideways push, and a steep loosening pass followed by a deeper cut. Each runs aligned with the grid and turned 30° between cells. The reference is 12.5 mm at 1,024 Hz. The report gives cut and held soil at matching times, soil raised above grade, ridge height, ground shape on 100 mm squares, work, peak force and mass balance after each stage. Loads and work flag above 10% and peak force above 20%, as a share of the reference's largest value on that path.
 
-To explain runs that disagree, record the same commands at each setting with the finest first, then follow every recorded path at every setting.
+To explain runs that disagree, record the same commands at each setting with the finest first, then follow every recorded path at every setting. The soil comes from the recording. Here the reference is 25 mm at 1,024 Hz on the same path.
 
 ```sh
 python -c "from hma.world.dig import Dig; Dig(hz=1024, dx=0.025).record('../fine.npz')"

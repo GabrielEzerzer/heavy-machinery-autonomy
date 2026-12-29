@@ -135,7 +135,7 @@ def _frames(path):
             rate[i, 3:] *= -1
         soil[i] = dig.inventory[:2]
     ends = [(s, i + 1) for i, s in enumerate(stages[:count]) if stages[i + 1] != s]
-    return pose, rate, soil, ends, (dig._dx, dig.hz)
+    return pose, rate, soil, ends, (dig._dx, dig.hz, dig.material)
 
 
 def recorded(path, hz):
@@ -165,7 +165,7 @@ def commanded(paths):
 
     result, first = [], None
     for path in paths:
-        pose, _, soil, ends, (dx, hz) = _frames(path)
+        pose, _, soil, ends, (dx, hz, material) = _frames(path)
         lip = pose[:, :3] + [_turned(p[3:], np.array([0, 0, BUCKET_LENGTH])) for p in pose]
         first = lip if first is None else first
         rows, start = [], 0
@@ -178,7 +178,8 @@ def commanded(paths):
             row["path_gap_mm"] = float(_from_line(a, near).max() * 1000)
             rows.append(row)
             start = end
-        result.append({"path": path, "cell_mm": dx * 1000, "hz": hz, "rows": rows})
+        setting = {"material": material, "cell_mm": dx * 1000, "hz": hz}
+        result.append({"path": path, **setting, "rows": rows})
     return result
 
 
@@ -328,7 +329,7 @@ def compare(case, fine):
 
 
 def _measure(case):
-    source, place, (dx, hz), device, material = case
+    source, place, material, (dx, hz), device = case
     soil = SOILS[material]
     with redirect_stdout(sys.stderr):
         model = articulated_model(tracks=True, soil_dx=0.025)
@@ -345,22 +346,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recording", nargs="+", default=[], help="follow recorded digs instead")
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--material", choices=SOILS, default="sand")
+    parser.add_argument("--material", choices=SOILS, help="soil for written paths, sand if omitted")
     parser.add_argument("--jobs", type=int, default=1, help="cases to run at once")
     args = parser.parse_args()
-    if args.recording:
-        sources, settings = [(path, None) for path in args.recording], SETTINGS[1:]
-    else:
-        sources, settings = list(product(PATHS, PLACES)), SETTINGS
-    cases = [(*s, cell, args.device, args.material) for cell, s in product(settings, sources)]
+    if args.recording and args.material:
+        parser.error("a recorded dig keeps its own material")
     with redirect_stdout(sys.stderr), ProcessPoolExecutor(args.jobs) as pool:
+        machines, settings = commanded(args.recording), SETTINGS[1:] if args.recording else SETTINGS
+        sources = [(m["path"], None, m["material"]) for m in machines]
+        sources = sources or [(*s, args.material or "sand") for s in product(PATHS, PLACES)]
+        cases = [(*s, setting, args.device) for setting, s in product(settings, sources)]
         measured = dict(zip(cases, pool.map(_measure, cases), strict=True))
-        machines = commanded(args.recording)
     report, failures = [], []
     for case in cases:
-        source, place, (dx, hz), *shared = case
-        result, flags = compare(measured[case], measured[source, place, settings[0], *shared])
-        report.append({"path": source, "place": place, "cell_mm": dx * 1000, "hz": hz, **result})
+        *path, (dx, hz), device = case
+        source, place, material = path
+        result, flags = compare(measured[case], measured[*path, settings[0], device])
+        setting = {"material": material, "cell_mm": dx * 1000, "hz": hz}
+        report.append({"path": source, "place": place, **setting, **result})
         failures += [f"{source} {place or ''} at {dx * 1000:g} mm, {hz} Hz: {f}" for f in flags]
     identity = provenance(args.device)
     report = {**identity, "commanded": machines, "cases": report, "failures": failures}
