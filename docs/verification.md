@@ -36,6 +36,7 @@ python -m pip install -e ".[dev]"
 python -m hma.world.qualify ../quick --profile smoke
 python -m hma.world.qualify ../candidate --profile candidate --device cuda:0
 python -m hma.world.refinement > ../patch.json
+python -m hma.world.paths --jobs 8 > ../paths.json
 python -m hma.world.qualify ../movement --profile campaign --device cuda:0
 ```
 
@@ -45,6 +46,7 @@ python -m hma.world.qualify ../movement --profile campaign --device cuda:0
 | Every push | CPU suite, including a complete 72 s reference at 100 mm and damaged recordings | Have events, invariants or rejection paths regressed? |
 | Simulation PR | Candidate at 25 mm and 256, 512 and 1,024 Hz, plus 50 mm at 256 Hz. Interrupted trial at 25 and 50 mm | Are both passes and a different driver stable under refinement? |
 | Contact or discharge change | Local patches from 100 to 12.5 mm, narrow receivers, rotating pours and camera views | Does the result depend on column boundaries, orientation or outlet sampling? |
+| Runs with the same commands disagree, or soil contact changes | [Fixed bucket paths](#separate-the-path-from-the-soil) from 100 to 12.5 mm and 256 to 1,024 Hz | Did the soil calculation change the result, or did the bucket go somewhere else? |
 | Camera, depth or map change | [Cut, raised and parked surveys](vision.md#run-the-comparison) on training sites, with the OpenGL tests enabled | Does the map follow real change, ignore no change and admit what it cannot see? |
 | Before changing the driver, scoring rule or accepted simulation | Six validation sites crossed with six uniform soils at 100 mm. Repeat flagged cases at working resolution | Can a change of site, material or command expose a fault? |
 
@@ -77,6 +79,26 @@ For [trial recordings](trials.md#run-the-same-site-twice), check the original ba
 Recorded hydraulic, work, resistance and tilt extrema must cover the samples retained at decision times. Older recordings lack velocities and retain only a partial three-frame check.
 
 Read the JSON status before using the numbers. `failed` means a check failed, `inspect` withholds acceptance for contact review and `incomplete` means required evidence is missing or inconsistent. All three exit unsuccessfully. A comparison outside tolerance calls for investigation. In the patch report inspect `failures` by case and cell size, including coarse grids. A successful command alone does not qualify every grid. In the campaign inspect each job's `complete`, `timeout` and `false_finish` separately. A valid unfinished job is an ordinary outcome.
+
+### Separate the path from the soil
+
+Two runs of the same commands at different cell sizes or timesteps differ for two reasons. The soil is calculated differently, and its reaction sends the bucket somewhere else. `hma.world.paths` moves the bucket along one fixed path through level sand, with every soil exchange active and no machine to push back. What remains is the soil calculation.
+
+The three written paths cover entry, level carry, lift and level dump, a 250 mm sideways push, and a steep loosening pass followed by a deeper cut. Each runs aligned with the grid and turned 30° between cells. The reference is 12.5 mm at 1,024 Hz. The report gives cut and held soil at matching times, soil raised above grade, ridge height, ground shape on 100 mm squares, work, peak force and mass balance after each stage. Loads and work flag above 10% and peak force above 20% of the reference in that stage. A stage worth less than a quarter of the path's largest value is measured against that quarter. Cut and held soil also flag when they differ by more than 10% of their largest value at any moment.
+
+To explain runs that disagree, record the same commands at each setting with the finest first, then follow every recorded path at every setting. The soil comes from the recording. Here the reference is 25 mm at 1,024 Hz on the same path.
+
+```sh
+python -c "from hma.world.dig import Dig; Dig(hz=1024, dx=0.025).record('../fine.npz')"
+python -c "from hma.world.dig import Dig; Dig(hz=256, dx=0.1).record('../coarse.npz')"
+python -m hma.world.paths --recording ../fine.npz ../coarse.npz --jobs 8 > ../paths.json
+```
+
+`commanded` holds each machine's own loads and the distance of its lip from the first machine's, both at the same time and to the nearest point on that path. A path followed at the setting it was recorded at must return that machine's own load within 1%, or the report flags it. If it does not, nothing else in the report means much. Otherwise compare paths at one setting for the effect of the path, and settings on one path for the effect of the soil calculation.
+
+On sand, cut and held loads on 25 mm cells stayed within 1% of the reference at all three timesteps, and work and peak force within 9%. The exception is the light loosening drag at 256 Hz, where steel work was 12% high. Loads in undisturbed ground barely depend on the grid, even at 100 mm. Steel forces and disturbed ground do. At 100 mm, steel work and peak force reached about twice the reference and the load held after loosening fell by up to 11%. In the recorded dig, all of the first-pass spread came from the path. In the second pass, 100 mm cells held 49 kg less than 25 mm at 1,024 Hz. Between 32 and 35 kg of that came through the path and the rest through the soil calculation.
+
+A fixed path cannot show whether a machine could follow it. The reference is a finer calculation of the same model, not a measurement of sand. Recordings hold 32 poses a second, joined by smooth curves, so faster chatter is lost.
 
 ### Reproduce a disagreement
 
