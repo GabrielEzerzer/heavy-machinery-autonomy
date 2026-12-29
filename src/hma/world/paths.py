@@ -1,0 +1,323 @@
+"""Drive the bucket along one fixed path at several cell sizes and timesteps.
+Run with python -m hma.world.paths. The machine, tracks and controller are absent.
+"""
+
+import argparse
+import json
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import redirect_stdout
+from itertools import product
+
+import numpy as np
+import warp as wp
+
+from hma.machine.kinematics import BUCKET_LENGTH
+from hma.world.articulation import articulated_model
+from hma.world.balance import PAYLOAD_CENTRE
+from hma.world.material import SAND, SOILS
+from hma.world.recording import provenance
+
+SETTINGS = (
+    (0.0125, 1024),
+    (0.025, 1024),
+    (0.025, 512),
+    (0.025, 256),
+    (0.05, 1024),
+    (0.05, 256),
+    (0.1, 256),
+)
+PLACES = {"aligned": ((0, 0), 0), "turned": ((0.017, -0.009), 30)}
+LIMITS = dict(cut_kg=0.1, held_kg=0.1, raised_kg=0.1, lip_j=0.1, steel_j=0.1, peak_n=0.2)
+_BLOCK = 0.1
+_START = (2.0, 0, 0.1, 115)
+_PULL = (
+    ("entry", 2.0, 0.6, 0, -0.1, 115),
+    ("turn", 1.0, 0.2, 0, -0.1, 122),
+    ("carry", 2.0, -1.4, 0, -0.1, 122),
+)
+_CURL = ("curl", 1.5, -2.0, 0, 0.35, 155)
+
+PATHS = {
+    "load": (
+        _START,
+        *_PULL,
+        _CURL,
+        ("lift", 1.5, -2.0, 0, 1.4, 167),
+        ("dump", 2.5, -1.4, 0, 1.4, 90),
+        ("settle", 1.0, -1.4, 0, 1.4, 90),
+    ),
+    "push": (
+        _START,
+        *_PULL,
+        ("push", 0.75, -1.4, 0.25, -0.1, 122),
+        ("back", 0.75, -1.4, 0, -0.1, 122),
+        _CURL,
+    ),
+    "loosen": (
+        (2.0, 0, 0.1, 108),
+        ("loosen", 2.0, 0.6, 0, -0.1, 108),
+        ("drag", 2.0, -1.4, 0, -0.1, 108),
+        ("clear", 1.0, -1.6, 0, 0.4, 108),
+        ("return", 2.5, 2.0, 0, 0.4, 115),
+        ("again", 2.0, 0.6, 0, -0.16, 115),
+        ("turn", 1.0, 0.2, 0, -0.16, 122),
+        ("follow", 2.0, -1.4, 0, -0.16, 122),
+        _CURL,
+    ),
+}
+
+
+def _hermite(times, knots, tangents, t):
+    i = (times.searchsorted(t, side="right") - 1).clip(0, len(times) - 2)
+    h = np.diff(times)[i][:, None]
+    u = (t - times[i])[:, None] / h
+    return (
+        (1 + 2 * u) * (1 - u) ** 2 * knots[i]
+        + u * (1 - u) ** 2 * h * tangents[i]
+        + u**2 * (3 - 2 * u) * knots[i + 1]
+        + u**2 * (u - 1) * h * tangents[i + 1]
+    )
+
+
+def _tangents(times, knots):
+    """Harmonic means never overshoot, so a level stretch between two knots stays level."""
+    secant = np.diff(knots, axis=0) / np.diff(times)[:, None]
+    a, b = secant[:-1], secant[1:]
+    result = np.zeros_like(knots)
+    np.divide(2 * a * b, a + b, out=result[1:-1], where=a * b > 0)
+    return result
+
+
+def written(name, hz, *, offset=(0, 0), yaw=0):
+    """Bucket pose at every physics step of a written path, and the last step of each stage."""
+    first, *stages = PATHS[name]
+    knots = np.array([first, *(row[2:] for row in stages)], dtype=float)
+    times = np.r_[0, np.cumsum([row[1] for row in stages])]
+    ends = [round(t * hz) for t in times[1:]]
+    x, y, z, pitch = _hermite(times, knots, _tangents(times, knots), np.arange(ends[-1] + 1) / hz).T
+    pitch, turn = np.radians(pitch + 90), np.radians(yaw)
+    x -= BUCKET_LENGTH * np.sin(pitch)
+    s, c, a, b = np.sin(turn / 2), np.cos(turn / 2), np.sin(pitch / 2), np.cos(pitch / 2)
+    pose = np.stack(
+        [
+            offset[0] + np.cos(turn) * x - np.sin(turn) * y,
+            offset[1] + np.sin(turn) * x + np.cos(turn) * y,
+            z - BUCKET_LENGTH * np.cos(pitch),
+            *(-s * a, c * a, s * b, c * b),
+        ],
+        axis=1,
+    )
+    return pose, [(row[0], end) for row, end in zip(stages, ends, strict=True)]
+
+
+def recorded(path, hz):
+    """Bucket pose along a recorded dig until its last load is dumped, joined between frames."""
+    import mujoco as mj
+
+    from hma.world.dig import FPS, Dig
+
+    dig = Dig(replay=path)
+    stages = dig._stages
+    count = len(stages) - stages[::-1].index("Dump 2")
+    body = dig.model.body("bucket").id
+    knots, rates, speed = np.empty((count + 1, 7)), np.empty((count + 1, 7)), np.empty(6)
+    for i in range(count + 1):
+        if i:
+            dig.step()
+        d = dig.data
+        mj.mj_objectVelocity(dig.model, d, mj.mjtObj.mjOBJ_XBODY, body, speed, 0)
+        w, x, y, z = d.xquat[body]
+        knots[i] = *d.xpos[body], x, y, z, w
+        rates[i] = *speed[3:], *_spin(speed[:3], knots[i, 3:])
+        if i and knots[i, 3:] @ knots[i - 1, 3:] < 0:
+            knots[i, 3:] *= -1
+            rates[i, 3:] *= -1
+    pose = _hermite(np.arange(count + 1) / FPS, knots, rates, np.arange(count * hz // FPS + 1) / hz)
+    pose[:, 3:] /= np.linalg.norm(pose[:, 3:], axis=1)[:, None]
+    ends = [i for i in range(1, count + 1) if stages[i - 1] != (stages + [None])[i]]
+    return pose, [(stages[i - 1], i * hz // FPS) for i in ends]
+
+
+def _spin(omega, q):
+    return np.r_[0.5 * (q[3] * omega + np.cross(omega, q[:3])), -0.5 * omega @ q[:3]]
+
+
+def twists(pose, hz):
+    """Angular then linear velocity over the step that reached each pose, as the solver has it."""
+    q = pose[:, 3:]
+    before, after = q[:-1], q[1:] * np.sign((q[:-1] * q[1:]).sum(axis=1))[:, None]
+    vector = before[:, 3:] * after[:, :3] - after[:, 3:] * before[:, :3]
+    vector -= np.cross(after[:, :3], before[:, :3])
+    norm = np.linalg.norm(vector, axis=1)
+    angle = 2 * np.arctan2(norm, (before * after).sum(axis=1))
+    scale = np.divide(angle, norm, out=np.full_like(norm, 2), where=norm > 0)
+    result = np.zeros((len(pose), 6))
+    result[1:, :3] = hz * scale[:, None] * vector
+    result[1:, 3:] = hz * np.diff(pose[:, :3], axis=0)
+    return result
+
+
+class Bed:
+    """Level soil and the bucket's soil kernels, applied in the order Terrain applies them."""
+
+    def __init__(self, model, dx, hz, *, size=6.4, device="cpu", soil=SAND):
+        from hma.world.avalanche import _DIFFUSIVITY, _UNITS, Avalanche
+        from hma.world.cutting import Cutting
+        from hma.world.payload import Payload
+        from hma.world.shell import Shell
+
+        self.dx, self.hz, self.soil = dx, hz, soil
+        n, dt = round(size / dx), 1 / hz
+        self.height = wp.zeros((1, n, n), dtype=float, device=device)
+        self.compaction = wp.zeros_like(self.height)
+        self.pose = wp.zeros((1, 2), dtype=wp.transform, device=device)
+        self.velocity = wp.zeros((1, 2), dtype=wp.spatial_vector, device=device)
+        self.wrench = wp.zeros_like(self.velocity)
+        self.tool = Cutting(1, dx, dt, device, soil)
+        self.shell = Shell(model, 1, dx, dt, device, soil)
+        self.payload = Payload(1, dt, device)
+        points = self.shell.points.numpy()
+        self.slopes = Avalanche(1, dx, dt, device, soil, (points.min(axis=0), points.max(axis=0)))
+        if dx < 0.025:
+            rate = _DIFFUSIVITY * dt / (2 * dx**2)
+            if rate > 1 / 8:
+                raise ValueError("Slopes on this grid need more steps per second")
+            self.slopes.period, self.slopes._slope.rate = 1, rate * _UNITS
+
+    def step(self, pose, twist):
+        """Return the lip reaction including the load, the steel reaction and the load in kg."""
+        self.pose.assign(np.array([[[0, 0, 9, 0, 0, 0, 1], pose]], dtype=np.float32))
+        self.velocity.assign(np.array([[np.zeros(6), twist]], dtype=np.float32))
+        self.wrench.zero_()
+        args = self.height, self.compaction, self.pose, self.velocity, self.wrench
+        self.tool.aim(self.pose, self.velocity)
+        self.slopes.tick()
+        self.tool.cut(*args)
+        lip = self.wrench.numpy()[0, 1].astype(float)
+        load = self.tool.inventory.numpy()[0, 1]
+        self.shell.apply(*args)
+        steel = self.wrench.numpy()[0, 1] - lip
+        self.payload.apply(
+            self.pose, self.velocity, self.tool.inventory, self.wrench, flight=self.tool._flight
+        )
+        self.slopes.steel(self.height, self.pose, self.shell.points)
+        self.slopes.relax(self.height, self.compaction, self.pose)
+        return lip, steel, load
+
+    def blocks(self):
+        """Mean change in soil on 100 mm squares, so every grid reports the same areas."""
+        field = self.height.numpy()[0].astype(float) + self.compaction.numpy()[0]
+        k = round(_BLOCK / self.dx)
+        n = len(field) // k
+        return field.reshape(n, k, n, k).mean(axis=(1, 3))
+
+
+def follow(bed, pose, ends):
+    """Measure each stage of a path, and the soil cut and held 32 times a second."""
+    hz, kg = bed.hz, bed.soil.density * _BLOCK**2
+    names = {step: name for name, step in ends}
+    rows, trace = [], []
+    work, peak = np.zeros(2), 0.0
+    for step, (p, twist) in enumerate(zip(pose, twists(pose, hz), strict=True)):
+        lip, steel, load = bed.step(p, twist)
+        arm = _turned(p[3:], np.array(PAYLOAD_CENTRE))
+        weight = np.array([0, 0, -9.81 * load])
+        lip -= np.r_[np.cross(arm, weight), weight]
+        work -= np.array([lip @ twist, steel @ twist]) / hz
+        peak = max(peak, float(np.linalg.norm(lip[3:] + steel[3:])))
+        inventory = bed.tool.inventory.numpy()[0].tolist()
+        if step % (hz // 32) == 0:
+            trace.append(inventory[:2])
+        if step not in names:
+            continue
+        bed.tool.check()
+        cut, held, spilled, released = inventory
+        air = float(bed.tool.airborne.numpy()[0])
+        ground = bed.blocks()
+        rows.append(
+            {
+                "stage": names[step],
+                "cut_kg": cut,
+                "held_kg": held,
+                "spilled_kg": spilled,
+                "released_kg": released,
+                "raised_kg": float(ground.clip(0).sum() * kg),
+                "ridge_mm": float(ground.max() * 1000),
+                "lip_j": float(work[0]),
+                "steel_j": float(work[1]),
+                "peak_n": peak,
+                "mass_error_kg": abs(float(ground.sum() * kg) + held + air),
+                "ground": ground,
+            }
+        )
+        work, peak = np.zeros(2), 0.0
+    return rows, np.array(trace)
+
+
+def _turned(q, v):
+    return v + 2 * np.cross(q[:3], np.cross(q[:3], v) + q[3] * v)
+
+
+def compare(case, fine):
+    """Difference from the finest run, as a share of the largest value it reaches on the path."""
+    (rows, trace), (reference, fine_trace) = case, fine
+    gap = np.abs(trace - fine_trace).max(axis=0)
+    result, failures = [], []
+    for row, other in zip(rows, reference, strict=True):
+        row = dict(row)
+        change = row.pop("ground") - other["ground"]
+        row["ground_rms_mm"] = float(np.sqrt(np.mean(change[other["ground"] != 0] ** 2)) * 1000)
+        row["ground_max_mm"] = float(np.abs(change).max() * 1000)
+        row["difference"] = {}
+        for key, limit in LIMITS.items():
+            scale = max(abs(r[key]) for r in reference)
+            row["difference"][key] = (row[key] - other[key]) / scale if scale else 0.0
+            if abs(row["difference"][key]) > limit:
+                failures.append(f"{row['stage']} {key}")
+        if row["mass_error_kg"] > max(0.1, 0.001 * row["cut_kg"]):
+            failures.append(f"{row['stage']} mass balance")
+        result.append(row)
+    return {"rows": result, "cut_gap_kg": gap[0], "held_gap_kg": gap[1]}, failures
+
+
+def _measure(case):
+    source, place, (dx, hz), device, material = case
+    wp.config.quiet = True
+    soil = SOILS[material]
+    model = articulated_model(tracks=True, soil_dx=0.025)
+    if place is None:
+        bed, path = Bed(model, dx, hz, size=20, device=device, soil=soil), recorded(source, hz)
+    else:
+        offset, yaw = PLACES[place]
+        bed = Bed(model, dx, hz, device=device, soil=soil)
+        path = written(source, hz, offset=offset, yaw=yaw)
+    return follow(bed, *path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--recording", nargs="+", default=[], help="follow recorded digs instead")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--material", choices=SOILS, default="sand")
+    parser.add_argument("--jobs", type=int, default=1, help="cases to run at once")
+    args = parser.parse_args()
+    if args.recording:
+        sources, settings = [(path, None) for path in args.recording], SETTINGS[1:]
+    else:
+        sources, settings = list(product(PATHS, PLACES)), SETTINGS
+    cases = [(*s, cell, args.device, args.material) for cell, s in product(settings, sources)]
+    with redirect_stdout(sys.stderr), ProcessPoolExecutor(args.jobs) as pool:
+        measured = dict(zip(cases, pool.map(_measure, cases), strict=True))
+    report, failures = [], []
+    for case in cases:
+        source, place, (dx, hz), *shared = case
+        result, flags = compare(measured[case], measured[source, place, settings[0], *shared])
+        report.append({"path": source, "place": place, "cell_mm": dx * 1000, "hz": hz, **result})
+        failures += [f"{source} {place or ''} at {dx * 1000:g} mm, {hz} Hz: {f}" for f in flags]
+    identity = provenance(args.device)
+    print(json.dumps({**identity, "cases": report, "failures": failures}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
