@@ -213,7 +213,12 @@ def run(state, hz, trace=None, **rates):
             s = m.circuit.sample
             port = s["pressure"][3]
             out["oil"].append(
-                [s["limited"], s["shaft"], s["rail"], *port, *s["command"][3], *s["flow"][3]]
+                [
+                    *(float(s[k]) for k in ("limited", "shaft", "rail")),
+                    *port,
+                    *s["command"][3],
+                    *s["flow"][3],
+                ]
                 + [d.ctrl[3], *m.circuit.compensation]
             )
         mj.mj_kinematics(m.model, m.data)
