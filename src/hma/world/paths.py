@@ -326,16 +326,16 @@ def compare(case, fine):
 
 def _measure(case):
     source, place, (dx, hz), device, material = case
-    wp.config.quiet = True
     soil = SOILS[material]
-    model = articulated_model(tracks=True, soil_dx=0.025)
-    if place is None:
-        bed, path = Bed(model, dx, hz, size=20, device=device, soil=soil), recorded(source, hz)
-    else:
-        offset, yaw = PLACES[place]
-        bed = Bed(model, dx, hz, device=device, soil=soil)
-        path = written(source, hz, offset=offset, yaw=yaw)
-    return follow(bed, *path)
+    with redirect_stdout(sys.stderr):
+        model = articulated_model(tracks=True, soil_dx=0.025)
+        if place is None:
+            bed, path = Bed(model, dx, hz, size=20, device=device, soil=soil), recorded(source, hz)
+        else:
+            offset, yaw = PLACES[place]
+            bed = Bed(model, dx, hz, device=device, soil=soil)
+            path = written(source, hz, offset=offset, yaw=yaw)
+        return follow(bed, *path)
 
 
 def main():
@@ -352,6 +352,7 @@ def main():
     cases = [(*s, cell, args.device, args.material) for cell, s in product(settings, sources)]
     with redirect_stdout(sys.stderr), ProcessPoolExecutor(args.jobs) as pool:
         measured = dict(zip(cases, pool.map(_measure, cases), strict=True))
+        machines = commanded(args.recording)
     report, failures = [], []
     for case in cases:
         source, place, (dx, hz), *shared = case
@@ -359,7 +360,6 @@ def main():
         report.append({"path": source, "place": place, "cell_mm": dx * 1000, "hz": hz, **result})
         failures += [f"{source} {place or ''} at {dx * 1000:g} mm, {hz} Hz: {f}" for f in flags]
     identity = provenance(args.device)
-    machines = commanded(args.recording)
     report = {**identity, "commanded": machines, "cases": report, "failures": failures}
     print(json.dumps(report, indent=2))
 
