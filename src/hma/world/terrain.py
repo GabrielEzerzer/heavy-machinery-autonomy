@@ -45,17 +45,16 @@ def _guard_pose(
     pose[w, 2 + k] = wp.transform(x[w, i], wp.quat(r[1], r[2], r[3], r[0]))
 
 
-@wp.kernel
+@wp.kernel(module="unique", module_options={"fuse_fp": False})
 def _resistance(
     wrench: wp.array2d[wp.spatial_vector],
     inventory: wp.array2d[wp.float64],
     resistance: wp.array[float],
 ):
-    """Round the weight as in cutting before adding it back, even with fused arithmetic."""
+    """Round the weight as in cutting before adding it back to the vertical force."""
     w = wp.tid()
     force = wp.spatial_bottom(wrench[w, 1])
-    weight = 9.81 * float(inventory[w, 1])
-    force[2] = float(wp.float64(force[2]) + wp.float64(weight))
+    force[2] += 9.81 * float(inventory[w, 1])
     resistance[w] = wp.length(force)
 
 
