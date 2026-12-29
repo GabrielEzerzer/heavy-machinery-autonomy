@@ -304,10 +304,14 @@ def _turned(q, v):
 
 
 def compare(case, fine):
-    """Difference from the finest run, as a share of the largest value it reaches on the path."""
+    """Difference from the finest run as a share of its value in that stage, or of a quarter of
+    its largest value on the path if that is more, so an idle stage cannot divide by nothing.
+    """
     (rows, trace), (reference, fine_trace) = case, fine
-    gap = np.abs(trace - fine_trace).max(axis=0)
     result, failures = [], []
+    most = {key: max(abs(r[key]) for r in reference) for key in LIMITS}
+    gaps = dict(zip(("cut_kg", "held_kg"), np.abs(trace - fine_trace).max(axis=0), strict=True))
+    failures += [f"{key} timing" for key, gap in gaps.items() if gap > LIMITS[key] * most[key]]
     for row, other in zip(rows, reference, strict=True):
         row = dict(row)
         ground = row.pop("ground")
@@ -318,14 +322,24 @@ def compare(case, fine):
         row["ground_max_mm"] = float(np.abs(change).max() * 1000)
         row["difference"] = {}
         for key, limit in LIMITS.items():
-            scale = max(abs(r[key]) for r in reference)
+            scale = max(abs(other[key]), most[key] / 4)
             row["difference"][key] = (row[key] - other[key]) / scale if scale else 0.0
             if abs(row["difference"][key]) > limit:
                 failures.append(f"{row['stage']} {key}")
         if row["mass_error_kg"] > max(0.1, 0.001 * row["cut_kg"]):
             failures.append(f"{row['stage']} mass balance")
         result.append(row)
-    return {"rows": result, "cut_gap_kg": gap[0], "held_gap_kg": gap[1]}, failures
+    return {"rows": result, "cut_gap_kg": gaps["cut_kg"], "held_gap_kg": gaps["held_kg"]}, failures
+
+
+def control(machine, rows):
+    """A path followed at its own setting must return that machine's own loads within 1%."""
+    return [
+        f"{ours['stage']} {key} differs from the machine"
+        for key in ("cut_kg", "held_kg")
+        for own, ours in zip(machine["rows"], rows, strict=True)
+        if abs(ours[key] - own[key]) > 0.01 * max(row[key] for row in machine["rows"])
+    ]
 
 
 def _measure(case):
@@ -353,6 +367,8 @@ def main():
         parser.error("a recorded dig keeps its own material")
     with redirect_stdout(sys.stderr), ProcessPoolExecutor(args.jobs) as pool:
         machines, settings = commanded(args.recording), SETTINGS[1:] if args.recording else SETTINGS
+        own = {m["path"]: (m["cell_mm"] / 1000, m["hz"]) for m in machines}
+        settings += tuple(sorted({*own.values()} - {*settings}))
         sources = [(m["path"], None, m["material"]) for m in machines]
         sources = sources or [(*s, args.material or "sand") for s in product(PATHS, PLACES)]
         cases = [(*s, setting, args.device) for setting, s in product(settings, sources)]
@@ -365,6 +381,9 @@ def main():
         setting = {"material": material, "cell_mm": dx * 1000, "hz": hz}
         report.append({"path": source, "place": place, **setting, **result})
         failures += [f"{source} {place or ''} at {dx * 1000:g} mm, {hz} Hz: {f}" for f in flags]
+    for m in machines:
+        rows, _ = measured[m["path"], None, m["material"], own[m["path"]], args.device]
+        failures += [f"{m['path']} followed at its own setting: {f}" for f in control(m, rows)]
     identity = provenance(args.device)
     report = {**identity, "commanded": machines, "cases": report, "failures": failures}
     print(json.dumps(report, indent=2, allow_nan=False))

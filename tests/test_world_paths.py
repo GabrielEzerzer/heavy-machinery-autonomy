@@ -62,7 +62,7 @@ def test_written_paths_keep_their_place_and_speed_at_every_rate():
 
 
 def test_comparison_reports_each_quantity_and_the_mass_balance():
-    from hma.world.paths import LIMITS, compare
+    from hma.world.paths import LIMITS, compare, control
 
     row = dict.fromkeys(LIMITS, 100.0) | {
         "stage": "carry",
@@ -84,3 +84,11 @@ def test_comparison_reports_each_quantity_and_the_mass_balance():
     assert (result["cut_gap_kg"], result["held_gap_kg"]) == (0, 2)
     level = {**row, "ground": np.zeros((1, 2))}
     assert compare(([level], trace), ([level], trace))[0]["rows"][0]["ground_rms_mm"] == 0
+    empty = {**row, **dict.fromkeys(LIMITS, 0.0)}
+    stuck = {**empty, "held_kg": 5.0}
+    assert compare(([row, stuck], trace), ([row, empty], trace))[1] == ["carry held_kg"]
+    assert compare(([row], trace + [0, 11]), ([row], trace))[1] == ["held_kg timing"]
+    assert control({"rows": [row]}, [{**row, "held_kg": 99.5}]) == []
+    assert control({"rows": [row]}, [{**row, "held_kg": 98.0}]) == [
+        "carry held_kg differs from the machine"
+    ]
