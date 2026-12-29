@@ -15,8 +15,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3]
-        layout: [serial, spread, slow1, slow2, rest, slow1-spread, slow2-spread, rest-spread]
+        rep: [1, 2, 3, 4, 5]
+        part: [heavy, rest]
+        threads: [free, one]
+        include:
+          - {rep: 0, part: heavy, threads: profile}
+          - {rep: 0, part: rest, threads: profile}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,20 +30,16 @@ jobs:
           python-version: "3.13"
       - name: Install with uv
         run: |
-          time python -m pip install -q uv
-          time uv pip install --system torch --index-url https://download.pytorch.org/whl/cpu
-          time uv pip install --system -e ".[dev,train]" pytest-xdist
+          python -m pip install -q uv
+          uv pip install -q --system torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install -q --system -e ".[dev,train]" pytest-xdist
           python -c "import torch; assert torch.version.cuda is None"
       - name: Suite
         run: |
-          lscpu | grep -E "Model name|^CPU\(s\)|Thread|L3"
-          one="tests/test_world_verify.py tests/test_world_monitor.py tests/test_world_trials.py"
-          two="tests/test_world_hydraulic.py tests/test_world_idle.py tests/test_world_shell.py"
-          case "${{ matrix.layout }}" in
-            slow1*) files="$one" ;;
-            slow2*) files="$two" ;;
-            rest*) files="tests $(printf -- '--ignore=%s ' $one $two)" ;;
-            *) files="tests" ;;
-          esac
-          case "${{ matrix.layout }}" in *spread) files="$files -n 4 --dist loadfile" ;; esac
-          time pytest -q --durations=25 $files
+          lscpu | grep "Model name"
+          heavy="tests/test_world_verify.py tests/test_world_hydraulic.py tests/test_world_monitor.py tests/test_world_trials.py"
+          files="$heavy"
+          if [ ${{ matrix.part }} = rest ]; then files="tests $(printf -- '--ignore=%s ' $heavy)"; fi
+          if [ ${{ matrix.threads }} = one ]; then export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMBA_NUM_THREADS=1; fi
+          if [ ${{ matrix.threads }} = profile ]; then python tests/prof.py out.prof -q $files; exit; fi
+          pytest -q --durations=12 $files -n 4 --dist loadfile
