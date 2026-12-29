@@ -45,14 +45,15 @@ def _clearance_shapes(asset, base, upper, boom):
         ET.SubElement(boom, "geom", type="mesh", mesh=name, **hidden)
 
 
-def inspector_xml() -> tuple[ET.Element, dict[str, bytes]]:
-    """Return a copy the caller may edit. The machine never changes, so its meshes are made once."""
-    root, files = _inspector()
-    return deepcopy(root), files.copy()
-
-
 @cache
-def _inspector():
+def _foundation():
+    """The foundation's meshes never change, so they are made once. Callers copy the parts."""
+    parts, files = [ET.Element("part") for _ in range(3)], {}
+    foundation(*parts, files)
+    return parts, files
+
+
+def inspector_xml() -> tuple[ET.Element, dict[str, bytes]]:
     root = ET.fromstring(scene_xml("empty"))
     root.remove(root.find("keyframe"))
     root.find("statistic").attrib.update(center="2 0 1.8", extent="11")
@@ -109,7 +110,10 @@ def _inspector():
     base = ET.SubElement(world, "body", name="base")
     upper = ET.SubElement(base, "body", name="upper", pos=f"0 0 {kinematics.SWING_HEIGHT}")
     ET.SubElement(upper, "joint", name="swing", axis="0 0 1")
-    foundation(asset, base, upper, files)
+    parts, made = _foundation()
+    for target, part in zip((asset, base, upper), parts, strict=True):
+        target.extend(deepcopy(part))
+    files.update(made)
     parent = upper
     offsets = (kinematics.BOOM_PIVOT, (0, 0, kinematics.BOOM_LENGTH), (0, 0, kinematics.ARM_LENGTH))
     for (name, limits), offset in zip(kinematics.JOINT_LIMITS.items(), offsets, strict=True):
