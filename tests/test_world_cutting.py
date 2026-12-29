@@ -209,6 +209,20 @@ def test_adhesion_delays_flow_without_trapping_inverted_load(device):
     assert dumped[0] == 0 < dumped[1] < dumped[2]
 
 
+def test_suspended_load_changes_wrench_but_not_resistance(device):
+    from hma.world.terrain import _resistance
+
+    bed = Bed(device, count=2)
+    bed.tool.inventory.assign(np.array([[0.0] * 4, [50.0, 50.0, 0.0, 0.0]]))
+    bed.step(0, 2)
+    before = bed.f.numpy().copy()
+    np.testing.assert_allclose(before[:, 1, 5], [0, -490.5])
+    resistance = wp.zeros(2, dtype=float, device=device)
+    wp.launch(_resistance, 2, [bed.f, bed.tool.inventory, resistance], device=device)
+    np.testing.assert_array_equal(resistance.numpy(), 0)
+    np.testing.assert_array_equal(bed.f.numpy(), before)
+
+
 def test_buried_outlet_holds_until_clear(device):
     bed = Bed(device)
     bed.tool.inventory.assign(np.array([[120.0, 120, 0, 0]]))

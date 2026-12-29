@@ -911,6 +911,9 @@ def verify(path, *, lane=0):
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     with np.load(path, allow_pickle=False) as archive:
         device, versions, revision, source = read_provenance(archive, required=w._slots is not None)
+        includes_weight = archive.get("resistance_includes_weight", np.array(True))
+        if includes_weight.shape != () or includes_weight.dtype != bool:
+            raise ValueError("Invalid recorded resistance definition")
     _motion(w, device, failures)
     if w._slots is not None:
         _measurements(w, failures)
@@ -924,6 +927,8 @@ def verify(path, *, lane=0):
         if "result" in case:
             case["result_source"] = "rescore"
     monitor = w.summary.copy()
+    if "peak_resistance_n" in monitor:
+        case["resistance_includes_weight"] = includes_weight.item()
     if failures and "complete" in monitor:
         monitor["recorded_complete"] = monitor.pop("complete")
     return {
@@ -1009,6 +1014,11 @@ def _compare(result, other):
             base = other["monitor"][key]
             if key not in result["monitor"] or base <= 0:
                 raise ValueError(f"Missing comparison for {key}")
+            if key == "peak_resistance_n" and (
+                result.get("resistance_includes_weight", True)
+                != other.get("resistance_includes_weight", True)
+            ):
+                raise ValueError("Cannot compare peak resistance with and without carried weight")
             delta = result["monitor"][key] / base - 1
             result["relative_change"][key] = delta
             if abs(delta) > limit:

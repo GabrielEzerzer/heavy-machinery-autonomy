@@ -168,8 +168,11 @@ def _check_evidence(path, result, kind, device, dx, hz):
             config, *_ = read_inputs(path.with_name(key))
             if config["expected_model"] != signature:
                 raise ValueError(f"{key} uses a different machine model")
-    elif result["model_sha256"] != signature:
-        raise ValueError(f"{path.stem} uses a different machine model")
+    else:
+        if result["model_sha256"] != signature:
+            raise ValueError(f"{path.stem} uses a different machine model")
+        if result.get("resistance_includes_weight") is not False:
+            raise ValueError(f"{path.stem} requires a peak without carried weight")
 
 
 def _unfinished(attempt, identity):

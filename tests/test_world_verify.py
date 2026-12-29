@@ -79,6 +79,10 @@ def test_undamaged_two_pass_recording_passes_every_check(recording):
 
 def test_reference_comparison_limits_change_and_needs_a_passing_reference(recording):
     reference = recording.result
+    assert reference["resistance_includes_weight"] is False
+    legacy = dict(reference, resistance_includes_weight=True)
+    with pytest.raises(ValueError, match="carried weight"):
+        _compare(deepcopy(reference), legacy)
     for scale, failed in ((0.85, True), (0.91, False), (1.09, False), (1.11, True)):
         candidate = deepcopy(reference)
         candidate["passes"][1]["carry_kg"] *= scale

@@ -34,6 +34,7 @@ def trace(tmp_path_factory):
 
 def test_unscheduled_driver_preserves_false_finish(trace):
     report = verify(trace)
+    assert report["resistance_includes_weight"] is False
     assert report["result"]["false_finish"] and not report["result"]["timeout"]
     assert report["result"]["time_s"] == 10 / FPS
     assert report["failures"] == [] and not report["events"]
@@ -44,6 +45,22 @@ def test_unscheduled_driver_preserves_false_finish(trace):
     assert w.finished
     w.reset()
     np.testing.assert_array_equal(start, w.height)
+
+
+def test_legacy_peak_keeps_its_original_definition(trace, tmp_path):
+    from hma.world.qualify import _check_evidence
+
+    with np.load(trace, allow_pickle=False) as archive:
+        data = dict(archive)
+    del data["resistance_includes_weight"]
+    path = tmp_path / "legacy.npz"
+    np.savez(path, **data)
+    report = verify(path)
+    assert not report["failures"]
+    assert report["resistance_includes_weight"] is True
+    assert report["monitor"] == verify(trace)["monitor"]
+    with pytest.raises(ValueError, match="without carried weight"):
+        _check_evidence(path, report, "interrupted", "cpu", 0.1, 256)
 
 
 @pytest.mark.parametrize("claimed", [False, True])
