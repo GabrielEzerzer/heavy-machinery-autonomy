@@ -57,6 +57,8 @@ class _Bed:
     busy: wp.array(dtype=int)
     listed: wp.array2d(dtype=int)
     count: wp.array(dtype=int)
+    yielding: wp.array2d(dtype=int)
+    yields: wp.array(dtype=int)
 
 
 @wp.struct
@@ -163,8 +165,12 @@ def _panels(points, areas, size):
     square = (total(square * weight[:, None]) / whole).reshape(-1, 3, 3)
     values, axes = np.linalg.eigh(square)
     spans = np.sqrt(3 * values[:, 1:].clip(0))[:, :, None] * axes[:, :, 1:].transpose(0, 2, 1)
-    probes = _probes(points, which, centre, total(areas) / whole)
-    return centre, total(areas), spans, probes
+    areas = total(areas)
+    out = (areas * (centre - np.array(PAYLOAD_CENTRE))).sum(axis=1) > 0
+    out &= centre[:, 2] < BUCKET_LENGTH - _TOOTH
+    probes = _probes(points, which, centre, areas / whole)
+    probes[:, :, 3] *= (out * np.linalg.norm(areas, axis=1))[:, None]
+    return centre, areas, spans, probes
 
 
 def _probes(points, which, centre, facing):
@@ -321,13 +327,14 @@ def _heading(m: _Motion, point: wp.vec3, z: float, horizontal: wp.vec3):
 
 
 @wp.func
-def _yield(bed: _Bed, m: _Motion, w: int, point: wp.vec3):
-    """Lower the soil a point of steel stands too deep in and return the way it scrapes."""
+def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
+    """Lower the soil a point of steel stands too deep in and return what it scrapes."""
+    point = wp.vec3(probe[0], probe[1], probe[2])
     r = m.turn @ point
     speed = wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r)
     at = _place(bed, m, r, speed)
     if _off(bed, at):
-        return wp.vec3()
+        return wp.spatial_vector()
     n, width, size = bed.height.shape[1], m.width, m.size
     x = wp.clamp(at[0], 0.0, float(n - 1))
     y = wp.clamp(at[1], 0.0, float(n - 1))
@@ -336,7 +343,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, point: wp.vec3):
     back = int(wp.floor(y - 0.5 * (width - 1.0)))
     low = bed.height[w, int(x + 0.5), int(y + 0.5)]
     if low <= -_DEPTH:
-        return wp.vec3()
+        return wp.spatial_vector()
     under = wp.vec3()
     for c in range(size * size):
         row, col = left + c % size, back + c // size
@@ -348,7 +355,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, point: wp.vec3):
                 under += weight * wp.vec3(contact, wp.max(0.0, contact - _YIELD_DEPTH), 1.0)
     under = under / (width * width)
     if under[0] <= _YIELD_DEPTH:
-        return wp.vec3()
+        return wp.spatial_vector()
     behind = m.lip - wp.transform_get_translation(m.bucket) - r
     scrape = wp.vec3(speed[0], speed[1], 0.0)
     wall = wp.dot(behind, m.forward) * wp.sign(wp.dot(m.mouth, m.forward)) > _TOOTH
@@ -356,7 +363,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, point: wp.vec3):
         scrape = _heading(m, point, at[2], scrape)
     pace = wp.length(scrape)
     if pace == 0.0:
-        return wp.vec3()
+        return wp.spatial_vector()
     rate = wp.min(4.0 * bed.dt * pace / (width * bed.dx), (under[0] - _YIELD_DEPTH) / under[1])
     for c in range(size * size):
         row, col = left + c % size, back + c // size
@@ -369,7 +376,8 @@ def _yield(bed: _Bed, m: _Motion, w: int, point: wp.vec3):
                 amount = wp.min(1.0, rate * exposure) * (contact - _YIELD_DEPTH)
                 if amount > bed.relief[w, u, v]:
                     _raise(bed.relief, w, u, v, amount)
-    return (under[2] / wp.max(0.01, pace)) * scrape
+    face = (probe[3] * under[2] / wp.max(0.01, pace)) * scrape
+    return wp.spatial_vector(wp.cross(r, face), face)
 
 
 @wp.func
@@ -419,16 +427,6 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     sweep = wp.dot(area, push)
     outer = wp.dot(bed.areas[k], bed.points[k] - _CENTRE) > 0.0
     face = wp.vec3()
-    if outer and not tooth:
-        for i in range(9):
-            probe = bed.probes[k, i]
-            if probe[3] == 0.0:
-                break
-            face += (
-                probe[3]
-                * wp.length(steel)
-                * _yield(bed, m, w, wp.vec3(probe[0], probe[1], probe[2]))
-            )
     if outer and sweep > 0.0:
         out.moved = 1
         travel = wp.normalize(push)
@@ -612,6 +610,7 @@ def _press(
     _put(parts, lane, peak)
     if lane == 0:
         bed.count[w] = 0
+        bed.yields[w] = 0
     for k in range(lane, 2, lanes):
         _put(words, k, wp.uint32(0))
     _wait()
@@ -634,6 +633,9 @@ def _press(
             bed.stored[w, k] = 0.0
         elif _touches(bed, m, w, k):
             bed.listed[w, wp.atomic_add(bed.count, w, 1)] = k
+            first = bed.probes[k, 0]
+            if first[3] > 0.0:
+                bed.yielding[w, wp.atomic_add(bed.yields, w, 1)] = k
     _wait()
     felt = _Sum()
     for item in range(lane, bed.count[w], lanes):
@@ -645,6 +647,14 @@ def _press(
             _mark(words, 0, wp.uint32(1))
         if out.stored != 0:
             _mark(words, 1, wp.uint32(1))
+    for item in range(lane, 9 * bed.yields[w], lanes):
+        probe = bed.probes[bed.yielding[w, item // 9], item % 9]
+        if probe[3] > 0.0:
+            face = _yield(bed, m, w, probe)
+            if wp.abs(face[3]) + wp.abs(face[4]) > 0.0:
+                _mark(words, 0, wp.uint32(1))
+                for axis in range(6):
+                    felt[6 + axis] += wp.int64(wp.round(face[axis] * _EXACT))
     for axis in range(12):
         value = _warp_sum(felt[axis])
         if lane % _WARP == 0:
@@ -731,6 +741,8 @@ class Shell:
         bed.has_stored = wp.zeros(count, dtype=int, device=device)
         bed.count = wp.zeros(count, dtype=int, device=device)
         bed.listed = wp.empty(self.stored.shape, dtype=int, device=device)
+        bed.yields = wp.zeros(count, dtype=int, device=device)
+        bed.yielding = wp.empty(self.stored.shape, dtype=int, device=device)
         self._lanes = _LANES if wp.get_device(device).is_cuda else 1
 
     def apply(self, height, compaction, pose, velocity, wrench):
