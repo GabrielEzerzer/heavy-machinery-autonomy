@@ -27,18 +27,18 @@ def _parts() -> list[tuple[str, str, str, str, str]]:
 
 
 PARTS = _parts()
+SEATS = {name: (body, np.array(local)) for name, (body, local) in PINS.items()}
 ALONG_Z = {f"{name}_{piece}" for name in CYLINDERS for piece in ("barrel", "rod")}
 
 
 def pin_positions(model: mujoco.MjModel, data: mujoco.MjData, prefix: str) -> dict[str, np.ndarray]:
-    out = {}
-    for name, (body, local) in PINS.items():
-        b = model.body(prefix + body).id
-        out[name] = data.xpos[b] + data.xmat[b].reshape(3, 3) @ local
-    arm = model.body(prefix + "arm").id
+    places, turns = data.xpos, data.xmat
+    ids = {name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, prefix + name)
+           for name in ("upper", "boom", "arm", "bucket")}
+    frames = {name: (places[b], turns[b].reshape(3, 3)) for name, b in ids.items()}
     x, z = coupler(data.qpos[model.joint(prefix + "bucket").qposadr[0]])[0]
-    out["coupler"] = data.xpos[arm] + data.xmat[arm].reshape(3, 3) @ np.array([x, 0.0, z])
-    return out
+    pins = SEATS | {"coupler": ("arm", np.array([x, 0.0, z]))}
+    return {name: frames[body][0] + frames[body][1] @ local for name, (body, local) in pins.items()}
 
 
 def _frame(axis: np.ndarray, pin_axis: np.ndarray, along_z: bool) -> np.ndarray:

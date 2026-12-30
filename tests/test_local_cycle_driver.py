@@ -232,6 +232,7 @@ def test_margin_and_policy_grid_read_live_memory_without_a_whole_map(monkeypatch
     border, ring = np.zeros((2, 400, 400), bool)
     border[200:206, 200:206] = ring[100] = True
     memory._z[:, 0], memory._var[:, 0], memory._seen[:, 0] = 0.026, 0.02**2, CONFIRM
+    memory._held[:] = 1
     memory._time[:, 0] = np.where(border.ravel(), 12.3125, 13.75)
     initial = memory.terrain()
     whole, live = [MarginReference(initial, border, ring, 14, 0.05) for _ in range(2)]
