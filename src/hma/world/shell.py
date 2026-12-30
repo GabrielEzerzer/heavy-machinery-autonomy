@@ -229,10 +229,15 @@ def _look(bed: _Bed, pose: wp.array2d(dtype=wp.transform), lo: wp.vec3, hi: wp.v
 
 
 @wp.func
-def _low(m: _Motion, box: _Box):
+def _lowest(height: float, up: wp.vec3, box: _Box):
     """The lowest point of a box on the bucket, or a little under it."""
-    z = wp.transform_get_translation(m.bucket)[2] + wp.dot(m.turn[2], box[0])
-    return wp.max(-_DEPTH, z - wp.dot(wp.abs(m.turn[2]), box[1]) - 1.0e-5)
+    return height + wp.dot(up, box[0]) - wp.dot(wp.abs(up), box[1]) - 1.0e-5
+
+
+@wp.func
+def _low(m: _Motion, box: _Box):
+    height = wp.transform_get_translation(m.bucket)[2]
+    return wp.max(-_DEPTH, _lowest(height, m.turn[2], box))
 
 
 @wp.func
@@ -770,10 +775,10 @@ class Shell:
         wide = np.arange(0, len(cuts), _BOXES)
         low[0], high[0] = np.minimum(low[0], 0.0), np.maximum(high[0], 0.0)
         pairs = (np.minimum.reduceat(low, wide), np.maximum.reduceat(high, wide)), (low, high)
-        self._boxes = [
+        self.groups, self._boxes = (
             wp.array(np.stack((0.5 * (a + b), 0.5 * (b - a)), axis=1), dtype=_Box, device=device)
             for a, b in pairs
-        ]
+        )
         self._lo, self._hi = wp.vec3(*low.min(axis=0)), wp.vec3(*high.max(axis=0))
         self.dt = dt
         self.change = None
@@ -817,7 +822,9 @@ class Shell:
         bed.height, bed.compaction = height, compaction
         count = self.partial.shape[0]
         self._launch(_look, count, bed, pose, self._lo, self._hi)
-        self._launch(_press, (count, _GROUPS), bed, pose, velocity, *self._boxes, self.partial)
+        self._launch(
+            _press, (count, _GROUPS), bed, pose, velocity, self.groups, self._boxes, self.partial
+        )
         self._launch(_yield, count, bed, pose, self.change, self.partial, wrench, velocity)
 
     def _launch(self, kernel, dim, *inputs):

@@ -9,7 +9,7 @@ import warp as wp
 
 from hma.world.cutting import _TIP, _WIDTH
 from hma.world.material import SAND
-from hma.world.shell import _start
+from hma.world.shell import _GROUP, _Box, _lowest, _start
 
 wp.set_module_options({"enable_backward": False})
 
@@ -104,8 +104,13 @@ def _prep_ceiling(s: _Slope, pose: wp.array2d(dtype=wp.transform), lanes: int):
 
 @wp.kernel
 def _steel(
-    s: _Slope, pose: wp.array2d(dtype=wp.transform), points: wp.array(dtype=wp.vec3), lanes: int
+    s: _Slope,
+    pose: wp.array2d(dtype=wp.transform),
+    points: wp.array(dtype=wp.vec3),
+    groups: wp.array(dtype=_Box),
+    lanes: int,
 ):
+    """Lower the ceiling to the steel, 32 neighbouring points at a time."""
     w, lane = wp.tid()
     if s.clock[w] != 0:
         return
@@ -119,26 +124,32 @@ def _steel(
     rows = int(wp.ceil(0.4 / s.dx))
     cols = int(wp.ceil(2.0 * _WIDTH / s.dx))
     total = points.shape[0] + (rows + 1) * (cols + 1)
+    height = wp.transform_get_translation(bucket)[2]
+    up = wp.quat_to_matrix(wp.transform_get_rotation(bucket))[2]
+    width = wp.min(_GROUP, lanes)
     hit = wp.int32(0)
-    for k in range(lane, total, lanes):
-        point = wp.vec3()
-        if k < points.shape[0]:
-            point = points[k]
-        else:
-            index = k - points.shape[0]
-            t = float(index // (cols + 1)) / float(rows)
-            y = _WIDTH * (float(index % (cols + 1)) / float(cols) - 0.5)
-            point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
-        p = wp.transform_point(pose[w, 1], point)
-        i = int(wp.floor(p[0] / s.dx + 0.5 * float(n)))
-        j = int(wp.floor(p[1] / s.dx + 0.5 * float(n)))
-        if i >= 0 and j >= 0 and i < n and j < n:
-            u = i - origin[0]
-            v = j - origin[1]
-            if p[2] <= top and u >= 0 and u < side and v >= 0 and v < side:
-                hit = 1
-                if p[2] < s.ceiling[w, u, v]:
-                    wp.atomic_min(s.ceiling, w, u, v, p[2])
+    for g in range(lane // width, (total + _GROUP - 1) // _GROUP, lanes // width):
+        if groups and (g + 1) * _GROUP <= points.shape[0] and _lowest(height, up, groups[g]) > top:
+            continue
+        for k in range(g * _GROUP + lane % width, wp.min((g + 1) * _GROUP, total), width):
+            point = wp.vec3()
+            if k < points.shape[0]:
+                point = points[k]
+            else:
+                index = k - points.shape[0]
+                t = float(index // (cols + 1)) / float(rows)
+                y = _WIDTH * (float(index % (cols + 1)) / float(cols) - 0.5)
+                point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
+            p = wp.transform_point(pose[w, 1], point)
+            i = int(wp.floor(p[0] / s.dx + 0.5 * float(n)))
+            j = int(wp.floor(p[1] / s.dx + 0.5 * float(n)))
+            if i >= 0 and j >= 0 and i < n and j < n:
+                u = i - origin[0]
+                v = j - origin[1]
+                if p[2] <= top and u >= 0 and u < side and v >= 0 and v < side:
+                    hit = 1
+                    if p[2] < s.ceiling[w, u, v]:
+                        wp.atomic_min(s.ceiling, w, u, v, p[2])
     if hit != 0:
         s.has_ceiling[w] = 1
 
@@ -362,12 +373,12 @@ class Avalanche:
     def tick(self):
         self._launch(_tick, self.clock.shape, self.period)
 
-    def steel(self, height, pose, points):
-        """Hold back the soil under the bucket's steel."""
+    def steel(self, height, pose, points, groups=None):
+        """Hold back the soil under the bucket's steel. Groups box every 32 points."""
         count, lanes = len(self.clock), self._steel_lanes
         self._slope.height, self._slope.busy = height, self.busy
         self._launch(_prep_ceiling, (count, self._prep_lanes), pose, self._prep_lanes)
-        self._launch(_steel, (count, lanes), pose, points, lanes)
+        self._launch(_steel, (count, lanes), pose, points, groups, lanes)
 
     def relax(self, height, compaction, pose=None):
         """Let slopes above repose run."""

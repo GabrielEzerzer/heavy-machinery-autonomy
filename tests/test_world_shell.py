@@ -414,7 +414,7 @@ def test_contact_worked_out_side_by_side_never_changes_the_result(grid, device):
     quick, full = Bed(grid, 8, device, lanes=256), Bed(grid, 8, device)
     if device == "cpu":
         assert full.shell._lanes == 1
-    for boxes in full.shell._boxes:
+    for boxes in (full.shell.groups, full.shell._boxes):
         boxes.assign(np.full((len(boxes), 2, 3), [[0.0], [100.0]]))
     n = quick.h.shape[1]
     x = grid[1] * (np.arange(n) - (n - 1) / 2)
