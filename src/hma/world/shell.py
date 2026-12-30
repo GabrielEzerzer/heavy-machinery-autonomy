@@ -22,15 +22,17 @@ _MOBILIZED = 0.5
 _YIELD_DEPTH = 0.025
 _UNITS = 2.0**23
 _FLUX = 2.0**36
+_FINE = 2.0**24
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
-_LOWEST = float(os.environ.get("LOWEST", 0))
-_DEEP = float(os.environ.get("DEEP", 0))
+_LOWEST = float(os.environ.get("LOWEST", 1))
+_DEEP = float(os.environ.get("DEEP", 1))
 _PANEL = float(os.environ.get("PANEL", 0.5))
 _FACES = float(os.environ.get("FACES", 1))
 _LANES = 256
 _GROUP = 32
 _CLUSTER = 8
 _Box = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
+_Sum = wp.types.vector(length=12, dtype=wp.int64)
 _Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
 
@@ -57,6 +59,8 @@ class _Bed:
     gain: wp.array3d(dtype=int)
     has_stored: wp.array(dtype=int)
     busy: wp.array(dtype=int)
+    listed: wp.array2d(dtype=int)
+    count: wp.array(dtype=int)
 
 
 @wp.struct
@@ -270,6 +274,29 @@ def _place(bed: _Bed, m: _Motion, r: wp.vec3, speed: wp.vec3):
 def _off(bed: _Bed, at: wp.vec3):
     edge = float(bed.height.shape[1]) - 0.5
     return at[0] < -0.5 or at[0] >= edge or at[1] < -0.5 or at[1] >= edge
+
+
+@wp.func
+def _touches(bed: _Bed, m: _Motion, w: int, k: int):
+    """Whether a panel may be in soil or has energy to give back."""
+    if bed.stored[w, k] != 0.0:
+        return True
+    up = m.turn[2]
+    under = wp.transform_get_translation(m.bucket)[2] + wp.dot(up, bed.points[k])
+    under -= _half(up, bed.spans[k])
+    if under >= m.upper:
+        return False
+    r = m.turn @ bed.points[k]
+    at = _place(bed, m, r, wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r))
+    n = bed.height.shape[1]
+    left = int(wp.floor(at[0] - 0.5 * (m.width - 1.0)))
+    back = int(wp.floor(at[1] - 0.5 * (m.width - 1.0)))
+    top = wp.float32(-_DEPTH)
+    for c in range(m.size * m.size):
+        row, col = left + c % m.size, back + c // m.size
+        if row >= 0 and row < n and col >= 0 and col < n:
+            top = wp.max(top, bed.height[w, row, col])
+    return under < top
 
 
 @wp.func
@@ -521,8 +548,9 @@ def _press(
             bed.has_stored[w] = 0
         return
     lanes, side, n = wp.block_dim(), bed.flow.shape[1], bed.height.shape[1]
-    parts = wp.tile_empty(shape=(13, _LANES), dtype=float, storage="shared")
+    parts = wp.tile_empty(shape=_LANES, dtype=float, storage="shared")
     sums = wp.tile_empty(shape=13, dtype=float, storage="shared")
+    exact = wp.tile_empty(shape=(12, _LANES), dtype=wp.int64, storage="shared")
     words = wp.tile_empty(shape=2, dtype=wp.uint32, storage="shared")
     start = _start(pose[w, 1], bed.dx, n, side)
     peak = wp.float32(-_DEPTH)
@@ -531,56 +559,65 @@ def _press(
         if i >= 0 and i < n and j >= 0 and j < n:
             peak = wp.max(peak, bed.height[w, i, j])
     _put(parts, lane, peak)
-    if lane < 2:
-        _put(words, lane, wp.uint32(0))
+    if lane == 0:
+        bed.count[w] = 0
+    for k in range(lane, 2, lanes):
+        _put(words, k, wp.uint32(0))
     _wait()
     if lane < 16:
         for k in range(lane, lanes, 16):
-            peak = wp.max(peak, parts[0, k])
+            peak = wp.max(peak, parts[k])
     _wait()
     if lane < 16:
         _put(parts, lane, peak)
     _wait()
     for k in range(wp.min(16, lanes)):
-        peak = wp.max(peak, parts[0, k])
+        peak = wp.max(peak, parts[k])
     _wait()
     near = _box_min_z(pose[w, 1], lo, hi) - 1.0e-5 < peak
     if not near and bed.has_stored[w] == 0:
         return
     m = _motion(bed, pose, velocity, w, peak)
-    for part in range(lane, _LANES, lanes):
-        force = wp.spatial_vector()
-        sweep = wp.spatial_vector()
-        for k in range(part, bed.points.shape[0], _LANES):
-            if near:
-                out = _react(bed, m, w, k)
-                force += out.force
-                sweep += out.sweep
-                if out.moved != 0:
-                    _mark(words, 0, wp.uint32(1))
-                if out.stored != 0:
-                    _mark(words, 1, wp.uint32(1))
-            else:
-                bed.stored[w, k] = 0.0
+    for k in range(lane, bed.points.shape[0], lanes):
+        if not near:
+            bed.stored[w, k] = 0.0
+        elif _touches(bed, m, w, k):
+            bed.listed[w, wp.atomic_add(bed.count, w, 1)] = k
+    _wait()
+    felt = _Sum()
+    for item in range(lane, bed.count[w], lanes):
+        out = _react(bed, m, w, bed.listed[w, item])
         for axis in range(6):
-            _put(parts, axis * _LANES + part, force[axis])
-            _put(parts, (6 + axis) * _LANES + part, sweep[axis])
+            felt[axis] += wp.int64(wp.round(out.force[axis] * _FINE))
+            felt[6 + axis] += wp.int64(wp.round(out.sweep[axis] * _FINE))
+        if out.moved != 0:
+            _mark(words, 0, wp.uint32(1))
+        if out.stored != 0:
+            _mark(words, 1, wp.uint32(1))
+    for axis in range(12):
+        _put(exact, axis * _LANES + lane, felt[axis])
     _wait()
     moved = words[0] != wp.uint32(0)
     if lane == 0:
         bed.has_stored[w] = int(words[1])
+        _put(sums, 12, 0.0)
     if moved:
         for k in range(lane, side * side, lanes):
             _push(bed, pose, w, k // side, k % side)
         _wait()
         for k in range(lane, _LANES, lanes):
-            _put(parts, 12 * _LANES + k, _commit(bed, pose, bed_change, w, k))
+            _put(parts, k, _commit(bed, pose, bed_change, w, k))
     _wait()
-    for part in range(lane, 13 if moved else 6, lanes):
-        value = wp.float32(0.0)
+    for part in range(lane, 12 if moved else 6, lanes):
+        value = wp.int64(0)
+        for k in range(lanes):
+            value += exact[part, k]
+        _put(sums, part, float(value) / _FINE)
+    if moved and lane == lanes - 1:
+        rise = wp.float32(0.0)
         for k in range(_LANES):
-            value += parts[part, k]
-        _put(sums, part, value)
+            rise += parts[k]
+        _put(sums, 12, rise)
     _wait()
     if lane != 0:
         return
@@ -647,6 +684,8 @@ class Shell:
         bed.gain = wp.zeros(shape, dtype=int, device=device)
         bed.busy = wp.ones(count, dtype=int, device=device)
         bed.has_stored = wp.zeros(count, dtype=int, device=device)
+        bed.count = wp.zeros(count, dtype=int, device=device)
+        bed.listed = wp.empty(self.stored.shape, dtype=int, device=device)
         self._lanes = _LANES if wp.get_device(device).is_cuda else 1
 
     def apply(self, height, compaction, pose, velocity, wrench):
