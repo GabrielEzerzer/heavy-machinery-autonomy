@@ -1,5 +1,7 @@
 """CUDA-resident hydraulic cycles with independent inputs and keyframe resets."""
 
+from contextlib import nullcontext
+
 import mujoco_warp as mjw
 import numpy as np
 import warp as wp
@@ -8,13 +10,23 @@ from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
 from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
 from hma.world.clearance import Clearance
+from hma.world.fuse import Fused
 from hma.world.monitor import Monitor, Totals, raise_fault
+from hma.world.newton import Newton
 from hma.world.terrain import SOIL, Terrain
 
 wp.set_module_options({"enable_backward": False})
 
 
 _NQ, _NV = 21, 20
+_NO_CONTACT = (
+    "_primitive_narrowphase",
+    "_efc_contact_init",
+    "_efc_contact_jac_dense",
+    "_efc_contact_update",
+    "_update_gradient_JTCJ_dense",
+)
+_APART = "_support", "_overlap", "_relax_cuda"
 
 
 @wp.struct
@@ -105,14 +117,18 @@ class Batch:
             self._clearance = Clearance(model).cuda()
             self.m = mjw.put_model(model)
             self.m.opt.deterministic = mjw.DeterminismType.CONTACTS | mjw.DeterminismType.CONSTRAINT
-            self.d = mjw.make_data(model, nworld=count, nconmax=128, njmax=400)
+            self._collides = bool((model.geom_contype | model.geom_conaffinity).any())
+            rows = 400 if self._collides else model.neq + model.nv + model.njnt
+            self.d = mjw.make_data(model, nworld=count, nconmax=128, njmax=rows)
             self._cursor = wp.empty(count, dtype=int)
             self._before = wp.empty_like(self.d.qpos)
             self._acc = wp.zeros_like(self.d.qvel)
             self._inertia = wp.empty_like(self.d.qvel)
             self._measured_inertia = wp.empty_like(self.d.qvel)
             self._history = wp.empty(count, dtype=gpu.Observer)
-            self._position = wp.empty(count, dtype=gpu.Six)
+            self._position = wp.empty((count, 6), dtype=wp.float64)
+            self._lever = wp.empty_like(self._position)
+            self._known = wp.full((count, 4), wp.vec3d(np.nan), dtype=wp.vec3d)
             self._speed = wp.empty_like(self.d.qvel)
             self._lag = wp.zeros(count, dtype=wp.float64)
             self._samples = wp.empty(count, dtype=gpu.Sample)
@@ -183,10 +199,25 @@ class Batch:
             self._velocity_sum.zero_()
         return mean
 
+    def _joined(self):
+        """Join the small launches of a step into a few kernels with the same operations.
+
+        Only for a machine on soil. One on hard ground also needs the engine's own contacts.
+        """
+        if self._collides:
+            return nullcontext()
+        constants = {
+            a.ptr: a.numpy()
+            for a in vars(self.m).values()
+            if isinstance(a, wp.array) and a.size and wp.types.type_is_int(a.dtype)
+        }
+        return Fused(self.count, _NO_CONTACT, constants, 4, Newton(self.m, self.d).table(), _APART)
+
     def _capture(self, commands):
         d = self.d
         observe = self.terrain is not None and commands.shape[2] == 6
-        with wp.ScopedCapture() as capture:
+        joined = self._joined()
+        with wp.ScopedCapture() as capture, joined:
             mjw.step1(self.m, d)
             self._clearance(d)
             if self.terrain is not None:
@@ -207,11 +238,12 @@ class Batch:
                     [self._cursor, commands, d.qpos, d.qvel, self._acc],
                 )
                 mjw.mul_m(self.m, d, self._inertia, self._acc)
-            wp.launch(
+            wp.launch_tiled(
                 gpu.apply,
-                self.count,
-                [
+                dim=self.count,
+                inputs=[
                     self.dt,
+                    gpu.exact_rate(self.dt),
                     self._power,
                     self._priority,
                     self._cursor,
@@ -223,10 +255,13 @@ class Batch:
                     self._history,
                     self._measured_inertia,
                     self._inertia,
-                    self._samples,
+                    self.oil,
+                    self._known,
                     self._position,
+                    self._lever,
                     d.ctrl,
                 ],
+                block_dim=gpu.LANES,
             )
             wp.copy(self._before, d.qpos)
             wp.copy(self._speed, d.qvel)
@@ -235,21 +270,25 @@ class Batch:
             mjw.step2(self.m, d)
             if self._velocity_sum is not None:
                 wp.launch(_add_velocity, self._velocity_sum.shape, [d.qvel, self._velocity_sum])
-            wp.launch(
+            wp.launch_tiled(
                 gpu.settle,
-                self.count,
-                [
+                dim=self.count,
+                inputs=[
                     self.dt,
+                    gpu.exact_rate(self.dt),
                     self._position,
+                    self._lever,
+                    self._known,
                     self._before,
                     self._speed,
                     d.qpos,
                     d.qvel,
                     d.ctrl,
-                    self._samples,
+                    self.oil,
                     self._lag,
                     d.overflow,
                 ],
+                block_dim=gpu.LANES,
             )
             if self.monitor is not None:
                 self.monitor.observe()

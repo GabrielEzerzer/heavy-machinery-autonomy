@@ -88,9 +88,11 @@ class Batch:
         )
         power = monitor.F(300_000)
         inputs = [monitor.F(t.dt), power, d.qpos, d.qpos, self.force, t.resistance]
-        inputs += [t.tracks.loads, self.samples, self.monitor.totals, d.overflow]
+        oil = self.samples.view(wp.types.vector(104, monitor.F)).view(monitor.F)
+        inputs += [t.tracks.loads, oil, self.monitor.totals, d.overflow]
+        shape = {"dim": self.count, "block_dim": 1, "device": "cpu"}
         for _ in commands:
-            wp.launch(monitor._observe, self.count, inputs, device="cpu")
+            wp.launch_tiled(monitor._observe, inputs=inputs, **shape)
             self.monitor.audit.observe(self.samples, self.lag, d.overflow)
         shown = getattr(self, "report", None)
         self._gather()

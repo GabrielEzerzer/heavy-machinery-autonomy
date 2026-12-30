@@ -8,14 +8,42 @@ import warp as wp
 from hma.machine.collision import link_triangles
 from hma.world.clearance import CLEARANCE_BIT
 from hma.world.faults import MachineFault, UnconfirmedLimit
-from hma.world.gpu_hydraulic import AUXILIARY, EFFICIENCY, INLET, LIMIT, MAX_FLOW, RELIEF, F, Sample
+from hma.world.gpu_hydraulic import (
+    AUXILIARY,
+    BYPASS,
+    COMMAND,
+    EFFICIENCY,
+    FLOW,
+    INLET,
+    LANES,
+    LIMIT,
+    LIMITED,
+    LOSS,
+    MAKEUP,
+    MAX_FLOW,
+    PRESSURE,
+    RAIL,
+    RELIEF,
+    RELIEVED,
+    REQUEST,
+    RESIDUAL,
+    RETURN,
+    SHAFT,
+    STORED,
+    VOLUME,
+    WORK,
+    F,
+    Sample,
+)
+from hma.world.lanes import any_lane
 
-wp.set_module_options({"enable_backward": False, "max_unroll": 1})
+wp.set_module_options({"enable_backward": False})
 
 _MASS = 1 << 28
 _ENERGY = 1 << 27
 _WORK = 1 << 26
 _BLOCK = 32
+_GROUP = 8
 _CLEAR = 1.0e-3
 
 
@@ -76,6 +104,33 @@ def _reset(key: wp.array[int], totals: wp.array[Totals]):
         totals[w] = Totals()
 
 
+@wp.func
+def _sound(oil: wp.array2d[F], w: int, i: int):
+    """Whether every measurement of a port lies within its limits."""
+    limit, inlet = LIMIT[i // 2], INLET[i // 2]
+    pressure, command, request = oil[w, PRESSURE + i], oil[w, COMMAND + i], oil[w, REQUEST + i]
+    flow, bypass, makeup = oil[w, FLOW + i], oil[w, BYPASS + i], oil[w, MAKEUP + i]
+    back, relief = oil[w, RETURN + i], oil[w, RELIEVED + i]
+    return (
+        pressure >= F(0.0)
+        and pressure <= limit
+        and command >= F(0.0)
+        and command <= limit
+        and request >= F(0.0)
+        and request <= inlet + F(1.0e-12)
+        and flow >= F(0.0)
+        and flow <= request + F(1.0e-12)
+        and bypass >= F(0.0)
+        and bypass <= flow
+        and wp.isfinite(makeup)
+        and makeup >= F(0.0)
+        and wp.isfinite(back)
+        and back >= F(0.0)
+        and wp.isfinite(relief)
+        and relief >= F(0.0)
+    )
+
+
 @wp.kernel
 def _observe(
     dt: F,
@@ -85,12 +140,18 @@ def _observe(
     force: wp.array2d[Any],
     resistance: wp.array[float],
     loads: wp.array2d[float],
-    oil: wp.array[Sample],
+    oil: wp.array2d[F],
     totals: wp.array[Totals],
     overflow: wp.array[int],
 ):
-    w = wp.tid()
-    s = oil[w]
+    w, lane = wp.tid()
+    faulty = wp.bool(False)
+    for i in range(lane, 12, wp.min(wp.block_dim(), LANES)):
+        faulty = faulty or not _sound(oil, w, i)
+    sound = not any_lane(faulty)
+    if lane > 0:
+        return
+    rail, shaft, residual = oil[w, RAIL], oil[w, SHAFT], oil[w, RESIDUAL]
     t = totals[w]
     work = F(0.0)
     for j in range(14):
@@ -98,16 +159,16 @@ def _observe(
         motor = F(force[w, 6 + j]) * delta
         work += motor
         t.positive_work_j += wp.max(motor, F(0.0))
-    if not wp.isfinite(work) or wp.abs(work - s.work) > F(1e-6):
+    if not wp.isfinite(work) or wp.abs(work - oil[w, WORK]) > F(1e-6):
         overflow[w] = overflow[w] | _WORK
     t.peak_resistance_n = wp.max(t.peak_resistance_n, F(resistance[w]))
-    t.shaft_j += s.shaft * dt
-    t.residual_j += s.residual
-    if s.shaft > F(0.0):
-        error = wp.abs(s.residual) / (s.shaft * dt)
+    t.shaft_j += shaft * dt
+    t.residual_j += residual
+    if shaft > F(0.0):
+        error = wp.abs(residual) / (shaft * dt)
         t.max_step_residual_fraction = wp.max(t.max_step_residual_fraction, error)
-    t.max_power_w = wp.max(t.max_power_w, s.shaft)
-    t.volume_error += s.volume_error
+    t.max_power_w = wp.max(t.max_power_w, shaft)
+    t.volume_error += oil[w, VOLUME]
     x, y = F(q[w, 4]), F(q[w, 5])
     t.sin_half_tilt_sq = wp.max(t.sin_half_tilt_sq, x * x + y * y)
     left, right = loads[w, 0], loads[w, 1]
@@ -118,7 +179,8 @@ def _observe(
         t.unsupported = 0
     t.steps += 1
     valid = (
-        wp.isfinite(left)
+        sound
+        and wp.isfinite(left)
         and left >= 0.0
         and wp.isfinite(right)
         and right >= 0.0
@@ -126,45 +188,25 @@ def _observe(
         and wp.isfinite(resistance[w])
         and wp.isfinite(t.positive_work_j)
         and wp.isfinite(t.residual_j)
-        and s.shaft >= AUXILIARY
-        and s.shaft <= power + F(1.0e-6)
-        and s.rail >= F(0.0)
-        and s.rail <= RELIEF
-        and wp.isfinite(s.loss)
-        and s.loss >= F(0.0)
-        and wp.isfinite(s.stored)
-        and s.stored >= F(0.0)
-        and wp.isfinite(s.work)
-        and s.volume_error >= F(0.0)
+        and shaft >= AUXILIARY
+        and shaft <= power + F(1.0e-6)
+        and rail >= F(0.0)
+        and rail <= RELIEF
+        and wp.isfinite(oil[w, LOSS])
+        and oil[w, LOSS] >= F(0.0)
+        and wp.isfinite(oil[w, STORED])
+        and oil[w, STORED] >= F(0.0)
+        and wp.isfinite(oil[w, WORK])
+        and oil[w, VOLUME] >= F(0.0)
         and t.volume_error <= F(1.0e-6)
-        and (s.limited == F(0.0) or s.limited == F(1.0))
+        and (oil[w, LIMITED] == F(0.0) or oil[w, LIMITED] == F(1.0))
     )
     flow = F(0.0)
     for i in range(12):
-        j = i // 2
-        t.max_pressure_pa = wp.max(t.max_pressure_pa, s.pressure[i])
-        flow += s.flow[i]
-        valid = (
-            valid
-            and s.pressure[i] >= F(0.0)
-            and s.pressure[i] <= LIMIT[j]
-            and s.command[i] >= F(0.0)
-            and s.command[i] <= LIMIT[j]
-            and s.request[i] >= F(0.0)
-            and s.request[i] <= INLET[j] + F(1.0e-12)
-            and s.flow[i] >= F(0.0)
-            and s.flow[i] <= s.request[i] + F(1.0e-12)
-            and s.bypass[i] >= F(0.0)
-            and s.bypass[i] <= s.flow[i]
-            and wp.isfinite(s.makeup[i])
-            and s.makeup[i] >= F(0.0)
-            and wp.isfinite(s.return_flow[i])
-            and s.return_flow[i] >= F(0.0)
-            and wp.isfinite(s.relief[i])
-            and s.relief[i] >= F(0.0)
-        )
-    expected = AUXILIARY + s.rail * flow / EFFICIENCY
-    if not valid or flow > MAX_FLOW + F(1.0e-12) or wp.abs(expected - s.shaft) > F(1.0e-6):
+        t.max_pressure_pa = wp.max(t.max_pressure_pa, oil[w, PRESSURE + i])
+        flow += oil[w, FLOW + i]
+    expected = AUXILIARY + rail * flow / EFFICIENCY
+    if not valid or flow > MAX_FLOW + F(1.0e-12) or wp.abs(expected - shaft) > F(1.0e-6):
         overflow[w] = overflow[w] | (1 << 30)
     totals[w] = t
 
@@ -210,7 +252,7 @@ class Monitor:
             force,
             self.resistance,
             self.loads,
-            oil,
+            oil.view(wp.types.vector(length=104, dtype=F)).view(F),
             self.totals,
             flags,
         ]
@@ -219,7 +261,8 @@ class Monitor:
         wp.copy(self._before, self._q)
 
     def observe(self):
-        wp.launch(_observe, len(self.totals), self._inputs, device=self.totals.device)
+        shape = {"dim": len(self.totals), "block_dim": LANES, "device": self.totals.device}
+        wp.launch_tiled(_observe, inputs=self._inputs, **shape)
         if self.audit is not None:
             self.audit.observe(self._oil, self._lag, self._flags)
         if self.totals.device.is_cpu and self.flags[0]:
@@ -368,8 +411,16 @@ class Audit:
 
 
 @wp.func
-def _reached(h: wp.array3d[float], pose: wp.transform, c: wp.vec3, e: wp.vec3, dx: float, w: int):
-    """Whether any soil a sample in the box can read may stand above the lowest point of the box."""
+def _reached(
+    h: wp.array3d[float],
+    pose: wp.transform,
+    c: wp.vec3,
+    e: wp.vec3,
+    dx: float,
+    known: float,
+    w: int,
+):
+    """Whether any soil a sample in the box can read may stand deeper in the box than is known."""
     turn = wp.quat_to_matrix(wp.transform_get_rotation(pose))
     p = wp.transform_point(pose, c)
     reach = wp.vec3(
@@ -384,11 +435,16 @@ def _reached(h: wp.array3d[float], pose: wp.transform, c: wp.vec3, e: wp.vec3, d
     left = wp.min(int(wp.clamp(y - reach[1] / dx, 0.0, edge)), n - 2)
     bottom = wp.min(int(wp.clamp(x + reach[0] / dx, 0.0, edge)), n - 2) + 1
     right = wp.min(int(wp.clamp(y + reach[1] / dx, 0.0, edge)), n - 2) + 1
-    low = p[2] - reach[2]
-    for i in range(top, bottom + 1):
-        for j in range(left, right + 1):
-            if not h[w, i, j] <= low:
-                return True
+    low = p[2] - reach[2] + known
+    width = right + 1 - left
+    cells = width * (bottom + 1 - top)
+    for start in range(0, cells, _GROUP):
+        clear = wp.int32(0)
+        for j in range(_GROUP):
+            k = wp.min(start + j, cells - 1)
+            clear += wp.where(h[w, top + k // width, left + k % width] <= low, 1, 0)
+        if clear < _GROUP:
+            return True
     return False
 
 
@@ -409,25 +465,30 @@ def _overlap(
     w, b = wp.tid()
     part = parts[b]
     link = pose[w, part]
-    if not _reached(h, link, centre[b], half[b], dx, w):
+    known = wp.float32(0.0)
+    if part == 1:
+        known = peak[w, 1]
+        if b < runners:
+            known = wp.min(known, peak[w, 0])
+    if not _reached(h, link, centre[b], half[b], dx, known, w):
         return
     n = h.shape[1]
     nearest = wp.float32(0.0)
     deepest = wp.float32(0.0)
-    for k in range(first[b], first[b + 1]):
-        p = wp.transform_point(link, points[k])
-        x = wp.clamp(p[0] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
-        y = wp.clamp(p[1] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
-        if b < runners:
-            level = h[w, int(x + 0.5), int(y + 0.5)] - p[2]
-            if level > nearest:
-                nearest = level
-        i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
-        low = wp.lerp(h[w, i, j], h[w, i + 1, j], x - float(i))
-        high = wp.lerp(h[w, i, j + 1], h[w, i + 1, j + 1], x - float(i))
-        depth = wp.lerp(low, high, y - float(j)) - p[2]
-        if depth > deepest:
-            deepest = depth
+    last = first[b + 1] - 1
+    for start in range(first[b], last + 1, _GROUP):
+        for q in range(_GROUP):
+            p = wp.transform_point(link, points[wp.min(start + q, last)])
+            x = wp.clamp(p[0] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
+            y = wp.clamp(p[1] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
+            if b < runners:
+                level = h[w, int(x + 0.5), int(y + 0.5)] - p[2]
+                nearest = wp.where(level > nearest, level, nearest)
+            i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
+            low = wp.lerp(h[w, i, j], h[w, i + 1, j], x - float(i))
+            high = wp.lerp(h[w, i, j + 1], h[w, i + 1, j + 1], x - float(i))
+            depth = wp.lerp(low, high, y - float(j)) - p[2]
+            deepest = wp.where(depth > deepest, depth, deepest)
     if nearest > 0.0:
         wp.atomic_max(peak, w, 0, nearest)
     if deepest > 0.0:

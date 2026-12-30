@@ -1,9 +1,12 @@
 """One pressure circuit per world. Geometry and oil use double precision for swept volumes."""
 
+import math
+
 import warp as wp
 
 from hma.machine import cylinders as pins
 from hma.world import articulation, drive, hydraulic, pumps, transmission
+from hma.world.lanes import any_lane, keep, kept, rounded, wait
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 
@@ -78,6 +81,16 @@ class Sample:
     volume_error: F
 
 
+PRESSURE, COMMAND, REQUEST, FLOW, BYPASS, RETURN, RELIEVED, MAKEUP = range(0, 96, 12)
+RAIL, SHAFT, LIMITED, STORED, LOSS, WORK, RESIDUAL, VOLUME = range(96, 104)
+LANES = 32
+
+
+def exact_rate(dt):
+    """1 / dt when multiplying by it rounds like dividing by dt, otherwise zero."""
+    return 1.0 / dt if math.frexp(dt)[0] == 0.5 else 0.0
+
+
 @wp.func
 def _perp(a: wp.vec2d):
     return wp.vec2d(-a[1], a[0])
@@ -129,6 +142,18 @@ def _geometry(q: wp.array2d[float], w: int, j: int):
     return angle, F(1.0)
 
 
+@wp.func
+def _known(q: wp.array2d[float], w: int, j: int, known: wp.array2d[wp.vec3d]):
+    """The geometry of a joint, worked out again only when its angle has changed."""
+    if j == 0 or j > 3:
+        return _geometry(q, w, j)
+    angle = F(q[w, 7 + j])
+    kept = known[w, j]
+    if kept[0] == angle:
+        return kept[1], kept[2]
+    return _cylinder(j, angle)
+
+
 @wp.kernel
 def initialize(
     key: wp.array[int],
@@ -174,18 +199,14 @@ def acceleration(
 
 
 @wp.func
-def _required(s: Sample, rates: Ports, flow: Ports, dt: F):
-    rail = F(0.0)
-    for i in range(12):
-        if s.request[i] > F(0.0):
-            rise = dt * wp.max(flow[i] - rates[i], F(0.0)) / COMPLIANCE[i // 2]
-            pressure = wp.min(LIMIT[i // 2], s.pressure[i] + rise)
-            rail = wp.max(rail, pressure + MARGIN)
-    return wp.min(rail, RELIEF)
+def _over(x: F, dt: F, rate: F):
+    if rate > F(0.0):
+        return x * rate
+    return x / dt
 
 
 @wp.func
-def _distribute(request: Ports, priority: int, power: F, rail: F, totals: wp.vec2d):
+def _shares(priority: int, power: F, rail: F, totals: wp.vec2d):
     capacity = wp.min(MAX_FLOW, (power - AUXILIARY) * EFFICIENCY / rail)
     first = wp.min(capacity, totals[0])
     rest = wp.min(capacity - first, totals[1])
@@ -194,46 +215,33 @@ def _distribute(request: Ports, priority: int, power: F, rail: F, totals: wp.vec
         factors[0] = first / totals[0]
     if rest < totals[1]:
         factors[1] = rest / totals[1]
-    flow = Ports()
-    for i in range(12):
-        flow[i] = request[i] * factors[0 if (priority & (1 << i)) != 0 else 1]
-    return flow, first + rest, first < totals[0] or rest < totals[1]
+    return factors, first + rest, first < totals[0] or rest < totals[1]
 
 
 @wp.func
-def _allocate(s: Sample, rates: Ports, power: F, priority: int, dt: F):
-    rail = _required(s, rates, s.request, dt)
-    if rail == F(0.0):
-        return rail, Ports(), AUXILIARY, F(0.0)
-    totals = wp.vec2d()
-    for i in range(12):
-        group = 0 if (priority & (1 << i)) != 0 else 1
-        totals[group] += s.request[i]
-    flow, total, limited = _distribute(s.request, priority, power, rail, totals)
-    if limited:
-        low = _required(s, rates, flow, dt)
-        while rail - low > F(100.0):
-            trial = (rail + low) * F(0.5)
-            candidate, amount, cut = _distribute(s.request, priority, power, trial, totals)
-            if _required(s, rates, candidate, dt) > trial:
-                low = trial
-            else:
-                rail = trial
-                flow = candidate
-                total = amount
-                limited = cut
-    return rail, flow, AUXILIARY + rail * total / EFFICIENCY, F(limited)
+def _asked(pressure: F, rate: F, flow: F, j: int, dt: F):
+    rise = dt * wp.max(flow - rate, F(0.0)) / COMPLIANCE[j]
+    return wp.min(LIMIT[j], pressure + rise) + MARGIN
 
 
 @wp.func
-def _sweep(s: Sample, i: int, swept: F, dt: F):
-    c = COMPLIANCE[i // 2]
-    limit = LIMIT[i // 2]
-    opened = s.command[i] == F(0.0)
-    start = F(0.0) if opened else s.pressure[i]
-    capacity = wp.max(F(0.0), swept + c * (s.rail - start))
-    bypass = wp.max(F(0.0), s.flow[i] - capacity / dt)
-    change = (F(0.0) if opened else swept) - (s.flow[i] - s.return_flow[i] - bypass) * dt
+def _sweep(
+    pressure: F,
+    opened: wp.bool,
+    flow: F,
+    return_flow: F,
+    rail: F,
+    j: int,
+    swept: F,
+    dt: F,
+    rate: F,
+):
+    c = COMPLIANCE[j]
+    limit = LIMIT[j]
+    start = F(0.0) if opened else pressure
+    capacity = wp.max(F(0.0), swept + c * (rail - start))
+    bypass = wp.max(F(0.0), flow - _over(capacity, dt, rate))
+    change = (F(0.0) if opened else swept) - (flow - return_flow - bypass) * dt
     bound = F(0.0) if change > F(0.0) else limit
     available = c * wp.abs(bound - start)
     travel = wp.abs(change)
@@ -248,6 +256,7 @@ def _sweep(s: Sample, i: int, swept: F, dt: F):
 @wp.kernel
 def apply(
     dt: F,
+    per_second: F,
     power: F,
     priority: int,
     cursor: wp.array[int],
@@ -259,144 +268,233 @@ def apply(
     history: wp.array[Observer],
     measured_inertia: wp.array2d[float],
     inertia: wp.array2d[float],
-    oil: wp.array[Sample],
-    position: wp.array[Six],
+    oil: wp.array2d[F],
+    known: wp.array2d[wp.vec3d],
+    position: wp.array2d[F],
+    lever: wp.array2d[F],
     ctrl: wp.array2d[float],
 ):
-    w = wp.tid()
-    t = cursor[w]
-    s = oil[w]
-    state = history[w]
-    scale = SCALE
-    lengths = Six()
-    jac = Ports()
-    rates = Ports()
-    for j in range(6):
-        length, slope = _geometry(q, w, j)
-        lengths[j] = length
+    """One lane a port. Every lane follows the shared rail, and a vote replaces its maximum."""
+    w, i = wp.tid()
+    port = i < 12
+    j, k = i // 2, i % 2
+    pressure, rates, jac = F(0.0), F(0.0), F(0.0)
+    command, request, back = F(0.0), F(0.0), F(0.0)
+    if port:
+        length, slope = _known(q, w, j, known)
         speed = _coordinate(v, w, 6, j)
+        pressure = oil[w, PRESSURE + i]
         effort = F(0.0)
+        memory, compensation = F(0.0), F(0.0)
         if commands.shape[2] == 6:
             if j < 4:
                 effort = F(inertia[w, 6 + j]) + F(bias[w, 6 + j])
                 if observe:
                     a = 2 * j
-                    measured = slope * (scale[a] * s.pressure[a] + scale[a + 1] * s.pressure[a + 1])
-                    if state.ready:
+                    pair = SCALE[a] * oil[w, PRESSURE + a] + SCALE[a + 1] * oil[w, PRESSURE + a + 1]
+                    measured = slope * pair
+                    compensation = history[w].compensation[j]
+                    if history[w].ready:
                         nominal = F(measured_inertia[w, 6 + j]) + F(bias[w, 6 + j])
                         nominal += DAMPING[j] * speed
-                        residual = F(0.5) * (state.torque[j] + measured) - nominal
+                        residual = F(0.5) * (history[w].torque[j] + measured) - nominal
                         bounded = wp.clamp(residual, -LOAD_LIMIT[j], LOAD_LIMIT[j])
                         gain = dt / (LOAD_FILTER + dt)
-                        state.compensation[j] += gain * (bounded - state.compensation[j])
-                    state.speed[j] = speed
-                    state.torque[j] = measured
-                    effort += state.compensation[j]
+                        compensation += gain * (bounded - compensation)
+                    effort += compensation
+                    memory = measured
             else:
-                target = wp.clamp(commands[t, w, j], -BELT, BELT)
+                target = wp.clamp(commands[cursor[w], w, j], -BELT, BELT)
+                brake = F(0.0)
                 if target == F(0.0):
                     damping = -BRAKE_GAIN * speed
                     limit = wp.max(F(0.0), BRAKE_LIMIT - wp.abs(damping))
-                    brake = state.brake[j - 4]
+                    brake = F(history[w].brake[j - 4])
                     if brake * damping < F(0.0) and wp.abs(damping) > BRAKE_REVERSE:
                         brake = F(0.0)
                     effort = damping + brake
-                    state.brake[j - 4] = wp.clamp(brake + dt / BRAKE_TIME * damping, -limit, limit)
+                    brake = wp.clamp(brake + dt / BRAKE_TIME * damping, -limit, limit)
                 else:
-                    state.brake[j - 4] = F(0.0)
                     effort = TRAVEL_GAIN * (target / RADIUS - speed)
-        for k in range(2):
-            i = 2 * j + k
-            jac[i] = slope * scale[i]
-            rates[i] = jac[i] * speed
-            if commands.shape[2] == 6:
-                command = wp.clamp(effort / jac[i], F(0.0), LIMIT[j])
+                memory = brake
+        keep(i, memory)
+        keep(12 + i, compensation)
+        jac = slope * SCALE[i]
+        rates = jac * speed
+        if commands.shape[2] == 6:
+            command = wp.clamp(effort / jac, F(0.0), LIMIT[j])
+        else:
+            command = commands[cursor[w], w, i]
+        meter = rates + (command - pressure) * COMPLIANCE[j] / RESPONSE
+        request = wp.clamp(meter, F(0.0), INLET[j]) if command > F(0.0) else F(0.0)
+        back = wp.max(-meter, F(0.0)) if command > F(0.0) else F(0.0)
+        if k == 0:
+            position[w, j] = length
+            lever[w, j] = slope
+    wait()
+    if port and k == 0 and commands.shape[2] == 6:
+        if j > 3:
+            history[w].brake[j - 4] = kept(i)
+        elif observe:
+            history[w].speed[j] = _coordinate(v, w, 6, j)
+            history[w].torque[j] = kept(i)
+            history[w].compensation[j] = kept(12 + i)
+    wait()
+    if port:
+        need = _asked(pressure, rates, request, j, dt) if request > F(0.0) else F(0.0)
+        keep(i, request)
+        keep(12 + i, need)
+    wait()
+    rail = F(0.0)
+    totals = wp.vec2d()
+    for n in range(12):
+        group = 0 if (priority & (1 << n)) != 0 else 1
+        totals[group] += kept(n)
+        if kept(n) > F(0.0):
+            rail = wp.max(rail, kept(12 + n))
+    rail = wp.min(rail, RELIEF)
+    group = 0 if (priority & (1 << i)) != 0 else 1
+    factor, total, limited = F(0.0), F(0.0), False
+    if rail != F(0.0):
+        factors, total, limited = _shares(priority, power, rail, totals)
+        factor = factors[group]
+    wait()
+    if limited:
+        if port:
+            keep(12 + i, _asked(pressure, rates, rounded(request, factor), j, dt))
+        wait()
+        low = F(0.0)
+        for n in range(12):
+            if kept(n) > F(0.0):
+                low = wp.max(low, kept(12 + n))
+        low = wp.min(low, RELIEF)
+        while rail - low > F(100.0):
+            trial = (rail + low) * F(0.5)
+            factors, amount, cut = _shares(priority, power, trial, totals)
+            above = request > F(0.0)
+            if above:
+                above = _asked(pressure, rates, rounded(request, factors[group]), j, dt) > trial
+            if any_lane(above):
+                low = trial
             else:
-                command = commands[t, w, i]
-            s.command[i] = command
-            meter = rates[i] + (command - s.pressure[i]) * COMPLIANCE[j] / RESPONSE
-            s.request[i] = wp.clamp(meter, F(0.0), INLET[j]) if command > F(0.0) else F(0.0)
-            s.return_flow[i] = wp.max(-meter, F(0.0)) if command > F(0.0) else F(0.0)
-    rail, flow, shaft, limited = _allocate(s, rates, power, priority, dt)
-    s.rail = rail
-    s.flow = flow
-    s.shaft = shaft
-    s.limited = limited
-    torque = Six()
-    for i in range(12):
-        end, mean, relief, makeup, bypass = _sweep(s, i, rates[i] * dt, dt)
-        torque[i // 2] += mean * jac[i]
-    for j in range(4):
-        ctrl[w, j] = float(torque[j])
-    for j in range(2 * ROLLERS):
-        ctrl[w, 4 + j] = float(torque[4 + j // ROLLERS] / F(ROLLERS))
-    oil[w] = s
-    if commands.shape[2] == 6:
-        state.ready = observe
-        history[w] = state
-    else:
-        history[w] = Observer()
-    position[w] = lengths
-    cursor[w] = t + 1
+                rail = trial
+                factor = factors[group]
+                total = amount
+                limited = cut
+    if port:
+        flow = rounded(request, factor)
+        opened = command == F(0.0)
+        swept = rates * dt
+        end, mean, relief, makeup, bypass = _sweep(
+            pressure, opened, flow, back, rail, j, swept, dt, per_second
+        )
+        keep(i, mean)
+        keep(12 + i, jac)
+        oil[w, COMMAND + i] = command
+        oil[w, REQUEST + i] = request
+        oil[w, FLOW + i] = flow
+        oil[w, RETURN + i] = back
+    wait()
+    if i < 4 + 2 * ROLLERS:
+        j = i if i < 4 else 4 + (i - 4) // ROLLERS
+        torque = F(0.0)
+        for n in range(2 * j, 2 * j + 2):
+            torque += kept(n) * kept(12 + n)
+        ctrl[w, i] = float(torque) if i < 4 else float(torque / F(ROLLERS))
+    if i == 0:
+        oil[w, RAIL] = rail
+        oil[w, SHAFT] = AUXILIARY + rail * total / EFFICIENCY
+        oil[w, LIMITED] = F(limited)
+        if commands.shape[2] == 6:
+            history[w].ready = observe
+        else:
+            history[w] = Observer()
+        cursor[w] = cursor[w] + 1
 
 
 @wp.kernel
 def settle(
     dt: F,
-    position: wp.array[Six],
+    per_second: F,
+    position: wp.array2d[F],
+    lever: wp.array2d[F],
+    known: wp.array2d[wp.vec3d],
     before: wp.array2d[float],
     speed: wp.array2d[float],
     q: wp.array2d[float],
     v: wp.array2d[float],
     ctrl: wp.array2d[float],
-    oil: wp.array[Sample],
+    oil: wp.array2d[F],
     lag: wp.array[F],
     overflow: wp.array[int],
 ):
-    w = wp.tid()
-    s = oil[w]
-    gap = F(0.0)
-    previous = s.stored
-    s.loss = s.shaft
-    s.stored = F(0.0)
-    s.volume_error = F(0.0)
-    s.work = F(0.0)
-    for j in range(6):
+    """One lane a port, then one lane a sum, each adding its ports in order."""
+    w, i = wp.tid()
+    if i < 12:
+        j = i // 2
         length, slope = _geometry(q, w, j)
-        start, lever = _geometry(before, w, j)
-        rate = lever * _coordinate(speed, w, 6, j)
+        if i % 2 == 0 and j > 0 and j < 4:
+            known[w, j] = wp.vec3d(F(q[w, 7 + j]), length, slope)
         c = COMPLIANCE[j]
-        for k in range(2):
-            i = 2 * j + k
-            swept = SCALE[i] * (length - position[w][j])
-            end, mean, relief, makeup, bypass = _sweep(s, i, swept, dt)
-            _, expected, _, _, _ = _sweep(s, i, SCALE[i] * rate * dt, dt)
-            gap += (expected - mean) * swept
-            old = s.pressure[i]
-            opened = s.command[i] == F(0.0)
-            drain = old if opened else F(0.0)
-            free = swept if opened else F(0.0)
-            s.loss += (
-                mean * (s.return_flow[i] - (s.flow[i] - bypass))
-                + (F(0.5) * c * drain * drain + LIMIT[j] * relief) / dt
-            )
-            s.bypass[i] = bypass
-            s.return_flow[i] += (wp.max(-free, F(0.0)) + c * drain) / dt
-            s.makeup[i] = (makeup + wp.max(free, F(0.0))) / dt
-            s.relief[i] = relief / dt
-            net = s.flow[i] - bypass + s.makeup[i] - s.return_flow[i] - s.relief[i]
-            s.volume_error += wp.abs(net * dt - swept - c * (end - old))
-            s.pressure[i] = end
-            s.stored += F(0.5) * c * end * end
-    for j in range(14):
-        s.work += F(ctrl[w, j]) * (F(q[w, j + 7]) - F(before[w, j + 7]))
-    s.residual = (s.shaft - s.loss) * dt - s.work - (s.stored - previous)
-    lag[w] = gap
-    oil[w] = s
-    valid = wp.isfinite(s.residual) and wp.isfinite(s.volume_error)
-    for j in range(21):
-        valid = valid and wp.isfinite(q[w, j])
-    for j in range(20):
-        valid = valid and wp.isfinite(v[w, j])
-    if not valid:
+        old = oil[w, PRESSURE + i]
+        flow, back, rail = oil[w, FLOW + i], F(oil[w, RETURN + i]), oil[w, RAIL]
+        opened = oil[w, COMMAND + i] == F(0.0)
+        swept = SCALE[i] * (length - position[w, j])
+        rate = lever[w, j] * _coordinate(speed, w, 6, j)
+        end, mean, relief, makeup, bypass = _sweep(
+            old, opened, flow, back, rail, j, swept, dt, per_second
+        )
+        _, expected, _, _, _ = _sweep(
+            old, opened, flow, back, rail, j, SCALE[i] * rate * dt, dt, per_second
+        )
+        drain = old if opened else F(0.0)
+        free = swept if opened else F(0.0)
+        lost = mean * (back - (flow - bypass)) + _over(
+            F(0.5) * c * drain * drain + LIMIT[j] * relief, dt, per_second
+        )
+        back += _over(wp.max(-free, F(0.0)) + c * drain, dt, per_second)
+        makeup = _over(makeup + wp.max(free, F(0.0)), dt, per_second)
+        relief = _over(relief, dt, per_second)
+        net = flow - bypass + makeup - back - relief
+        gap = wp.abs(net * dt - swept - c * (end - old))
+        keep(i, expected - mean)
+        keep(14 + i, swept)
+        keep(28 + i, lost)
+        keep(42 + i, F(1.0))
+        keep(56 + i, F(0.5) * c * end)
+        keep(70 + i, end)
+        keep(84 + i, gap)
+        keep(98 + i, F(1.0))
+        oil[w, BYPASS + i] = bypass
+        oil[w, RETURN + i] = back
+        oil[w, MAKEUP + i] = makeup
+        oil[w, RELIEVED + i] = relief
+        oil[w, PRESSURE + i] = end
+    if i < 14:
+        keep(112 + i, F(ctrl[w, i]))
+        keep(126 + i, F(q[w, i + 7]) - F(before[w, i + 7]))
+    wait()
+    total = F(0.0)
+    if i < 5:
+        if i == 1:
+            total = F(oil[w, SHAFT])
+        for n in range(14 if i == 4 else 12):
+            total += kept(28 * i + n) * kept(28 * i + 14 + n)
+    wait()
+    if i < 5:
+        keep(i, total)
+    wait()
+    failed = i < 21 and not wp.isfinite(q[w, wp.min(i, 20)])
+    failed = failed or (i < 20 and not wp.isfinite(v[w, wp.min(i, 19)]))
+    if i == 0:
+        loss, stored, work = kept(1), kept(2), kept(4)
+        residual = (oil[w, SHAFT] - loss) * dt - work - (stored - oil[w, STORED])
+        oil[w, LOSS] = loss
+        oil[w, STORED] = stored
+        oil[w, WORK] = work
+        oil[w, RESIDUAL] = residual
+        oil[w, VOLUME] = kept(3)
+        lag[w] = kept(0)
+        failed = failed or not (wp.isfinite(residual) and wp.isfinite(kept(3)))
+    if any_lane(failed) and i == 0:
         overflow[w] = overflow[w] | (1 << 30)
