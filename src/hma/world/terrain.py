@@ -131,6 +131,34 @@ def _bounds(
 
 
 @wp.kernel
+def _belly(
+    pose: wp.array2d[wp.transform],
+    height: wp.array3d[float],
+    dx: float,
+    reach: int,
+    half: wp.vec2,
+    invalid: wp.array[wp.bool],
+):
+    """Compare each column whose centre stands under the belly with the belly's height there."""
+    w, a, b = wp.tid()
+    base = pose[w, 0]
+    belly = wp.transform_point(base, wp.vec3(0.0, 0.0, 0.42))
+    up = wp.transform_vector(base, wp.vec3(0.0, 0.0, 1.0))
+    n = height.shape[1]
+    i = int(wp.floor((belly[0] + 10.0) / dx)) + a - reach
+    j = int(wp.floor((belly[1] + 10.0) / dx)) + b - reach
+    if up[2] < 0.5 or i < 0 or j < 0 or i >= n or j >= n:
+        return
+    x = (float(i) - 0.5 * float(n - 1)) * dx - belly[0]
+    y = (float(j) - 0.5 * float(n - 1)) * dx - belly[1]
+    z = -(up[0] * x + up[1] * y) / up[2]
+    at = wp.quat_rotate_inv(wp.transform_get_rotation(base), wp.vec3(x, y, z))
+    if wp.abs(at[0]) <= half[0] and wp.abs(at[1]) <= half[1]:
+        if height[w, i, j] > belly[2] + z:
+            invalid[w] = True
+
+
+@wp.kernel
 def _clear(
     mask: wp.array(dtype=wp.bool),
     height: wp.array3d(dtype=float),
@@ -157,6 +185,7 @@ def _clear(
 
 
 SOIL = "height", "compaction", "inventory", "airborne"
+_BELLY = 0.75, (GAUGE - SHOE_WIDTH) / 2
 
 
 class Terrain:
@@ -239,6 +268,13 @@ class Terrain:
             _bounds,
             self.count,
             [self.pose, self.height, self.dx, *self.bounds, self.invalid],
+            device=self.device,
+        )
+        reach = int(np.ceil(np.hypot(*_BELLY) / self.dx))
+        wp.launch(
+            _belly,
+            (self.count, 2 * reach + 1, 2 * reach + 1),
+            [self.pose, self.height, self.dx, reach, wp.vec2(*_BELLY), self.invalid],
             device=self.device,
         )
         self.screen.observe()
