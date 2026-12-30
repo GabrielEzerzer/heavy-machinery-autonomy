@@ -6,7 +6,6 @@ off by the mount error. Reading camera.mount() instead of the packet would remov
 """
 
 import numpy as np
-from numba import njit
 
 RANGE_M = (0.6, 8.0)
 BASELINE_M = 0.095
@@ -30,41 +29,6 @@ def _rotation(vector):
     x, y, z = vector / angle if angle else vector
     skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
     return np.eye(3) + np.sin(angle) * skew + (1 - np.cos(angle)) * skew @ skew
-
-
-@njit(cache=True, nogil=True, error_model="numpy")
-def _measure(z, focal, scale, pixel, patch, holes, gaps, limits, out):
-    """Write what the camera reports of true ranges in metres, as millimetres.
-
-    Pixels beside an occlusion edge, or on a surface seen at a shallow angle, give no return.
-    """
-    pixel_noise, pixel_loss, patch_loss, step, jump, near, far = limits
-    rows, columns = z.shape
-    coarse, seen = np.empty(columns), np.empty(columns)
-    blank, edge = np.empty(columns, np.bool_), np.zeros(columns + 1, np.bool_)
-    broken = np.zeros((rows + 1, columns), np.bool_)
-    for i in range(rows - 1):
-        for j in range(columns):
-            a, b = z[i, j], z[i + 1, j]
-            broken[i + 1, j] = np.abs(b - a) > jump * (a if a < b else b)
-    for i in range(rows):
-        if i % PATCH == 0:
-            for j in range(columns):
-                coarse[j] = patch[i // PATCH, j // PATCH]
-                blank[j] = gaps[i // PATCH, j // PATCH] < patch_loss
-        for j in range(columns):
-            blur = focal / (z[i, j] * scale) + pixel_noise * pixel[i, j] + coarse[j]
-            seen[j] = np.rint(blur / step) * step
-        for j in range(columns - 1):
-            a, b = z[i, j], z[i, j + 1]
-            edge[j + 1] = np.abs(b - a) > jump * (a if a < b else b)
-        for j in range(columns):
-            r = focal / seen[j]
-            good = (seen[j] > 0) & (r >= near) & (r <= far) & (holes[i, j] >= pixel_loss)
-            seen[j] = np.rint(1000 * (r if good else 0.0))
-        for j in range(columns):
-            lost = blank[j] | broken[i, j] | broken[i + 1, j] | edge[j] | edge[j + 1]
-            out[i, j] = 0 if lost else np.uint16(np.int32(seen[j]))
 
 
 class DepthSensor:
@@ -97,6 +61,8 @@ class DepthSensor:
 
     def expose(self, z, time_s):
         """Return depth from this exposure, or repeat the previous one when the frame is lost."""
+        from hma.world.loops import measure
+
         z = np.ascontiguousarray(z, float)
         lost = False
         if self._ideal:
@@ -109,7 +75,7 @@ class DepthSensor:
             millimetres = np.empty(z.shape, np.uint16)
             focal = self._matrix[0, 0] * MATCH_WIDTH / z.shape[1] * BASELINE_M
             limits = PIXEL_NOISE, PIXEL_LOSS, PATCH_LOSS, DISPARITY_STEP, EDGE, *RANGE_M
-            _measure(z, focal, self._scale, *numbers, limits, millimetres)
+            measure(z, focal, self._scale, *numbers, limits, millimetres)
         if not lost:
             self._held = {"depth_mm": millimetres, "depth_time_s": time_s}
         return self._held | {

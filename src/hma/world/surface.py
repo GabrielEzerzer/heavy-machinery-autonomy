@@ -6,7 +6,6 @@ import xml.etree.ElementTree as ET
 
 import mujoco as mj
 import numpy as np
-from numba import njit
 
 EXTENT = 20.0
 CELL_SIZES = (0.1, 0.05, 0.025)
@@ -82,40 +81,14 @@ def _span(model):
     return i, n, slice(start, start + n * n)
 
 
-@njit(cache=True, nogil=True, fastmath={"nnan", "nsz"})
-def _highest(row):
-    top = row[0]
-    for h in row:
-        top = max(top, h)
-    return top
-
-
-@njit(cache=True, nogil=True)
-def _store(height, out):
-    """Write heights above the bed floor over their range, swapping axes. Zero if not finite."""
-    n = len(height)
-    top, finite = HIGH, True
-    for i in range(n):
-        for h in height[i]:
-            finite &= h - h == 0
-        top = max(top, _highest(height[i]))
-    if not finite:
-        return 0.0
-    size, row = top - LOW, np.empty(n, np.float32)
-    for i in range(n):
-        for j in range(n):
-            row[j] = (max(np.float64(height[i, j]), LOW) - LOW) / size
-        for j in range(n):
-            out[j * n + i] = row[j]
-    return size
-
-
 def update_surface(model: mj.MjModel, height) -> None:
     """Keep the bed floor fixed and expand the rendering range for tall spoil piles."""
+    from hma.world.loops import store
+
     i, n, span = _span(model)
     height = np.asarray(height)
     height = np.ascontiguousarray(height, None if height.dtype == np.float32 else float)
-    size = _store(height, model.hfield_data[span]) if height.shape == (n, n) else 0
+    size = store(height, model.hfield_data[span]) if height.shape == (n, n) else 0
     if not size:
         raise ValueError(f"Expected finite heights in metres shaped ({n}, {n})")
     model.hfield_size[i, 2] = size
