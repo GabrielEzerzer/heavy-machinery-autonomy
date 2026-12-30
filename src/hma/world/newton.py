@@ -63,8 +63,22 @@ _BACK = """
 """
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+__shared__ float memory[31 * 32];
+return (wp::uint64)(&memory[0]);
+#else
+return 0;
+#endif
+""")
+def _bench() -> wp.uint64:
+    """The place on the chip where a factor is built. One solver uses it at a time."""
+    ...
+
+
 def _native(n, body):
-    head = f"    constexpr int N = {n};\n    __shared__ float U[N][32];\n"
+    head = f"    constexpr int N = {n};\n    static_assert(N < 32);\n"
+    head += "    float (*U)[32] = (float (*)[32])bench;\n"
     return "#if defined(__CUDA_ARCH__)\n" + head + body + "\n#endif\n"
 
 
@@ -117,13 +131,18 @@ def factor(n):
 
     @wp.func_native(_native(n, body))
     def run(
-        w: int, lane: int, elements: wp.array[int], M: wp.array2d[float], L: wp.array2d[float]
+        bench: wp.uint64,
+        w: int,
+        lane: int,
+        elements: wp.array[int],
+        M: wp.array2d[float],
+        L: wp.array2d[float],
     ): ...
 
     @wp.kernel(module="unique", enable_backward=False)
     def factor_inertia(M: wp.array2d[float], elements: wp.array[int], L: wp.array2d[float]):
         w, lane = wp.tid()
-        run(w, lane, elements, M, L)
+        run(_bench(), w, lane, elements, M, L)
 
     return factor_inertia
 
@@ -163,13 +182,18 @@ def solve(n):
 
     @wp.func_native(_native(n, body))
     def run(
-        w: int, lane: int, L: wp.array2d[float], b: wp.array2d[float], out: wp.array2d[float]
+        bench: wp.uint64,
+        w: int,
+        lane: int,
+        L: wp.array2d[float],
+        b: wp.array2d[float],
+        out: wp.array2d[float],
     ): ...
 
     @wp.kernel(module="unique", enable_backward=False)
     def solve_inertia(L: wp.array2d[float], b: wp.array2d[float], out: wp.array2d[float]):
         w, lane = wp.tid()
-        run(w, lane, L, b, out)
+        run(_bench(), w, lane, L, b, out)
 
     return solve_inertia
 
@@ -204,6 +228,7 @@ def damped(n):
 
     @wp.func_native(_native(n, body))
     def run(
+        bench: wp.uint64,
         w: int,
         lane: int,
         elements: wp.array[int],
@@ -224,7 +249,7 @@ def damped(n):
         out: wp.array2d[float],
     ):
         w, lane = wp.tid()
-        run(w, lane, elements, before, L, M, b, out)
+        run(_bench(), w, lane, elements, before, L, M, b, out)
 
     return solve_damped
 
@@ -282,6 +307,7 @@ def descend(n, quadratic, after):
 
     @wp.func_native(_native(n, body))
     def run(
+        bench: wp.uint64,
         w: int,
         lane: int,
         count: int,
@@ -327,7 +353,22 @@ def descend(n, quadratic, after):
             if alpha[w] == 0.0 or (gain > 0.0 and gain < limit) or slope < limit:
                 return
         count = wp.min(rows[w], J.shape[1])
-        run(w, lane, count, elements, L, M, J, D, state, gradient, search, search_dot, decrement)
+        run(
+            _bench(),
+            w,
+            lane,
+            count,
+            elements,
+            L,
+            M,
+            J,
+            D,
+            state,
+            gradient,
+            search,
+            search_dot,
+            decrement,
+        )
 
     return direction
 

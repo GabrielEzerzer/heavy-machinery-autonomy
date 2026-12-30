@@ -22,8 +22,9 @@ import numpy as np
 import warp as wp
 
 WARP = 32
-_ROW, _TABLE, _LOCAL, _UNITS = 2048, 1024, 14336, 16
+_ROW, _TABLE, _LOCAL, _UNITS = 2048, 1024, 12288, 16
 _OPTIONS = "fuse_fp", "fast_math"
+_BENCH = -2, -1
 _trees = {}
 _recording = threading.RLock()
 
@@ -486,6 +487,8 @@ class Fused:
                 stage.arrays += [(array, None, False) for array in _arrays(value)]
             spans = [_span(array) for array in _arrays(value)]
             (stage.writes if label in written else stage.reads).extend(spans)
+        if other:
+            stage.writes.append(_BENCH)
         stage.reads += stage.writes
         self._stages.append(stage)
 
