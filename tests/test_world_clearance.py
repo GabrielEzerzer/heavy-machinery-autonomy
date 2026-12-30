@@ -86,6 +86,40 @@ def test_batch_latches_contact_in_one_world_even_after_retraction():
     np.testing.assert_array_equal(batch.d.overflow.numpy(), [CLEARANCE_BIT, 0])
 
 
+def _bed_under(model, data, sites, dx, device):
+    """Return flat soil beds, each with the machine standing where the data has it."""
+    from hma.world.terrain import Terrain
+
+    terrain = Terrain(model, sites, dx, device)
+    bodies = [model.body("base").id, terrain.bucket, *terrain.guards]
+    pose = np.concatenate([data.xpos[bodies], data.xquat[bodies][:, [1, 2, 3, 0]]], axis=1)
+    terrain.pose.assign(np.repeat(pose[None].astype(np.float32), sites, axis=0))
+    return terrain
+
+
+@pytest.mark.parametrize("site", [0, 1])
+def test_soil_under_the_chassis_stops_only_its_own_site(device, site):
+    pytest.importorskip("warp")
+    from hma.world.articulation import articulated_model
+
+    model = articulated_model(tracks=True, soil_dx=0.1)
+    data = mj.MjData(model)
+    mj.mj_resetDataKeyframe(model, data, 0)
+    mj.mj_kinematics(model, data)
+    terrain = _bed_under(model, data, 2, 0.1, device)
+    bed = np.zeros(terrain.height.shape, np.float32)
+    column = tuple(
+        np.floor((data.xpos[model.body("base").id][:2] + [0.35, 0.25] + 10) / 0.1).astype(int)
+    )
+    bed[(slice(None), *column)] = 0.40
+    bed[(site, *column)] = 0.44
+    terrain.height.assign(bed)
+    with pytest.raises(MachineFault, match=rf"worlds \[{site}\]"):
+        terrain._check_pose()
+        terrain.check()
+    np.testing.assert_array_equal(terrain.invalid.numpy(), np.arange(2) == site)
+
+
 @pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
 @pytest.mark.parametrize(
     "x, y, yaw, tilt, roll",
@@ -95,7 +129,6 @@ def test_no_column_between_the_tracks_runs_into_the_chassis(device, dx, x, y, ya
     """Take the columns from rays against the visible chassis and from the plate, not the guard."""
     pytest.importorskip("warp")
     from hma.world.articulation import articulated_model
-    from hma.world.terrain import Terrain
 
     model = articulated_model(tracks=True, soil_dx=dx)
     data = mj.MjData(model)
@@ -153,11 +186,7 @@ def test_no_column_between_the_tracks_runs_into_the_chassis(device, dx, x, y, ya
         metal(*place) is None for place in [(0, 0), (0, -0.74), (0, 0.74), (0, 0.85), (1, 0)]
     )
 
-    terrain = Terrain(model, 1, dx, device)
-    pose = np.zeros((1, 5, 7), np.float32)
-    for k, body in enumerate((base, terrain.bucket, *terrain.guards)):
-        pose[0, k] = [*data.xpos[body], *data.xquat[body, [1, 2, 3, 0]]]
-    terrain.pose.assign(pose)
+    terrain = _bed_under(model, data, 1, dx, device)
     bed = np.full((1, n, n), -1.0, np.float32)
 
     def stops(i, j, height):
