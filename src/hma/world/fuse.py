@@ -178,8 +178,21 @@ asm("mov.u64 %0, %1;" : "=l"(at) : "l"(at));
 #endif"""
 
 
+_SIZE = """{
+int size = %d;
+#if defined(__CUDA_ARCH__)
+asm("mov.u32 %%0, %%1;" : "=r"(size) : "r"(size));
+#endif
+view.%s = size;
+}"""
+
+
 def _view(place, array, key, module):
-    """The same array, with its data in the block's memory."""
+    """The same array, with its data in the block's memory.
+
+    The compiler does not learn where it lies or how far apart its values are. Knowing either,
+    it would keep values in registers and join a product to a sum, which rounds differently.
+    """
     kind = wp._src.codegen.Var.type_to_ctype(array.dtype)
     lines = [f"wp::array_t<{kind}> view;", f"wp::uint64 at = base + {place.at}ull;", _HIDE]
     lines.append(f"view.data = ({kind}*)at;")
@@ -188,7 +201,7 @@ def _view(place, array, key, module):
         extent, stride = array.shape[k], array.strides[k]
         if place.own and k == 0:
             extent, stride = 1, 0
-        lines += [f"view.shape.dims[{k}] = {extent};", f"view.strides[{k}] = {stride};"]
+        lines += [_SIZE % (extent, f"shape.dims[{k}]"), _SIZE % (stride, f"strides[{k}]")]
     returns = wp.array(dtype=array.dtype, ndim=array.ndim)
     snippet = "\n".join([*lines, "return view;"])
     return _native(key, {"base": wp.uint64}, returns, snippet, module)
