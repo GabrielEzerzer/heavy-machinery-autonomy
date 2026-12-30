@@ -63,7 +63,11 @@ def main(args):
     for name, rows in cases.items():
         for i, r in enumerate(rows if name == "1024" else rows - fine):
             print(f"{name:10s} {i + 1:3d}", *(f"{x:9.2f}" for x in r))
-    text = {**causes.identity(), "columns": NAMES, "rows": {k: v.tolist() for k, v in cases.items()}}
+    text = {
+        **causes.identity(),
+        "columns": NAMES,
+        "rows": {k: v.tolist() for k, v in cases.items()},
+    }
     args.out.write_text(json.dumps(text, indent=1))
 
 
