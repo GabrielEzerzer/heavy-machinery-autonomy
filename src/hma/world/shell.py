@@ -759,6 +759,7 @@ def _add(bed: _Bed, partial: wp.array2d(dtype=wp.spatial_vector)):
     chain = bed.chain[w, g * _GROUP + i]
     for part in range(lane, _PARTS, _CHUNK):
         _put(sums, part, 0.0)
+    _wait()
     for first in range(0, bed.longest[w, g], _GROUPS):
         if lane == 0:
             _put(words, 0, wp.uint32(0))
