@@ -120,6 +120,14 @@ def _bounds(
         ):
             invalid[w] = True
             return
+    for j in range(9):
+        belly = wp.transform_point(
+            base, wp.vec3(float(j % 3 - 1) * 0.75, float(j // 3 - 1) * 0.55, 0.42)
+        )
+        i = wp.clamp(int((belly[0] + 10.0) / dx), 0, height.shape[1] - 1)
+        j = wp.clamp(int((belly[1] + 10.0) / dx), 0, height.shape[2] - 1)
+        if height[w, i, j] > belly[2]:
+            invalid[w] = True
 
 
 @wp.kernel
@@ -127,18 +135,27 @@ def _belly(
     pose: wp.array2d[wp.transform],
     height: wp.array3d[float],
     dx: float,
-    step: wp.vec2,
-    middle: wp.vec2i,
+    reach: int,
+    half: wp.vec2,
     invalid: wp.array[wp.bool],
 ):
-    """Look between the tracks closely enough to find soil in every column under the belly."""
-    w, i, j = wp.tid()
-    x, y = float(i - middle[0]) * step[0], float(j - middle[1]) * step[1]
-    belly = wp.transform_point(pose[w, 0], wp.vec3(x, y, 0.42))
-    row = wp.clamp(int((belly[0] + 10.0) / dx), 0, height.shape[1] - 1)
-    column = wp.clamp(int((belly[1] + 10.0) / dx), 0, height.shape[2] - 1)
-    if height[w, row, column] > belly[2]:
-        invalid[w] = True
+    """Compare each column whose centre stands under the belly with the belly's height there."""
+    w, a, b = wp.tid()
+    base = pose[w, 0]
+    belly = wp.transform_point(base, wp.vec3(0.0, 0.0, 0.42))
+    up = wp.transform_vector(base, wp.vec3(0.0, 0.0, 1.0))
+    n = height.shape[1]
+    i = int(wp.floor((belly[0] + 10.0) / dx)) + a - reach
+    j = int(wp.floor((belly[1] + 10.0) / dx)) + b - reach
+    if up[2] < 0.5 or i < 0 or j < 0 or i >= n or j >= n:
+        return
+    x = (float(i) - 0.5 * float(n - 1)) * dx - belly[0]
+    y = (float(j) - 0.5 * float(n - 1)) * dx - belly[1]
+    z = -(up[0] * x + up[1] * y) / up[2]
+    at = wp.quat_rotate_inv(wp.transform_get_rotation(base), wp.vec3(x, y, z))
+    if wp.abs(at[0]) <= half[0] and wp.abs(at[1]) <= half[1]:
+        if height[w, i, j] > belly[2] + z:
+            invalid[w] = True
 
 
 @wp.kernel
@@ -168,14 +185,7 @@ def _clear(
 
 
 SOIL = "height", "compaction", "inventory", "airborne"
-
-
-def _belly_grid(dx):
-    """Samples no further apart than a column's width over root two, so none can be missed."""
-    apart = dx / np.sqrt(2)
-    rows, columns = (int(np.ceil(a / apart)) for a in (0.75, 0.55))
-    step = 0.75 / rows, 0.55 / columns
-    return wp.vec2(*step), wp.vec2i(rows, int((GAUGE - SHOE_WIDTH) / 2 / step[1]))
+_BELLY = 0.75, (GAUGE - SHOE_WIDTH) / 2
 
 
 class Terrain:
@@ -217,7 +227,6 @@ class Terrain:
             points = self.shell.points.numpy()
             self.bounds = (wp.vec3(*points.min(axis=0)), wp.vec3(*points.max(axis=0)))
             self.invalid = wp.zeros(count, dtype=wp.bool)
-            self.belly = _belly_grid(dx)
             self.screen = ContactScreen(self)
             self.payload = Payload(count, dt, self.device)
             self.slopes = Avalanche(count, dx, dt, self.device, soil, self.bounds)
@@ -261,11 +270,11 @@ class Terrain:
             [self.pose, self.height, self.dx, *self.bounds, self.invalid],
             device=self.device,
         )
-        rows, columns = self.belly[1]
+        reach = int(np.ceil(np.hypot(*_BELLY) / self.dx))
         wp.launch(
             _belly,
-            (self.count, 2 * rows + 1, 2 * columns + 1),
-            [self.pose, self.height, self.dx, *self.belly, self.invalid],
+            (self.count, 2 * reach + 1, 2 * reach + 1),
+            [self.pose, self.height, self.dx, reach, wp.vec2(*_BELLY), self.invalid],
             device=self.device,
         )
         self.screen.observe()

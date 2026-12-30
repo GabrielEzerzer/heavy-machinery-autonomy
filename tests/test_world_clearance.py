@@ -88,9 +88,12 @@ def test_batch_latches_contact_in_one_world_even_after_retraction():
 
 
 @pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
-@pytest.mark.parametrize("yaw, tilt", [(0.0, 0.0), (0.6, 0.15)])
-def test_a_column_into_the_chassis_stops_the_run_wherever_it_stands(device, dx, yaw, tilt):
-    """Rays against the visible chassis, not the guard, say which columns run into it."""
+@pytest.mark.parametrize(
+    "x, y, yaw, tilt, roll",
+    [(0, 0.007, 0, 0, 0), (0, -0.007, 0, 0, 0), (0.013, -0.021, 0.6, 0.15, -0.1)],
+)
+def test_no_column_between_the_tracks_runs_into_the_chassis(device, dx, x, y, yaw, tilt, roll):
+    """Take the columns from rays against the visible chassis and from the plate, not the guard."""
     pytest.importorskip("warp")
     from hma.world.articulation import articulated_model
     from hma.world.terrain import Terrain
@@ -98,28 +101,45 @@ def test_a_column_into_the_chassis_stops_the_run_wherever_it_stands(device, dx, 
     model = articulated_model(tracks=True, soil_dx=dx)
     data = mj.MjData(model)
     mj.mj_resetDataKeyframe(model, data, 0)
-    turn, lean = np.zeros((2, 4))
-    mj.mju_axisAngle2Quat(turn, np.array([0.0, 0.0, 1.0]), yaw)
-    mj.mju_axisAngle2Quat(lean, np.array([0.0, 1.0, 0.0]), tilt)
-    data.qpos[:3] = 0.013, -0.021, 0
-    mj.mju_mulQuat(data.qpos[3:7], turn, lean)
+    data.qpos[:3] = x, y, 0
+    data.qpos[3:7] = 1, 0, 0, 0
+    for axis, angle in zip(np.eye(3)[[2, 1, 0]], (yaw, tilt, roll), strict=True):
+        turn, before = np.zeros(4), data.qpos[3:7].copy()
+        mj.mju_axisAngle2Quat(turn, axis, angle)
+        mj.mju_mulQuat(data.qpos[3:7], before, turn)
     mj.mj_kinematics(model, data)
     base, chassis = model.body("base").id, model.geom("chassis").id
     origin, axes = data.xpos[base], data.xmat[base].reshape(3, 3)
-    n, up = round(20 / dx), np.array([0.0, 0.0, 1.0])
+    n = round(20 / dx)
     centres = (np.arange(n) - (n - 1) / 2) * dx
-    near = np.flatnonzero(np.abs(centres) < 1.8)
-    under, beside = [], []
+    nine = {
+        tuple(np.floor((origin + axes @ [a, b, 0.42])[:2] / dx + n / 2).astype(int))
+        for a in (-0.75, 0, 0.75)
+        for b in (-0.55, 0, 0.55)
+    }
+
+    def over(i, j, z):
+        """Return the world height and machine position where a column's centre reaches level z."""
+        point = np.array([centres[i], centres[j], 0]) - origin
+        point[2] = (z - axes[:2, 2] @ point[:2]) / axes[2, 2]
+        return point[2] + origin[2], axes.T @ point
+
+    under, hit, outside = [], [], []
+    near = np.flatnonzero(np.abs(centres) < 1.6)
     for i, j in np.stack(np.meshgrid(near, near), axis=-1).reshape(-1, 2):
+        plate, (ahead, side, _) = over(i, j, 0.42)
+        beyond = max(abs(ahead) - 0.75, abs(side) - 0.745)
+        if beyond < -1e-4:
+            under.append((i, j, plate))
+        elif 1e-4 < beyond < 0.3:
+            outside.append((i, j, plate))
+        top, _ = over(i, j, 0.5)
         foot = np.array([centres[i], centres[j], -1.0])
-        low, high = (foot[2] + (z - axes[:, 2] @ (foot - origin)) / axes[2, 2] for z in (0.35, 0.5))
-        x, y, _ = axes.T @ ([foot[0], foot[1], high] - origin)
-        rise = mj.mj_rayMesh(model, data, chassis, foot, up, None)
-        if abs(y) < 0.7 and abs(x) < 0.74 and 0 <= rise < high - foot[2]:
-            under.append((i, j, low, high))
-        elif abs(y) < 0.7 and abs(x) > 0.93 + dx and rise < 0:
-            beside.append((i, j, high))
-    assert len(under) > 1.5 / dx**2 and len(beside) > 0.5 / dx**2
+        rise = mj.mj_rayMesh(model, data, chassis, foot, np.array([0.0, 0.0, 1.0]), None)
+        if beyond < -1e-4 and 0 <= rise < top + 1:
+            hit.append((i, j, top))
+    assert len(under) == pytest.approx(1.5 * 1.49 / dx**2, rel=0.12)
+    assert len(hit) > 0.8 * len(under)
 
     terrain = Terrain(model, 1, dx, device)
     pose = np.zeros((1, 5, 7), np.float32)
@@ -139,8 +159,21 @@ def test_a_column_into_the_chassis_stops_the_run_wherever_it_stands(device, dx, 
             return True
         return bool(terrain.invalid.numpy()[0])
 
-    pick = np.random.default_rng(0).permutation
-    for k in pick(len(under))[:60]:
-        i, j, low, high = under[k]
-        assert stops(i, j, high) and not stops(i, j, low)
-    assert not any(stops(*beside[k]) for k in pick(len(beside))[:20])
+    def some(cells, count=60):
+        """The columns nearest each edge of the plate, and others at random."""
+        ends = [
+            f(cells, key=lambda c: over(*c[:2], 0.42)[1][k]) for f in (min, max) for k in (0, 1)
+        ]
+        order = np.random.default_rng(0).permutation(len(cells))[:count]
+        return ends + [cells[k] for k in order]
+
+    assert all(stops(*cell) for cell in some(hit))
+    for i, j, plate in some(under):
+        assert stops(i, j, plate + 1e-3)
+        assert (i, j) in nine or not stops(i, j, plate - 1e-3)
+    assert not any(stops(i, j, z + 0.05) for i, j, z in some(outside) if (i, j) not in nine)
+    for a in (-0.75, 0, 0.75):
+        for b in (-0.55, 0, 0.55):
+            point = origin + axes @ [a, b, 0.42]
+            i, j = np.floor(point[:2] / dx + n / 2).astype(int)
+            assert stops(i, j, point[2] + 1e-3)
