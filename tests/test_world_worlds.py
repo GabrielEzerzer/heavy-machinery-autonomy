@@ -456,7 +456,7 @@ def _signals(packet):
 
 @pytest.mark.cuda
 def test_cuda_worlds_match_single_trials_after_restarts_with_soil_cut_and_falling():
-    jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 83)]
+    jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 25)]
     plans = [np.concatenate([(r := job.commands())[:235:6], r[235:345:2]]) for job in jobs]
     alone = []
     for job, plan in zip(jobs, plans, strict=True):

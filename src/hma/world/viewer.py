@@ -141,11 +141,14 @@ class _Viewer:
         )
         self.panel(window, viewport, context, controls)
         if self.help:
+            back = hasattr(self.world, "seek")
             _readout(
                 viewport,
                 context,
-                "Space\nRight arrow\nR\n- / +\nHome\nLeft drag\nRight drag\nWheel\nF1\nEsc",
-                "Play / pause\nStep\nReset\nSpeed\nCamera home\nOrbit\nPan\nZoom\nKeys\nClose",
+                ("Left arrow\n" if back else "")
+                + "Space\nRight arrow\nR\n- / +\nHome\nLeft drag\nRight drag\nWheel\nF1\nEsc",
+                ("Back one tick\n" if back else "")
+                + "Play / pause\nStep\nReset\nSpeed\nCamera home\nOrbit\nPan\nZoom\nKeys\nClose",
             )
 
     def panel(self, window, viewport, context, *rows):
@@ -280,6 +283,15 @@ class _Dig(_Cycle):
         self.scale = None
         self.start = 0.0 if world.job is None else world.job.bed(world._dx)
 
+    def command(self, key):
+        if key == glfw.KEY_LEFT and hasattr(self.world, "seek"):
+            self.playing = False
+            self.last = None
+            self.fraction = 0.0
+            self.world.seek(max(0, self.world.index - 1))
+        else:
+            super().command(key)
+
     def decorate(self, scene, context):
         from hma.world.surface import paint
 
@@ -302,12 +314,15 @@ class _Dig(_Cycle):
         if self.help:
             return
         w = self.world
+        source = w.device
+        if hasattr(w, "seek"):
+            source += f"  Lane {w.lane}  Tick {w.index}"
         excavated, carried, spill, dumped = w.inventory
         left, right = np.asarray(w.loads) / 1000
         _readout(
             viewport,
             context,
-            f"ZX120    {w.device}\nSoil\nIn bucket\nIn flight\nReleased\nSpill\nExcavated",
+            f"ZX120    {source}\nSoil\nIn bucket\nIn flight\nReleased\nSpill\nExcavated",
             f"{w.stage}\n{w.material.replace('-', ' ')}\n{carried:,.0f} kg"
             f"\n{w.airborne:,.0f} kg\n{dumped:,.0f} kg"
             f"\n{spill:,.0f} kg\n{excavated:,.0f} kg",
