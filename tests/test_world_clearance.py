@@ -1,6 +1,5 @@
 """Clearance follows the simulated pose through hydraulic motion and batched substeps."""
 
-
 import mujoco as mj
 import numpy as np
 import pytest
@@ -139,7 +138,20 @@ def test_no_column_between_the_tracks_runs_into_the_chassis(device, dx, x, y, ya
         if beyond < -1e-4 and 0 <= rise < top + 1:
             hit.append((i, j, top))
     assert len(under) == pytest.approx(1.5 * 1.49 / dx**2, rel=0.12)
-    assert len(hit) > 0.5 * len(under)
+
+    def metal(a, b):
+        """Return the height above the tracks of the metal over a machine position, or None."""
+        foot = origin + axes @ [a, b, -1.0]
+        rise = mj.mj_rayMesh(model, data, chassis, foot, axes[:, 2], None)
+        return rise - 1 if rise >= 0 else None
+
+    known = {(a, 0): 0.44 for a in (-0.45, 0.45)} | {(0, b): 0.44 for b in (-0.4, 0.4)}
+    known |= {(a, b): 0.395 for a in (-0.45, 0.45) for b in (-0.65, 0.65)}
+    for place, low in known.items():
+        assert metal(*place) == pytest.approx(low, abs=0.01)
+    assert all(
+        metal(*place) is None for place in [(0, 0), (0, -0.74), (0, 0.74), (0, 0.85), (1, 0)]
+    )
 
     terrain = Terrain(model, 1, dx, device)
     pose = np.zeros((1, 5, 7), np.float32)
@@ -167,6 +179,17 @@ def test_no_column_between_the_tracks_runs_into_the_chassis(device, dx, x, y, ya
         order = np.random.default_rng(0).permutation(len(cells))[:count]
         return ends + [cells[k] for k in order]
 
+    def column(a, b, up):
+        """Return the column holding a machine position, and the world height of that position."""
+        point = origin + axes @ [a, b, up]
+        return *np.floor(point[:2] / dx + n / 2).astype(int), point[2]
+
+    assert all([stops(*column(a, b, 0.5)) for a, b in known])
+    if dx == 0.1 and not yaw:
+        assert stops(*column(0, np.copysign(0.743, y), 0.5))
+    assert not any(
+        stops(*column(a, b, 0.5)) for a, b in [(0, -0.9), (0, 0.9), (-0.95, 0), (0.95, 0)]
+    )
     assert all(stops(*cell) for cell in some(hit))
     for i, j, plate in some(under):
         assert stops(i, j, plate + 1e-3)
