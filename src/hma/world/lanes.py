@@ -1,11 +1,11 @@
-"""Let the threads of a block share the work of one world and wait for each other between stages."""
+"""Let the 32 threads of a warp share the work of one world and wait for each other."""
 
 import warp as wp
 
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
-__syncthreads();
+__syncwarp();
 #endif
 """)
 def wait(): ...
@@ -13,7 +13,17 @@ def wait(): ...
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
-return __syncthreads_or(flag) != 0;
+__syncthreads();
+#endif
+""")
+def wait_block():
+    """Wait for every warp of the block, in a kernel that has the block to itself."""
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return __any_sync(0xffffffffu, flag) != 0;
 #else
 return flag;
 #endif
@@ -55,3 +65,52 @@ def keep(k: int, value: wp.float64):
 @wp.func
 def kept(k: int):
     return _slot(k, wp.float64(0.0), False)
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+__shared__ float slots[2816];
+#else
+static float slots[2816];
+#endif
+if (write)
+    slots[k] = value;
+return slots[k];
+""")
+def _slot_float(k: int, value: float, write: wp.bool) -> float: ...
+
+
+@wp.func
+def keep_float(k: int, value: float):
+    _slot_float(k, value, True)
+
+
+@wp.func
+def kept_float(k: int):
+    return _slot_float(k, 0.0, False)
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return __fmaf_rn(a, b, c);
+#else
+return a * b + c;
+#endif
+""")
+def fused(a: float, b: float, c: float) -> float: ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return __fmul_rn(a, b);
+#else
+return a * b;
+#endif
+""")
+def product(a: float, b: float) -> float: ...
+
+
+@wp.func
+def dot(a: wp.vec3, b: wp.vec3):
+    """A scalar product whose rounding does not depend on what is around it."""
+    return fused(a[2], b[2], fused(a[1], b[1], product(a[0], b[0])))
