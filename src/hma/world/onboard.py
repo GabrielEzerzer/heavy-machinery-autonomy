@@ -23,7 +23,6 @@ GYRO_JITTER, FORCE_JITTER = 0.012, 0.15
 TILT_GAIN = 0.05
 MAX_AGE_S, MAX_TILT, MAX_TRAVEL_M = 0.25, np.radians(5), 0.05
 MACHINE_MARGIN, BUCKET_MARGIN = 0.06, 0.15
-RUN, SLACK_M, FAR_M = 64, 1e-9, 50.0
 
 
 class Exposure(NamedTuple):
@@ -69,10 +68,13 @@ class Onboard:
         self._rig = Excavator()
         m = self._rig.model
         boom, bucket = m.body("boom").id, m.body("bucket").id
+        self._bucket_id = bucket
         hull = (m.geom_group == 3) & (m.geom_bodyid == boom)
         seen = (m.geom_group != 3) & (m.geom_bodyid > 0) & (m.geom_dataid != m.mesh("boom").id)
         self._boxes = np.flatnonzero(hull | seen)
         self._margin = np.where(m.geom_bodyid[self._boxes] == bucket, BUCKET_MARGIN, MACHINE_MARGIN)
+        self._middle = m.geom_aabb[self._boxes, :3]
+        self._half = m.geom_aabb[self._boxes, 3:] + self._margin[:, None]
         cloud = []
         for i in np.flatnonzero((m.geom_bodyid == bucket) & (m.geom_group != 3)):
             if m.geom_dataid[i] >= 0:
@@ -92,6 +94,8 @@ class Onboard:
         self.start_s = None
         self.now_s = 0.0
         self.refused = Counter()
+        depth, *tiles = self._metres(np.zeros((1, 1), np.uint16))
+        self._masked(depth, *tiles, np.eye(3), np.eye(3), np.zeros(3), np.zeros(4))
 
     def geometry(self, joint):
         """Posed model and data, mask geom IDs and bucket points in the bucket frame.
@@ -103,9 +107,11 @@ class Onboard:
 
     def bucket(self, joint):
         """Bucket surface points in the base frame for these joint angles."""
-        self._rig._place(joint)
-        body = self._rig.data.body("bucket")
-        return self._bucket @ body.xmat.reshape(3, 3).T + body.xpos
+        d = self._rig.data
+        d.qpos[:] = joint
+        mj.mj_kinematics(self._rig.model, d)
+        turn = d.xmat[self._bucket_id].reshape(3, 3)
+        return self._bucket @ turn.T + d.xpos[self._bucket_id]
 
     def _start(self, time_s, packet):
         gyro, force = packet["gyro"], packet["specific_force"]
@@ -157,48 +163,41 @@ class Onboard:
             return near
         return near[(np.abs((points[near] - centre) @ axes) < half).all(axis=1)]
 
-    def _masked(self, points, joint):
-        """Drop runs of neighbouring points that miss a padded box and test only the rest.
+    def _masked(self, depth, near, far, matrix, turn, position, joint):
+        """Pixels whose return lies inside a padded box, for a camera at turn and position.
 
-        A quick verdict counts only when every coordinate clears the box faces by SLACK_M, far more
-        than float64 rounding can move it within FAR_M. Otherwise _inside decides that box on the
-        whole cloud, because the last bits of a matrix product can depend on how its rows are
-        grouped. Other number types and ranges always take that path.
+        The compiled loop tests each box on the pixels it can cover. A box with a return within
+        rounding of a face is decided by _inside on the whole cloud, because the last bits of a
+        matrix product can depend on how its rows are grouped.
         """
+        from hma.world.mapping import hide
+
         self._rig._place(joint)
-        d, m = self._rig.data, self._rig.model
-        count = len(points)
-        mask = np.zeros((-(-count // RUN), RUN), bool)
-        unsure = range(len(self._boxes))
-        if points.dtype == np.float64 and (
-            points.min(initial=0) > -FAR_M and points.max(initial=0) < FAR_M
-        ):
-            unsure = []
-            tiles = np.empty((3, mask.size))
-            tiles[:, :count] = points.T
-            tiles[:, count:] = points[-1:].T
-            tiles = tiles.reshape(3, *mask.shape)
-            low, high = tiles.min(axis=2), tiles.max(axis=2)
-            axes = d.geom_xmat[self._boxes].reshape(-1, 3, 3).transpose(0, 2, 1)
-            box = m.geom_aabb[self._boxes]
-            half = (box[:, 3:] + self._margin[:, None])[:, :, None]
-            centre = axes @ d.geom_xpos[self._boxes][:, :, None] + box[:, :3, None]
-            gap = np.abs(axes @ ((low + high) / 2) - centre) - np.abs(axes) @ ((high - low) / 2)
-            touched = (gap < half + SLACK_M).all(axis=1)
-            for k in np.flatnonzero(touched.any(axis=1)):
-                rows = np.flatnonzero(touched[k])
-                local = axes[k] @ tiles[:, rows].reshape(3, -1) - centre[k]
-                depth = (half[k] - np.abs(local)).min(axis=0)
-                if (np.abs(depth) <= SLACK_M).any():
-                    unsure.append(k)
-                else:
-                    mask[rows] |= (depth > 0).reshape(-1, RUN)
-        mask = mask.reshape(-1)
-        if len(unsure):
-            square = np.einsum("ij,ij->i", points, points)
-            for k in unsure:
+        d = self._rig.data
+        grid = rays(matrix, depth.shape)
+        machine, unsure = np.zeros(depth.shape, bool), np.empty(len(self._boxes), bool)
+        boxes = self._boxes, d.geom_xpos, d.geom_xmat, self._middle, self._half
+        hide(
+            depth, near, far, grid[0, :, 0].copy(), grid[:, 0, 1].copy(), matrix,
+            (turn, position), boxes, machine, unsure,
+        )  # fmt: skip
+        if unsure.any():
+            valid = np.isfinite(depth)
+            points = (grid[valid] * depth[valid, None]) @ turn.T + position
+            square, mask = np.einsum("ij,ij->i", points, points), machine[valid]
+            for k in np.flatnonzero(unsure):
                 mask[self._inside(points, square, k)] = True
-        return mask[:count]
+            machine[valid] = mask
+        return machine
+
+    def _metres(self, image):
+        """Depth in metres, NaN without a return, and the nearest and farthest of each tile."""
+        from hma.world.mapping import TILE, metres
+
+        depth = np.empty(image.shape)
+        near, far = np.empty((2, *(-(-n // TILE) for n in image.shape)))
+        metres(image, depth, near, far)
+        return depth, near, far
 
     def _exposure(self, packet):
         time_s = packet["depth_time_s"]
@@ -223,16 +222,13 @@ class Onboard:
         if moved:
             self.refused["moved"] += 1
             return None
-        depth = np.where(packet["depth_mm"] > 0, packet["depth_mm"] / 1000, np.nan)
+        depth, near, far = self._metres(packet["depth_mm"])
         c, s = np.cos(joint[0]), np.sin(joint[0])
         swing = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
         mount = packet["camera_pose"]
         turn = swing @ mount[:, :3]
         position = swing @ mount[:, 3] + [0, 0, SWING_HEIGHT]
-        valid = np.isfinite(depth)
-        points = (rays(packet["camera_matrix"], depth.shape)[valid] * depth[valid, None]) @ turn.T
-        machine = np.zeros(depth.shape, bool)
-        machine[valid] = self._masked(points + position, joint)
+        machine = self._masked(depth, near, far, packet["camera_matrix"], turn, position, joint)
         pose = np.column_stack([level @ turn, level @ position])
         return Exposure(time_s, depth, machine, packet["camera_matrix"], pose)
 

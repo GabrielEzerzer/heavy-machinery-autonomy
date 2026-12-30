@@ -148,8 +148,12 @@ def linkage(asset: ET.Element, worldbody: ET.Element, files: dict[str, bytes]) -
 def sync_linkage(model: mujoco.MjModel, data: mujoco.MjData) -> None:
     pins = render.pin_positions(model, data, "")
     axis = data.body("upper").xmat.reshape(3, 3)[:, 1]
+    frames = {}
     for name, anchor, start, end, _ in render.PARTS:
-        frame = render._frame(pins[end] - pins[start], axis, name in render.ALONG_Z)
-        index = model.body(name).mocapid[0]
+        if (start, end) not in frames:
+            frame = render._frame(pins[end] - pins[start], axis, name in render.ALONG_Z)
+            frames[start, end] = np.empty(4)
+            mujoco.mju_mat2Quat(frames[start, end], frame.ravel())
+        index = model.body_mocapid[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)]
         data.mocap_pos[index] = pins[anchor]
-        mujoco.mju_mat2Quat(data.mocap_quat[index], frame.ravel())
+        data.mocap_quat[index] = frames[start, end]
