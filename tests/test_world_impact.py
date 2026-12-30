@@ -1,6 +1,5 @@
 """Impact work from the change in gravitational potential of the soil columns."""
 
-
 import numpy as np
 import pytest
 
@@ -232,7 +231,17 @@ def pressed(device, clumps, *, away=(0, 0, 0), speed=0.2, drift=None, fresh=None
     pose.fill_(wp.transform_identity())
     twist = wp.array([[[0] * 6, [0, 0, 0, speed, 0, 0]]], dtype=wp.spatial_vector, device=device)
     wrench = wp.zeros_like(twist)
-    wp.launch(cutting._spill_work, 1, [state, pose, twist, wrench, 1 / 256], device=device)
+
+    @wp.kernel(module="unique")
+    def charge(
+        state: flight.Flight,
+        pose: wp.array2d(dtype=wp.transform),
+        velocity: wp.array2d(dtype=wp.spatial_vector),
+        wrench: wp.array2d(dtype=wp.spatial_vector),
+    ):
+        cutting._spill_work(state, pose, velocity, wrench, 1.0 / 256.0, wp.tid())
+
+    wp.launch(charge, 1, [state, pose, twist, wrench], device=device)
     bed = height.numpy()[0].astype(float)
     return state, bed, paid, wrench.numpy()[0, 1, 3]
 
