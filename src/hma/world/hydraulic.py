@@ -139,7 +139,7 @@ class Circuit:
         return effort
 
     def apply(self, data, effort=None, *, command=None):
-        """Meter oil for the speed the last step points to, or one gaining speed falls short."""
+        """Meter oil for the speed expected once the step ends, so a moving cylinder stays full."""
         jac = transmission.lever(data.qpos)
         if command is None:
             command = transmission.targets(jac, effort)

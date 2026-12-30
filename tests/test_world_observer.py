@@ -105,3 +105,30 @@ def test_cuda_observes_only_after_motion_and_resets_one_history():
     after = batch.snapshot()[3]["command"]
     np.testing.assert_array_equal(after[0], initial)
     assert after[1, 1, 0] > after[0, 1, 0] + 1e6
+
+
+def _pushed_bucket(hz, load):
+    """Bucket angle in degrees, 32 times a second for half a second, under a hinge load in N m."""
+    m = articulated_model(tracks=True)
+    m.opt.timestep = 1 / hz
+    d, circuit = _ready(m)
+    target, path = d.qpos[7:11].copy(), []
+    target[3] -= 1
+    for k in range(hz // 2):
+        mj.mj_step1(m, d)
+        d.qfrc_applied[9] = load((k + 0.5) / hz)
+        circuit.apply(d, circuit.request(m, d, target, 0, 0))
+        mj.mj_step2(m, d)
+        circuit.settle(d)
+        if (k + 1) % (hz // 32) == 0:
+            path.append(d.qpos[10])
+    return np.degrees(path)
+
+
+@pytest.mark.parametrize(
+    ("load", "degrees"),
+    [(lambda t: 40_000 * t, 0.3), (lambda t: 20_000 * np.sin(4 * np.pi * t), 0.6)],
+    ids=["growing", "reversing"],
+)
+def test_a_pushed_bucket_takes_the_same_path_at_the_working_rate_as_at_a_fine_one(load, degrees):
+    assert np.abs(_pushed_bucket(256, load) - _pushed_bucket(1024, load)).max() < degrees
