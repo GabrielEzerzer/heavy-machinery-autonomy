@@ -203,7 +203,7 @@ class Batch:
             for a in vars(self.m).values()
             if isinstance(a, wp.array) and a.size and wp.types.type_is_int(a.dtype)
         }
-        return Fused(self.count, _NO_CONTACT, constants, 4, Newton(self.m, self.d).table(), _APART, False)
+        return Fused(self.count, _NO_CONTACT, constants, 4, Newton(self.m, self.d).table(), _APART)
 
     def _capture(self, commands):
         d = self.d
@@ -284,7 +284,6 @@ class Batch:
             )
             if self.monitor is not None:
                 self.monitor.observe()
-        self._fused = joined
         return capture.graph
 
     def _gather(self):

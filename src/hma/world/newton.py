@@ -24,7 +24,8 @@ _ELIMINATE = """
         for (int k = 0; k < N; ++k) pivot[k] = U[k][k];
         float prefix[N];
         WP_PRAGMA_UNROLL
-        for (int k = 0; k < N; ++k) prefix[k] = k < first && lane > k && lane < N ? kept[k * N + lane] : 0.0f;
+        for (int k = 0; k < N; ++k)
+            prefix[k] = k < first && lane > k && lane < N ? kept[k * N + lane] : 0.0f;
         WP_PRAGMA_UNROLL
         for (int k = 0; k < N; ++k) {
             float r = rsqrtf(pivot[k]);
@@ -182,7 +183,8 @@ def damped(n):
     __shared__ int F[N];
     const float* kept = L.data + w * (L.strides[0] / sizeof(float));
     int place = lane < N ? elements.data[lane * N + lane] : 0;
-    if (lane < N) F[lane] = sparse[place] != before.data[w * (before.strides[0] / sizeof(float)) + place] ? lane : N;
+    const float* old = before.data + w * (before.strides[0] / sizeof(float));
+    if (lane < N) F[lane] = sparse[place] != old[place] ? lane : N;
     if (lane == N) {
         WP_PRAGMA_UNROLL
         for (int k = 0; k < N; ++k) v[k] = b.data[w * (b.strides[0] / sizeof(float)) + k];

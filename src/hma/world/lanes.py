@@ -1,4 +1,4 @@
-"""Let the 32 threads of a warp share the work of one world and wait for each other between stages."""
+"""Let the 32 threads of a warp share the work of one world and wait for each other."""
 
 import warp as wp
 
