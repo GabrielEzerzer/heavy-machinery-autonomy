@@ -278,11 +278,11 @@ def surfaces(column, z, noise, bias, gap, head, after, touched, run, parts):
             for b in range(a + 1, count):
                 at += height[b] < own
             heights[at], noises[at], biases[at] = own, noise[who[a]], bias[who[a]]
-        if i >= 0:
-            while i >= 0:
-                heights[count], noises[count], biases[count] = z[i], noise[i], bias[i]
-                count += 1
-                i = after[i]
+        while i >= 0:
+            heights[count], noises[count], biases[count] = z[i], noise[i], bias[i]
+            count += 1
+            i = after[i]
+        if count > SHORT:
             order = np.argsort(heights[:count], kind="mergesort")
             for a in range(3):
                 run[a, :count] = run[a, :count][order]

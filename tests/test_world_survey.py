@@ -2,10 +2,11 @@ import numpy as np
 import pytest
 
 from hma.machine.kinematics import SWING_HEIGHT
-from hma.world import survey
+from hma.world import mapping, survey
 from hma.world.camera import intrinsics, mount
+from hma.world.depth import range_noise
 from hma.world.dig import FPS
-from hma.world.memory import CELL, CURRENT, DISTURBED, HALF, UNKNOWN, Memory, _by_height, change
+from hma.world.memory import CELL, CURRENT, DISTURBED, GAP, HALF, UNKNOWN, Memory, change
 from hma.world.onboard import STILL_TICKS, Exposure, Onboard, Tool, rays
 
 MATRIX, MOUNT = intrinsics(), mount()
@@ -119,9 +120,11 @@ def test_a_sinking_machine_does_not_raise_undisturbed_ground():
 def test_sampled_cells_are_the_same_cells_of_the_whole_map():
     memory, rng = Memory(), np.random.default_rng(1)
     shape = memory._z.shape
-    memory._z = np.where(rng.random(shape) < 0.5, np.nan, rng.normal(size=shape))
-    memory._var, memory._bias, memory._time = rng.random((3, *shape))
-    memory._seen, memory._withdrawn = rng.integers(5, size=shape), rng.random(shape) < 0.5
+    empty = rng.random(shape) < 0.5
+    memory._z[:] = np.where(empty, np.nan, rng.normal(size=shape))
+    memory._held[:] = np.packbits(~empty, axis=1, bitorder="little")[:, 0]
+    memory._var[:], memory._bias[:], memory._time[:] = rng.random((3, *shape))
+    memory._seen[:], memory._withdrawn[:] = rng.integers(5, size=shape), rng.random(shape) < 0.5
     index = tuple(rng.integers(-400, 400, (2, 20, 30)))
     part, view = memory.sample(index), memory.terrain()
     assert set(np.unique(part["state"])) == {UNKNOWN, CURRENT, DISTURBED}
@@ -347,14 +350,82 @@ def test_cases_share_the_timing_and_only_the_cut_reaches_the_ground(case):
         np.testing.assert_allclose(rows[:, 0], cut[:, 0], atol=1e-9)
 
 
-def test_points_sort_as_if_by_column_then_height():
-    random = np.random.default_rng(3)
-    column = random.integers(0, 160_000, 4000).repeat(5)
-    z = random.normal(0, 2, 4000).repeat(5)
-    z[1::5] += 1e-13
-    z[3::5] -= 1e-13
-    mixed = random.permutation(len(z))
-    column, z = column[mixed], z[mixed]
-    for scale in (1, 100):
-        expected = np.lexsort((z * scale, column))
-        np.testing.assert_array_equal(_by_height(column, z * scale), expected)
+def test_columns_split_and_average_like_the_whole_array_operations():
+    random, many, cells = np.random.default_rng(3), 60_000, 160_000
+    column = random.choice([7, 90, 91], many)
+    small = random.random(many) < 0.8
+    column[small] = random.integers(100, 9000, small.sum())
+    z = np.round(random.normal(0, 0.4, many), 3)
+    noise, bias = random.random((2, many))
+    column[:50] = -1
+    order = np.lexsort((z, column))
+    order = order[column[order] >= 0]
+    start = np.flatnonzero(np.r_[True, (np.diff(column[order]) != 0) | (np.diff(z[order]) > GAP)])
+    size = np.diff(np.r_[start, len(order)])
+    assert {1, 2, 5, 9} < set(size) and size.max() > 1000
+    parts = np.empty(many, mapping.PART)
+    head = np.full(cells, -1, np.int32)
+    found = mapping.surfaces(
+        column.astype(np.int32), z, noise, bias, GAP, head, np.empty(many, np.int32),
+        np.empty(cells + 1, np.int64), np.empty((5, many)), parts,
+    )  # fmt: skip
+    parts = parts[:found]
+    parts = parts[np.lexsort((parts["z"], parts["column"]))]
+    np.testing.assert_array_equal(parts["column"], column[order][start])
+    for name, value in (("z", z), ("noise", noise), ("bias", bias)):
+        expected = np.add.reduceat(value[order], start) / size
+        np.testing.assert_array_equal(parts[name], expected)
+    assert (head == -1).all()
+
+
+def test_the_settling_is_the_median_offset_of_the_places_that_agree():
+    random, many = np.random.default_rng(4), 5001
+    state, held = np.zeros((2, many), mapping.SURFACE), np.full(many, 3, np.uint8)
+    parts, work = np.zeros(many, mapping.PART), np.empty(many)
+    parts["column"], parts["z"] = np.arange(many), random.normal(0, 0.1, many)
+    state["anchor"] = parts["z"] + random.normal(0.01, 0.03, (2, many))
+    state["anchor"][random.random((2, many)) < 0.3] = np.nan
+    for count in (many, many - 1, 900, 901, 60):
+        offset = state["anchor"][:, :count] - parts["z"][:count]
+        offset[~(np.abs(offset - 0.02) <= 0.05)] = np.inf
+        near = np.abs(offset - 0.02).argmin(axis=0)
+        offset = offset[near, np.arange(count)]
+        offset = offset[np.isfinite(offset)]
+        lift = mapping.settle(parts[:count], state, held, 0.02, 0.05, 200, work)
+        assert lift == (np.median(offset) if len(offset) >= 200 else 0.02)
+
+
+@pytest.mark.parametrize("lift", [0, 0.013])
+def test_every_surface_the_camera_sees_through_is_found(lift):
+    """The compiled search reads only the part of the map in view. The array form reads it all."""
+    memory, random = Memory(), np.random.default_rng(6)
+    shape = memory._z.shape
+    empty = random.random(shape) < 0.6
+    memory._z[:] = np.where(empty, np.nan, random.normal(0, 1.5, shape))
+    memory._held[:] = np.packbits(~empty, axis=1, bitorder="little")[:, 0]
+    memory._matched[:] = random.integers(16, size=len(empty))
+    memory._span[:] = np.nanmin(memory._z), np.nanmax(memory._z)
+    plan, focal = (HALF, CELL, 400, GAP), MATRIX[0, 0]
+    for swing in (0, 0.7, -2.4):
+        pose = looking(swing, lift)
+        view = Exposure(0.0, cast(pose), None, MATRIX, pose)
+        out, work = np.empty(empty.size, np.int64), np.empty((5, 1600))
+        found = mapping.pierced(
+            memory._cells, memory._held, memory._matched, memory._span, plan, view.depth,
+            MATRIX, pose, 1.5 * range_noise(1.0, focal, 320), work, out,
+        )  # fmt: skip
+        assert found > 1000
+        np.testing.assert_array_equal(
+            np.sort(out[:found]), np.sort(memory._pierced(view, focal, 320))
+        )
+
+
+def test_too_close_to_call_falls_back_to_the_array_form(monkeypatch):
+    memory, asked, exact = Memory(), [], Memory._pierced
+    monkeypatch.setattr(Memory, "_pierced", lambda self, *a: asked.append(a) or exact(self, *a))
+    look(memory, 0.0)
+    assert not asked
+    pose = np.column_stack([[[1, 0, 0], [0, -1, 0], [0, 0, -1]], [0.025, 0.025, 5.0]])
+    matrix = np.array([[100.0, 0, 160], [0, 100, 90], [0, 0, 1]])
+    memory.fuse(Exposure(1.0, np.full(SHAPE, np.nan), np.zeros(SHAPE, bool), matrix, pose))
+    assert len(asked) == 1

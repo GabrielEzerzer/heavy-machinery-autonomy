@@ -103,8 +103,10 @@ class Memory:
         focal, width = exposure.matrix[0, 0], depth.shape[1]
         plan = HALF, CELL, self._n, GAP
         column, values, after, head, touched, work, parts, gone = self._scratch(depth.size)
-        column, values, grid = column[: depth.size], values[:, : depth.size], rays(
-            exposure.matrix, depth.shape
+        column, values, grid = (
+            column[: depth.size],
+            values[:, : depth.size],
+            rays(exposure.matrix, depth.shape),
         )
         errors = (
             np.hypot(PIXEL_NOISE, PATCH_NOISE),

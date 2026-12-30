@@ -3,9 +3,12 @@
 import numpy as np
 import pytest
 
-from hma.world import onboard as module
-from hma.world.onboard import FAR_M, RUN, SLACK_M, Onboard
+from hma.machine.kinematics import SWING_HEIGHT
+from hma.world.camera import intrinsics, mount
+from hma.world.mapping import TILE
+from hma.world.onboard import Onboard, rays
 
+MATRIX = intrinsics()
 JOINTS = np.radians([[0, 40, -100, -40], [0, -35, 105, 47], [70, 44, 46, 0], [-160, -70, 30, 130]])
 
 
@@ -40,63 +43,77 @@ def exhaustive(onboard, points, joint):
     return mask
 
 
-def shells(onboard, joint, gap):
-    """Corner, edge and face points of every padded box, moved outwards by a gap."""
+def view(joint):
+    c, s = np.cos(joint[0]), np.sin(joint[0])
+    swing = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    pose = mount()
+    return swing @ pose[:, :3], swing @ pose[:, 3] + [0, 0, SWING_HEIGHT]
+
+
+def compare(onboard, depth, joint):
+    """Mask an image and hold it against testing every return, given the camera's usual place."""
+    turn, position = view(joint)
+    near, far = np.empty((2, -(-depth.shape[0] // TILE), -(-depth.shape[1] // TILE)))
+    for i, j in np.ndindex(near.shape):
+        tile = depth[i * TILE : (i + 1) * TILE, j * TILE : (j + 1) * TILE]
+        near[i, j] = np.nanmin(tile, initial=65.536)
+        far[i, j] = np.nanmax(tile, initial=0)
+    machine = onboard._masked(depth, near, far, MATRIX, turn, position, joint)
+    seen = np.isfinite(depth)
+    points = (rays(MATRIX, depth.shape)[seen] * depth[seen, None]) @ turn.T + position
+    np.testing.assert_array_equal(machine[seen], exhaustive(onboard, points, joint))
+    assert not machine[~seen].any()
+    return machine
+
+
+def faces(onboard, joint, k, shape=(180, 320)):
+    """Distance at which each pixel's ray enters padded box k, NaN where it misses."""
+    turn, position = view(joint)
     onboard._rig._place(joint)
-    d, m = onboard._rig.data, onboard._rig.model
-    signs = np.stack(np.meshgrid(*[[-1, 0, 1]] * 3), axis=-1).reshape(-1, 3)
-    cloud = []
-    for i, margin in zip(onboard._boxes, onboard._margin, strict=True):
-        axes = d.geom_xmat[i].reshape(3, 3)
-        reach = m.geom_aabb[i, 3:] + margin + gap
-        cloud.append(d.geom_xpos[i] + (m.geom_aabb[i, :3] + signs * reach) @ axes.T)
-    return np.concatenate(cloud)
+    d, i = onboard._rig.data, onboard._boxes[k]
+    axes = d.geom_xmat[i].reshape(3, 3)
+    ray = rays(MATRIX, shape) @ turn.T @ axes
+    eye = (position - d.geom_xpos[i]) @ axes - onboard._middle[k]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        a, b = (-onboard._half[k] - eye) / ray, (onboard._half[k] - eye) / ray
+    enter, leave = np.minimum(a, b).max(axis=-1), np.maximum(a, b).min(axis=-1)
+    return np.where((enter < leave) & (enter > 0.3), enter, np.nan)
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    calls, inside = [], Onboard._inside
+
+    def counted(self, points, square, k):
+        calls.append(k)
+        return inside(self, points, square, k)
+
+    monkeypatch.setattr(Onboard, "_inside", counted)
+    return calls
 
 
 @pytest.mark.parametrize("joint", JOINTS)
-def test_the_mask_matches_every_box_for_any_cloud_length(onboard, joint):
+@pytest.mark.parametrize("shape", [(180, 320), (61, 83)])
+def test_the_mask_matches_every_box_for_any_image(onboard, joint, shape):
     rng = np.random.default_rng(5)
-    steps = rng.normal(0, 0.02, (40 * RUN, 3)).cumsum(axis=0)
-    cloud = np.concatenate([steps + [3, 0, 1], rng.uniform([-3, -3, -1], [8, 3, 5], steps.shape)])
-    expected = exhaustive(onboard, cloud, joint)
-    assert 0 < expected.sum() < len(cloud)
-    for count in (0, 1, RUN - 1, RUN, RUN + 1, len(cloud) - 1, len(cloud)):
-        np.testing.assert_array_equal(
-            onboard._masked(cloud[:count], joint), exhaustive(onboard, cloud[:count], joint)
-        )
+    rough = rng.uniform(0.3, 8, shape)
+    rough[rng.random(shape) < 0.2] = np.nan
+    smooth = np.linspace(1, 5, shape[1]) + rng.normal(0, 0.02, shape)
+    assert sum(compare(onboard, depth, joint).sum() for depth in (rough, smooth)) > 0
+    assert not compare(onboard, np.full(shape, np.nan), joint).any()
 
 
-@pytest.mark.parametrize("gap", [0, 1e-15, -1e-15, SLACK_M, -SLACK_M, 1e-7, -1e-7])
-def test_points_touching_a_box_get_the_exhaustive_verdict(onboard, gap):
+@pytest.mark.parametrize("gap", [0, 1e-15, -1e-15, 1e-9, -1e-9, 1e-7, -1e-7, 1e-3, -1e-3])
+def test_returns_on_a_face_get_the_exhaustive_verdict(onboard, asked, gap):
+    met = 0
     for joint in JOINTS:
-        cloud = shells(onboard, joint, gap)
-        np.testing.assert_array_equal(
-            onboard._masked(cloud, joint), exhaustive(onboard, cloud, joint)
-        )
-
-
-def test_only_points_on_a_face_or_out_of_range_need_the_exhaustive_test(onboard, monkeypatch):
-    asked, inside = [], Onboard._inside
-
-    def counted(self, points, square, k):
-        asked.append(k)
-        return inside(self, points, square, k)
-
-    monkeypatch.setattr(module.Onboard, "_inside", counted)
-    joint = JOINTS[0]
-    onboard._masked(shells(onboard, joint, 0), joint)
-    assert len(asked) == len(onboard._boxes)
-    asked.clear()
-    onboard._masked(np.array([[5.0, 0.0, 10.0], [6.0, 0.0, 10.0]]), joint)
-    assert not asked
-    for value in (np.nan, np.inf, 2 * FAR_M):
-        cloud = np.concatenate([shells(onboard, joint, -0.01), [[value, 0.0, 0.0]]])
-        asked.clear()
-        with np.errstate(invalid="ignore"):
-            np.testing.assert_array_equal(
-                onboard._masked(cloud, joint), exhaustive(onboard, cloud, joint)
-            )
-        assert len(asked) == len(onboard._boxes)
+        for k in range(0, len(onboard._boxes), 6):
+            depth = faces(onboard, joint, k) + gap
+            if np.isfinite(depth).any():
+                asked.clear()
+                compare(onboard, depth, joint)
+                met += k in asked
+    assert (met > 0) == (abs(gap) <= 1e-9)
 
 
 def test_box_frames_are_rotations_and_every_box_has_width(onboard):
@@ -106,19 +123,3 @@ def test_box_frames_are_rotations_and_every_box_has_width(onboard):
         assert np.abs(axes.transpose(0, 2, 1) @ axes - np.eye(3)).max() < 1e-12
         assert np.abs(onboard._rig.data.geom_xpos[onboard._boxes]).max() < 15
     assert onboard._margin.min() >= 0.06
-
-
-@pytest.mark.parametrize("kind", ["<f4", ">f8", "<i8"])
-def test_other_number_types_always_get_the_exhaustive_test(onboard, monkeypatch, kind):
-    asked, inside = [], Onboard._inside
-
-    def counted(self, points, square, k):
-        asked.append(k)
-        return inside(self, points, square, k)
-
-    monkeypatch.setattr(module.Onboard, "_inside", counted)
-    cloud = shells(onboard, JOINTS[0], 0).astype(kind)
-    np.testing.assert_array_equal(
-        onboard._masked(cloud, JOINTS[0]), exhaustive(onboard, cloud, JOINTS[0])
-    )
-    assert len(asked) == len(onboard._boxes)
