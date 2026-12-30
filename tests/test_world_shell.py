@@ -22,11 +22,12 @@ def grid(request):
 
 
 class Bed:
-    def __init__(self, grid, count=1, device="cpu", soil=SAND, parallel=None):
+    def __init__(self, grid, count=1, device="cpu", soil=SAND, lanes=None):
         from hma.world.shell import Shell
 
         model, dx = grid
-        self.shell = Shell(model, count, dx, model.opt.timestep, device, soil, parallel)
+        self.shell = Shell(model, count, dx, model.opt.timestep, device, soil)
+        self.shell._lanes = lanes or self.shell._lanes
         n = round(20 / dx)
         self.h = wp.zeros((count, n, n), dtype=float, device=device)
         self.c = wp.zeros_like(self.h)
@@ -365,22 +366,22 @@ def test_lifting_clear_or_resetting_leaves_nothing_for_the_next_step(grid):
 @pytest.mark.parametrize("mask", [None, [True, False]])
 @pytest.mark.parametrize(
     "prior, stop",
-    [(0, None), (1, "_contact"), (0, "_push"), (0, "_commit"), (1, "_rank"), (0, "_gather")],
+    [(0, None), (1, "_near"), (1, "_alone"), (0, "_yield")],
 )
 def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
     grid, monkeypatch, prior, stop, mask
 ):
     from hma.world import shell
 
-    launch = wp.launch
+    launch = "launch" if stop == "_alone" else "launch_tiled"
+    original = getattr(wp, launch)
 
     def interrupted(kernel, *args, **kwargs):
         if kernel is getattr(shell, stop):
             raise KeyboardInterrupt
-        return launch(kernel, *args, **kwargs)
+        return original(kernel, *args, **kwargs)
 
-    parallel = stop in ("_rank", "_gather")
-    used, fresh = Bed(grid, 2, parallel=parallel), Bed(grid, 2, parallel=parallel)
+    used, fresh = Bed(grid, 2), Bed(grid, 2)
     used.v.numpy()[:, 1, 3:] = [0, 1, -0.5]
     for _ in range(prior):
         used.apply()
@@ -388,9 +389,9 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
         used.apply()
     else:
         with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
-            patch.setattr(wp, "launch", interrupted)
+            patch.setattr(wp, launch, interrupted)
             used.apply()
-    if stop in ("_push", "_commit"):
+    if stop == "_yield":
         assert used.shell.bed.flow.numpy().any(axis=(1, 2, 3)).all()
     energy = used.shell.stored.numpy().copy()
     assert energy.any(axis=1).all()
@@ -408,49 +409,65 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
         assert used.state() == fresh.state()
 
 
-@pytest.mark.parametrize("rows", [None, 300, 0])
-def test_contact_worked_out_side_by_side_never_changes_the_result(grid, monkeypatch, rows):
+def _place(bed):
+    """How many groups of samples found a place in the shared list, and how many did not."""
+    base, kept = bed.shell.bed.base.numpy(), bed.shell.bed.kept.numpy()
+    listed = (kept > 0) & (bed.shell.bed.active.numpy() == 1)[:, None]
+    return np.array([(listed & (base >= 0)).sum(), (listed & (base < 0)).sum()])
+
+
+def _listed(bed):
+    """How many samples the last step looked at closely."""
+    found, listed = bed.shell.bed.found.numpy(), bed.shell.bed.listed.numpy()
+    used = np.arange(found.shape[2]) < listed[..., None]
+    return np.bitwise_count(found[used].astype(np.uint32)).sum()
+
+
+@pytest.mark.parametrize(
+    "device, rows",
+    [("cpu", 0)]
+    + [pytest.param("cuda:0", rows, marks=pytest.mark.cuda) for rows in (None, 300, 0)],
+)
+def test_contact_worked_out_side_by_side_never_changes_the_result(grid, monkeypatch, device, rows):
     from hma.world import shell
 
     if rows is not None:
         monkeypatch.setattr(shell, "_POOL", rows)
         monkeypatch.setattr(shell, "_ROWS", 0)
     rng = np.random.default_rng(5)
-    quick, full = Bed(grid, 8, parallel=True), Bed(grid, 8)
-    full.shell._boxes[0].fill_(-100.0)
-    full.shell._boxes[1].fill_(100.0)
-    full.shell._groups[1].fill_(100.0)
+    quick, full = Bed(grid, 8, device, lanes=256), Bed(grid, 8, device)
+    if device == "cpu":
+        assert full.shell._lanes == 1
+    for boxes in (full.shell.groups, full.shell._boxes):
+        boxes.assign(np.full((len(boxes), 2, 3), [[0.0], [100.0]]))
     n = quick.h.shape[1]
     x = grid[1] * (np.arange(n) - (n - 1) / 2)
     tilt = rng.uniform(-0.5, 0.5, (8, 2, 1, 1))
     ground = tilt[:, 0] * x[:, None] + tilt[:, 1] * x + rng.uniform(-0.1, 0.1, (8, n, n))
     quick.h.assign(ground)
     full.h.assign(ground)
-    skipped = within = without = 0
+    pose, twist = np.zeros((8, 2, 7)), np.zeros((8, 2, 6))
+    skipped, placed = 0, np.zeros(2, dtype=int)
     for _ in range(4):
         turn = rng.normal(size=(8, 4))
         turn /= np.linalg.norm(turn, axis=1, keepdims=True)
         place = rng.uniform([-1, -1, -0.6], [1, 1, 1.2], (8, 3))
         place[:2, 0] += 9.5
         place[:, 2] += tilt[:, 0, 0, 0] * place[:, 0] + tilt[:, 1, 0, 0] * place[:, 1]
-        for bed in (quick, full):
-            bed.pose.numpy()[:, 1] = np.c_[place, turn]
+        pose[:, 1] = np.c_[place, turn]
         for speed in (3.0, 0.3):
-            twist = rng.uniform(-speed, speed, (8, 6))
-            twist[::2, :3] *= 50
+            twist[:, 1] = rng.uniform(-speed, speed, (8, 6))
+            twist[::2, 1, :3] *= 50
             for bed in (quick, full):
-                bed.v.numpy()[:, 1] = twist
+                bed.pose.assign(pose)
+                bed.v.assign(twist)
                 bed.apply()
             assert quick.state() == full.state()
-            work = quick.shell._work
-            listed = work.total.numpy()[0], full.shell.bed.chunk_count.numpy().sum()
-            assert listed[0] <= listed[1]
-            skipped += listed[1] - listed[0]
-            used, placed = work.longest.numpy() > 0, work.base.numpy() >= 0
-            within += (used & placed).sum()
-            without += (used & ~placed).sum()
-    assert quick.f.numpy().any()
-    assert skipped > 0 and (within > 0) == (rows != 0) and (without > 0 or rows is None)
+            assert _listed(quick) <= _listed(full)
+            skipped += _listed(full) - _listed(quick)
+            placed += _place(quick)
+    assert quick.f.numpy().any() and skipped > 0
+    assert (placed[0] > 0) == (rows != 0) and (placed[1] > 0 or rows is None)
 
 
 @pytest.mark.cuda
@@ -508,5 +525,5 @@ def test_cuda_contact_does_not_depend_on_the_rows_it_gets(grid, monkeypatch):
             bed.v.assign(twist)
             bed.apply()
         assert all(bed.state() == beds[0].state() for bed in beds)
-        placed = [(bed.shell._work.base.numpy() >= 0).sum() for bed in beds]
+        placed = [_place(bed)[0] for bed in beds]
         assert min(placed[:2]) > placed[2] and placed[3] == 0

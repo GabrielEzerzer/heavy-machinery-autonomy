@@ -2,6 +2,9 @@
 The tool pays for any increase in gravitational energy in addition to dissipative drag.
 """
 
+import math
+from typing import Any
+
 import numpy as np
 import warp as wp
 
@@ -23,15 +26,23 @@ _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _CHUNK = 256
 _GROUP = 32
 _GROUPS = _CHUNK // _GROUP
-_BLOCKS = 1024
+_BOXES = 4
+_FORCE = 1
+_SOIL = 2
+_PARTS = 12 * _GROUP
+_TASKS = 2**17
+_SIFTS = 2**12
 _ROWS = 1024
 _POOL = 2**14
+_HELD = 1 << 28
+_Box = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
 
 @wp.struct
 class _Bed:
     dx: float
     dt: float
+    reach: float
     height: wp.array3d(dtype=float)
     compaction: wp.array3d(dtype=float)
     points: wp.array(dtype=wp.vec3)
@@ -49,7 +60,6 @@ class _Bed:
     out: wp.array3d(dtype=int)
     gain: wp.array3d(dtype=int)
     resistance: wp.array2d(dtype=wp.spatial_vector)
-    rise: wp.array2d(dtype=float)
     upper: wp.array(dtype=float)
     active: wp.array(dtype=int)
     moved: wp.array(dtype=int)
@@ -57,16 +67,30 @@ class _Bed:
     next_stored: wp.array(dtype=int)
     cover: int
     top: wp.array3d(dtype=float)
+    wide: wp.array3d(dtype=float)
     chunk_stored: wp.array2d(dtype=int)
-    near: wp.array2d(dtype=int)
-    chunks: wp.array3d(dtype=int)
-    chunk_count: wp.array2d(dtype=int)
+    rows: wp.array3d(dtype=wp.vec2i)
+    found: wp.array3d(dtype=int)
+    packed: wp.array3d(dtype=int)
+    near: wp.array(dtype=wp.vec3i)
+    listed: wp.array2d(dtype=int)
+    kept: wp.array2d(dtype=int)
+    base: wp.array2d(dtype=int)
+    used: wp.array(dtype=int)
+    hits: wp.array(dtype=wp.vec3i)
+    force: wp.array(dtype=wp.spatial_vector)
+    sweep: wp.array(dtype=wp.spatial_vector)
+    scraped: wp.array(dtype=wp.spatial_vector)
+    kind: wp.array(dtype=int)
     busy: wp.array(dtype=int)
 
 
 @wp.struct
 class _Motion:
     bucket: wp.transform
+    turn: wp.mat33
+    fastest: float
+    slow: wp.bool
     twist: wp.spatial_vector
     span: wp.vec3
     mouth: wp.vec3
@@ -86,27 +110,17 @@ class _Reaction:
     sweep: wp.spatial_vector
     moved: int
     stored: int
+    scraped: int
 
 
 @wp.struct
-class _Share:
-    force: wp.spatial_vector
-    relief: wp.spatial_vector
-    sweep: wp.spatial_vector
+class _Shove:
+    """What a sample does to each cell of its patch."""
 
-
-@wp.struct
-class _Work:
-    motion: wp.array(dtype=_Motion)
-    total: wp.array(dtype=int)
-    groups: wp.array(dtype=int)
-    hits: wp.array3d(dtype=wp.uint32)
-    sample: wp.array3d(dtype=int)
-    count: wp.array2d(dtype=int)
-    longest: wp.array2d(dtype=int)
-    base: wp.array2d(dtype=int)
-    rows: wp.array(dtype=int)
-    share: wp.array2d(dtype=_Share)
+    relief: wp.bool
+    sweeps: wp.bool
+    rate: float
+    flux: wp.vec3
 
 
 @wp.func
@@ -162,130 +176,131 @@ def _samples(model, spacing):
     return points, area[face] * weight[:, None]
 
 
-@wp.kernel
-def _prep_upper(bed: _Bed):
-    w = wp.tid()
-    bed.upper[w] = -_DEPTH
-    bed.active[w] = 0
-    bed.moved[w] = 0
-    bed.next_stored[w] = 0
+@wp.func_native("WP_TILE_SYNC();")
+def _wait(): ...
+
+
+@wp.func_native("tile.data(i) = value;")
+def _put(tile: Any, i: int, value: Any):
+    """Write to block memory without the barrier that comes with an assignment in Warp."""
+
+
+@wp.func_native("wp::atomic_or(&words.data(i), bits);")
+def _mark(words: Any, i: int, bits: wp.uint32): ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+atomicMax((int*)&wp::index(a, w, u, v), __float_as_int(value));
+#else
+wp::atomic_max(a, w, u, v, value);
+#endif
+""")
+def _raise(a: wp.array3d(dtype=float), w: int, u: int, v: int, value: float):
+    """Atomic maximum of floats that are never negative, which order as integers do."""
 
 
 @wp.kernel
-def _upper(bed: _Bed, pose: wp.array2d(dtype=wp.transform)):
-    w, u = wp.tid()
-    if bed.busy[w] == 0:
-        return
-    side = bed.flow.shape[1]
-    n = bed.height.shape[1]
-    start = _start(pose[w, 1], bed.dx, n, side)
-    i = start[0] + u
-    if i < 0 or i >= n:
-        return
-    top = wp.float32(-_DEPTH)
-    for j in range(wp.max(0, start[1]), wp.min(n, start[1] + side)):
-        top = wp.max(top, bed.height[w, i, j])
-    if top > bed.upper[w]:
-        wp.atomic_max(bed.upper, w, top)
-
-
-@wp.kernel
-def _classify(bed: _Bed, pose: wp.array2d(dtype=wp.transform), lo: wp.vec3, hi: wp.vec3):
-    w = wp.tid()
-    if _box_min_z(pose[w, 1], lo, hi) - 1.0e-5 < bed.upper[w]:
-        bed.active[w] = 1
-    elif bed.has_stored[w] != 0:
-        bed.active[w] = 2
-
-
-@wp.kernel
-def _tops(bed: _Bed, pose: wp.array2d(dtype=wp.transform)):
-    w, u, v = wp.tid()
-    if bed.active[w] != 1:
-        return
-    n = bed.height.shape[1]
-    start = _start(pose[w, 1], bed.dx, n, bed.flow.shape[1])
-    i, j = start[0] + u, start[1] + v
-    top = wp.float32(-_DEPTH)
-    for r in range(wp.max(0, i - bed.cover), wp.min(n, i + bed.cover + 1)):
-        for c in range(wp.max(0, j - bed.cover), wp.min(n, j + bed.cover + 1)):
-            top = wp.max(top, bed.height[w, r, c])
-    bed.top[w, u, v] = top
-
-
-@wp.func
-def _buried(
-    bed: _Bed,
-    bucket: wp.transform,
-    twist: wp.spatial_vector,
-    centre: wp.vec3,
-    half: wp.vec3,
-    w: int,
-):
-    """Whether soil under any sample of a group could rise above the group's lowest point."""
-    n = bed.height.shape[1]
-    turn = wp.quat_to_matrix(wp.transform_get_rotation(bucket))
-    reach = wp.vec3(
-        wp.dot(wp.abs(turn[0]), half), wp.dot(wp.abs(turn[1]), half), wp.dot(wp.abs(turn[2]), half)
-    )
-    r = turn @ centre
-    p = wp.transform_get_translation(bucket) + r
-    floor = wp.max(-_DEPTH, p[2] - reach[2] - 1.0e-5)
-    spin = wp.spatial_top(twist)
-    speed = wp.spatial_bottom(twist) + wp.cross(spin, r)
-    spread = wp.length(spin) * wp.length(reach)
-    cover = 0.5 * (1.0 + wp.max(1.0, 2.0 * _YIELD_DEPTH / bed.dx)) + 0.01
-    x = p[0] / bed.dx + 0.5 * float(n - 1)
-    y = p[1] / bed.dx + 0.5 * float(n - 1)
-    dr = (reach[0] + wp.min(bed.dx, bed.dt * (wp.abs(speed[0]) + spread))) / bed.dx
-    dc = (reach[1] + wp.min(bed.dx, bed.dt * (wp.abs(speed[1]) + spread))) / bed.dx
-    edge = float(n - 1)
-    top, bottom = wp.clamp(x - dr, 0.0, edge) - cover, wp.clamp(x + dr, 0.0, edge) + cover
-    left, right = wp.clamp(y - dc, 0.0, edge) - cover, wp.clamp(y + dc, 0.0, edge) + cover
-    for row in range(wp.max(0, int(wp.ceil(top))), wp.min(n - 1, int(wp.floor(bottom))) + 1):
-        for col in range(wp.max(0, int(wp.ceil(left))), wp.min(n - 1, int(wp.floor(right))) + 1):
-            if bed.height[w, row, col] > floor:
-                return True
-    return False
-
-
-@wp.kernel
-def _near(
+def _look(
     bed: _Bed,
     pose: wp.array2d(dtype=wp.transform),
     velocity: wp.array2d(dtype=wp.spatial_vector),
-    lo: wp.array(dtype=wp.vec3),
-    hi: wp.array(dtype=wp.vec3),
-    centre: wp.array(dtype=wp.vec3),
-    half: wp.array(dtype=wp.vec3),
+    motion: wp.array(dtype=_Motion),
+    lo: wp.vec3,
+    hi: wp.vec3,
 ):
-    """Mark, bit by bit, the groups of a chunk that may touch soil or still hold energy."""
-    w, c = wp.tid()
-    active = bed.active[w]
-    if active == 0:
+    """Find the worlds whose bucket may touch soil and the highest column near each cell."""
+    w, lane = wp.tid()
+    lanes = wp.block_dim()
+    peaks = wp.tile_empty(shape=_CHUNK, dtype=float, storage="shared")
+    active = wp.int32(0)
+    bed.active[w] = 0
+    bed.moved[w] = 0
+    bed.next_stored[w] = 0
+    if bed.busy[w] == 0:
         return
-    near = wp.int32(0)
-    low = active == 1 and _box_min_z(pose[w, 1], lo[c], hi[c]) - 1.0e-5 < bed.upper[w]
-    for g in range(wp.min(_GROUPS, centre.shape[0] - c * _GROUPS)):
-        k = c * _GROUPS + g
-        if bed.chunk_stored[w, k] != 0:
-            bed.chunk_stored[w, k] = 0
-            near |= 1 << g
-        elif low and _buried(bed, pose[w, 1], velocity[w, 1], centre[k], half[k], w):
-            near |= 1 << g
-    bed.near[w, c] = near
+    n, side = bed.height.shape[1], bed.flow.shape[1]
+    start = _start(pose[w, 1], bed.dx, n, side)
+    peak = wp.float32(-_DEPTH)
+    for k in range(lane, side * side, lanes):
+        i, j = start[0] + k // side, start[1] + k % side
+        if i >= 0 and i < n and j >= 0 and j < n:
+            peak = wp.max(peak, bed.height[w, i, j])
+    _put(peaks, lane, peak)
+    _wait()
+    if lane < 16:
+        for k in range(lane, lanes, 16):
+            peak = wp.max(peak, peaks[k])
+    _wait()
+    if lane < 16:
+        _put(peaks, lane, peak)
+    _wait()
+    for k in range(wp.min(16, lanes)):
+        peak = wp.max(peak, peaks[k])
+    if _box_min_z(pose[w, 1], lo, hi) - 1.0e-5 < peak:
+        active = 1
+    elif bed.has_stored[w] != 0:
+        active = 2
+    if lane == 0:
+        bed.upper[w] = peak
+        bed.active[w] = active
+        motion[w] = _motion(bed, pose, velocity, w)
+    if active != 1:
+        return
+    for k in range(lane, side * side, lanes):
+        i, j = start[0] + k // side, start[1] + k % side
+        top = wp.float32(-_DEPTH)
+        for r in range(wp.max(0, i - bed.cover), wp.min(n, i + bed.cover + 1)):
+            for c in range(wp.max(0, j - bed.cover), wp.min(n, j + bed.cover + 1)):
+                top = wp.max(top, bed.height[w, r, c])
+        bed.top[w, k // side, k % side] = top
+    _wait()
+    for k in range(lane, side * side, lanes):
+        u, v = k // side, k % side
+        top = wp.float32(wp.inf)
+        if u > 0 and v > 0 and u < side - 1 and v < side - 1:
+            top = bed.top[w, u, v]
+            for d in range(9):
+                top = wp.max(top, bed.top[w, u + d // 3 - 1, v + d % 3 - 1])
+        bed.wide[w, u, v] = top
 
 
-@wp.kernel
-def _select(bed: _Bed):
-    w, g = wp.tid()
-    count = wp.int32(0)
-    if bed.active[w] != 0:
-        for c in range(bed.near.shape[1]):
-            if (bed.near[w, c] >> g) & 1 != 0:
-                bed.chunks[w, g, count] = c
-                count += 1
-    bed.chunk_count[w, g] = count
+@wp.func
+def _lowest(height: float, up: wp.vec3, box: _Box):
+    """The lowest point of a box on the bucket, or a little under it."""
+    return height + wp.dot(up, box[0]) - wp.dot(wp.abs(up), box[1]) - 1.0e-5
+
+
+@wp.func
+def _low(m: _Motion, box: _Box):
+    height = wp.transform_get_translation(m.bucket)[2]
+    return wp.max(-_DEPTH, _lowest(height, m.turn[2], box))
+
+
+@wp.func
+def _nearest(bed: _Bed, m: _Motion, p: wp.vec3):
+    """The cell of the window nearest a point."""
+    edge = float(bed.height.shape[1] - 1)
+    x = wp.clamp(p[0] / bed.dx + 0.5 * edge, 0.0, edge)
+    y = wp.clamp(p[1] / bed.dx + 0.5 * edge, 0.0, edge)
+    return wp.vec2i(int(x + 0.5), int(y + 0.5)) - m.start
+
+
+@wp.func
+def _buried(bed: _Bed, m: _Motion, box: _Box, w: int):
+    """Whether soil under any sample of a box could rise above the box's lowest point."""
+    floor = _low(m, box)
+    if floor >= m.upper:
+        return False
+    p = wp.transform_get_translation(m.bucket) + m.turn @ box[0]
+    reach = wp.max(wp.dot(wp.abs(m.turn[0]), box[1]), wp.dot(wp.abs(m.turn[1]), box[1]))
+    if reach + bed.dt * m.fastest > 0.99 * bed.dx:
+        return True
+    side = bed.flow.shape[1]
+    cell = _nearest(bed, m, p)
+    if cell[0] < 0 or cell[0] >= side or cell[1] < 0 or cell[1] >= side:
+        return True
+    return floor < bed.wide[w, cell[0], cell[1]]
 
 
 @wp.func
@@ -309,68 +324,60 @@ def _place(bed: _Bed, m: _Motion, r: wp.vec3, speed: wp.vec3):
     """The row, column and height a sample meets the soil at, at most one cell ahead of it."""
     half = 0.5 * float(bed.height.shape[1] - 1)
     motion = bed.dt * wp.vec3(speed[0], speed[1], 0.0)
-    motion = motion * (bed.dx / wp.max(bed.dx, wp.length(motion)))
+    if not m.slow:
+        motion = motion * (bed.dx / wp.max(bed.dx, wp.length(motion)))
     p = wp.transform_get_translation(m.bucket) + r + motion
     return wp.vec3(p[0] / bed.dx + half, p[1] / bed.dx + half, p[2])
 
 
 @wp.func
-def _clear_of(bed: _Bed, m: _Motion, at: wp.vec3, w: int):
-    """Whether a sample is off the grid, over empty ground or above every column near it."""
-    n, side = bed.height.shape[1], bed.flow.shape[1]
-    edge = float(n) - 0.5
-    if at[0] < -0.5 or at[0] >= edge or at[1] < -0.5 or at[1] >= edge:
-        return True
-    i = int(wp.clamp(at[0], 0.0, float(n - 1)) + 0.5)
-    j = int(wp.clamp(at[1], 0.0, float(n - 1)) + 0.5)
-    u, v = i - m.start[0], j - m.start[1]
-    if 0 <= u and u < side and 0 <= v and v < side and wp.max(-_DEPTH, at[2]) >= bed.top[w, u, v]:
-        return True
-    return bed.height[w, i, j] <= -_DEPTH
+def _off(bed: _Bed, at: wp.vec3):
+    edge = float(bed.height.shape[1]) - 0.5
+    return at[0] < -0.5 or at[0] >= edge or at[1] < -0.5 or at[1] >= edge
 
 
 @wp.func
-def _reaches(bed: _Bed, m: _Motion, point: wp.vec3, w: int):
-    """Whether soil stands above a sample. False only where _react would do nothing."""
-    n = bed.height.shape[1]
-    r = wp.transform_vector(m.bucket, point)
-    if wp.transform_get_translation(m.bucket)[2] + r[2] >= m.upper:
-        return False
-    speed = wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r)
-    at = _place(bed, m, r, speed)
-    if _clear_of(bed, m, at, w):
-        return False
-    floor = wp.max(-_DEPTH, at[2])
-    left = int(wp.floor(wp.clamp(at[0], 0.0, float(n - 1)) - 0.5 * (m.width - 1.0)))
-    back = int(wp.floor(wp.clamp(at[1], 0.0, float(n - 1)) - 0.5 * (m.width - 1.0)))
-    for col in range(wp.max(0, back), wp.min(n, back + m.size)):
-        for row in range(wp.max(0, left), wp.min(n, left + m.size)):
-            if bed.height[w, row, col] > floor:
-                return True
-    return False
+def _shove(bed: _Bed, w: int, u: int, v: int, weight: float, contact: float, p: _Shove):
+    """Move soil in one cell of a sample's patch."""
+    if p.relief and contact > _YIELD_DEPTH:
+        exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
+        fraction = wp.min(1.0, p.rate * exposure)
+        amount = fraction * (contact - _YIELD_DEPTH)
+        if amount > bed.relief[w, u, v]:
+            _raise(bed.relief, w, u, v, amount)
+    if p.sweeps:
+        moved = p.flux * weight
+        cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
+        if cell[0] != wp.int64(0) or cell[1] != wp.int64(0):
+            wp.atomic_add(bed.flow, w, u, v, cell)
+        if contact > bed.depth[w, u, v]:
+            _raise(bed.depth, w, u, v, contact)
 
 
 @wp.func
-def _react(bed: _Bed, m: _Motion, w: int, k: int):
+def _react(bed: _Bed, m: _Motion, w: int, k: int, width: float, size: int, part: int):
+    """What a sample feels, what it does to the soil, or both."""
     out = _Reaction()
     bucket, twist, start = m.bucket, m.twist, m.start
     origin = wp.transform_get_translation(bucket)
     n = bed.height.shape[1]
     r = wp.transform_vector(bucket, bed.points[k])
-    energy = wp.float32(bed.stored[w, k])
-    if energy != 0.0:
-        bed.stored[w, k] = 0.0
+    energy = wp.float32(0.0)
+    if (part & _FORCE) != 0:
+        energy = bed.stored[w, k]
+        if energy != 0.0:
+            bed.stored[w, k] = 0.0
     if origin[2] + r[2] >= m.upper:
         return out
     speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
     at = _place(bed, m, r, speed)
-    if _clear_of(bed, m, at, w):
+    if _off(bed, at):
         return out
     x = wp.clamp(at[0], 0.0, float(n - 1))
     y = wp.clamp(at[1], 0.0, float(n - 1))
     floor = wp.max(-_DEPTH, at[2])
-    left = int(wp.floor(x - 0.5 * (m.width - 1.0)))
-    back = int(wp.floor(y - 0.5 * (m.width - 1.0)))
+    left = int(wp.floor(x - 0.5 * (width - 1.0)))
+    back = int(wp.floor(y - 0.5 * (width - 1.0)))
     horizontal = wp.vec3(speed[0], speed[1], 0.0)
     tooth = bed.points[k][2] >= BUCKET_LENGTH - _TOOTH
     drawing = wp.dot(horizontal, m.forward) * wp.dot(m.mouth, m.forward) > 0.0
@@ -380,46 +387,48 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     sliding = push if tooth and drawing else horizontal
     drag_limit = _DAMPING * wp.length(sliding)
     patch = wp.vec4()
-    low = bed.height[w, int(x + 0.5), int(y + 0.5)]
-    for dc in range(m.size):
+    low = wp.float32(0.0)
+    across = wp.vec2()
+    along = wp.vec2()
+    near = wp.vec4()
+    if size == 2:
+        across = wp.vec2(_cover(left, x, width), _cover(left + 1, x, width))
+        along = wp.vec2(_cover(back, y, width), _cover(back + 1, y, width))
+        right, front = wp.min(left + 1, n - 1), wp.min(back + 1, n - 1)
+        near[0] = bed.height[w, left, back]
+        near[1] = bed.height[w, right, back]
+        near[2] = bed.height[w, left, front]
+        near[3] = bed.height[w, right, front]
+        low = near[int(x + 0.5) - left + 2 * (int(y + 0.5) - back)]
+    else:
+        low = bed.height[w, int(x + 0.5), int(y + 0.5)]
+    if low <= -_DEPTH:
+        return out
+    if size == 2:
+        for c in range(4):
+            if across[c % 2] > 0.0 and along[c // 2] > 0.0:
+                low = wp.min(low, near[c])
+            weight = across[c % 2] * along[c // 2]
+            patch += weight * _patch(near[c], floor, bed.stiffness, drag_limit)
+    for dc in range(0 if size == 2 else size):
         col = back + dc
-        wy = _cover(col, y, m.width)
+        wy = _cover(col, y, width)
         if wy <= 0.0 or col < 0 or col >= n:
             continue
-        for dr in range(m.size):
+        for dr in range(size):
             row = left + dr
-            wx = _cover(row, x, m.width)
+            wx = _cover(row, x, width)
             if wx <= 0.0 or row < 0 or row >= n:
                 continue
             z = bed.height[w, row, col]
             low = wp.min(low, z)
             patch += (wx * wy) * _patch(z, floor, bed.stiffness, drag_limit)
-    patch = patch / (m.width * m.width)
+    patch = patch / (width * width)
     if patch[1] <= 0.0:
         return out
     depth = patch[0] / patch[1]
     steel = wp.transform_vector(bucket, bed.areas[k])
     area = steel * patch[1]
-    down = wp.max(0.0, -area[2])
-    dz = bed.dt * speed[2]
-    remaining = wp.max(0.0, depth - dz)
-    load = down * wp.max(0.0, bed.stiffness * remaining - _DAMPING * speed[2])
-    rebound = wp.min(remaining, bed.elastic)
-    if dz > 0.0:
-        load = wp.min(load, wp.min(energy / dz, down * bed.stiffness * rebound))
-    capacity = 0.5 * bed.stiffness * down * rebound * rebound
-    work = wp.min(load, down * bed.stiffness * remaining) * dz
-    new_stored = wp.clamp(energy - work, 0.0, capacity)
-    if new_stored != 0.0:
-        bed.stored[w, k] = new_stored
-        bed.chunk_stored[w, k // _GROUP] = 1
-        out.stored = 1
-    breakout = wp.max(0.0, area[2]) * bed.cohesion
-    breakout += down * bed.adhesion
-    load_up = load - breakout * wp.clamp(speed[2] / 0.05, 0.0, 1.0)
-    if dz >= 0.0:
-        load_up -= wp.max(0.0, area[2]) * bed.weight * depth
-    shear = (bed.friction * load / wp.max(0.05, wp.length(horizontal))) * horizontal
     sweep = wp.dot(area, push)
     outer = wp.dot(bed.areas[k], bed.points[k] - _CENTRE) > 0.0
     behind = wp.dot(m.lip - (origin + r), m.forward) * wp.sign(wp.dot(m.mouth, m.forward))
@@ -428,51 +437,68 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     relief = not tooth and patch[0] > _YIELD_DEPTH and wp.length(scrape) > 0.0
     if outer and (relief or sweep > 0.0):
         out.moved = 1
-        rate = 4.0 * bed.dt * wp.length(scrape) / (m.width * bed.dx)
+    if out.moved != 0 and (part & _SOIL) != 0:
+        rate = 4.0 * bed.dt * wp.length(scrape) / (width * bed.dx)
         if relief and patch[2] > 0.0:
             rate = wp.min(rate, (patch[0] - _YIELD_DEPTH) / patch[2])
         travel = wp.normalize(push)
-        volume = sweep * bed.dt / (m.width * m.width * patch[1])
-        flux = travel * (volume / (bed.dx * bed.dx) * _FLUX)
-        for dc in range(m.size):
-            col = back + dc
-            wy = _cover(col, y, m.width)
-            if wy <= 0.0 or col < 0 or col >= n:
-                continue
-            v = col - start[1]
-            for dr in range(m.size):
-                row = left + dr
-                wx = _cover(row, x, m.width)
-                if wx <= 0.0 or row < 0 or row >= n:
+        volume = sweep * bed.dt / (width * width * patch[1])
+        shove = _Shove()
+        shove.relief = relief
+        shove.sweeps = sweep > 0.0
+        shove.rate = rate
+        shove.flux = travel * (volume / (bed.dx * bed.dx) * _FLUX)
+        u, v = left - start[0], back - start[1]
+        if size == 2:
+            for c in range(4):
+                contact = near[c] - floor
+                if across[c % 2] > 0.0 and along[c // 2] > 0.0 and contact > 0.0:
+                    weight = across[c % 2] * along[c // 2]
+                    _shove(bed, w, u + c % 2, v + c // 2, weight, contact, shove)
+        else:
+            for dc in range(size):
+                wy = _cover(back + dc, y, width)
+                if wy <= 0.0 or back + dc < 0 or back + dc >= n:
                     continue
-                contact = bed.height[w, row, col] - floor
-                if contact <= 0.0:
-                    continue
-                weight = wx * wy
-                u = row - start[0]
-                if relief and contact > _YIELD_DEPTH:
-                    exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
-                    fraction = wp.min(1.0, rate * exposure)
-                    amount = fraction * (contact - _YIELD_DEPTH)
-                    if amount > bed.relief[w, u, v]:
-                        wp.atomic_max(bed.relief, w, u, v, amount)
-                if sweep > 0.0:
-                    moved = flux * weight
-                    cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
-                    if cell[0] != wp.int64(0) or cell[1] != wp.int64(0):
-                        wp.atomic_add(bed.flow, w, u, v, cell)
-                    if contact > bed.depth[w, u, v]:
-                        wp.atomic_max(bed.depth, w, u, v, contact)
+                for dr in range(size):
+                    wx = _cover(left + dr, x, width)
+                    if wx <= 0.0 or left + dr < 0 or left + dr >= n:
+                        continue
+                    contact = bed.height[w, left + dr, back + dc] - floor
+                    if contact > 0.0:
+                        _shove(bed, w, u + dr, v + dc, wx * wy, contact, shove)
         if relief:
             face = (wp.length(area) / wp.max(0.01, wp.length(scrape))) * scrape
             out.relief = wp.spatial_vector(wp.cross(r, face), face)
+            out.scraped = 1
         if sweep > 0.0:
             face = (sweep / wp.max(0.01, wp.length(push))) * travel
             out.sweep = wp.spatial_vector(wp.cross(r, face), face)
-    direction = sliding / wp.max(0.01, wp.length(sliding))
-    drag = patch[3] * wp.max(0.0, wp.dot(steel, direction))
-    force = wp.vec3(0.0, 0.0, load_up) - drag * direction - shear
-    out.force = wp.spatial_vector(wp.cross(r, force), force)
+    if (part & _FORCE) != 0:
+        down = wp.max(0.0, -area[2])
+        dz = bed.dt * speed[2]
+        remaining = wp.max(0.0, depth - dz)
+        load = down * wp.max(0.0, bed.stiffness * remaining - _DAMPING * speed[2])
+        rebound = wp.min(remaining, bed.elastic)
+        if dz > 0.0:
+            load = wp.min(load, wp.min(energy / dz, down * bed.stiffness * rebound))
+        capacity = 0.5 * bed.stiffness * down * rebound * rebound
+        work = wp.min(load, down * bed.stiffness * remaining) * dz
+        new_stored = wp.clamp(energy - work, 0.0, capacity)
+        if new_stored != 0.0:
+            bed.stored[w, k] = new_stored
+            bed.chunk_stored[w, k // _GROUP] = 1
+            out.stored = 1
+        breakout = wp.max(0.0, area[2]) * bed.cohesion
+        breakout += down * bed.adhesion
+        load_up = load - breakout * wp.clamp(speed[2] / 0.05, 0.0, 1.0)
+        if dz >= 0.0:
+            load_up -= wp.max(0.0, area[2]) * bed.weight * depth
+        shear = (bed.friction * load / wp.max(0.05, wp.length(horizontal))) * horizontal
+        direction = sliding / wp.max(0.01, wp.length(sliding))
+        drag = patch[3] * wp.max(0.0, wp.dot(steel, direction))
+        force = wp.vec3(0.0, 0.0, load_up) - drag * direction - shear
+        out.force = wp.spatial_vector(wp.cross(r, force), force)
     return out
 
 
@@ -486,6 +512,10 @@ def _motion(
     m = _Motion()
     m.bucket = pose[w, 1]
     m.twist = velocity[w, 1]
+    m.turn = wp.quat_to_matrix(wp.transform_get_rotation(m.bucket))
+    m.fastest = (
+        wp.length(wp.spatial_bottom(m.twist)) + wp.length(wp.spatial_top(m.twist)) * bed.reach
+    )
     m.upper = bed.upper[w]
     m.mouth = wp.transform_vector(m.bucket, wp.vec3(1.0, 0.0, 0.0))
     m.span = wp.transform_vector(m.bucket, wp.vec3(0.0, 1.0, 0.0))
@@ -495,191 +525,363 @@ def _motion(
     m.start = _start(m.bucket, bed.dx, bed.height.shape[1], bed.flow.shape[1])
     m.width = wp.max(1.0, 2.0 * _YIELD_DEPTH / bed.dx)
     m.size = int(wp.ceil(m.width)) + 1
+    m.slow = 0.5 * m.width + bed.dt * m.fastest / bed.dx < float(bed.cover) - 0.01
     return m
 
 
-@wp.kernel
-def _contact(
+@wp.func
+def _list(
     bed: _Bed,
-    pose: wp.array2d(dtype=wp.transform),
-    velocity: wp.array2d(dtype=wp.spatial_vector),
-    partial: wp.array2d(dtype=wp.spatial_vector),
+    m: _Motion,
+    groups: wp.array(dtype=_Box),
+    boxes: wp.array(dtype=_Box),
+    words: Any,
+    w: int,
+    g: int,
+    lane: int,
 ):
-    """Sum the reactions of every 256th sample in order, one world after another."""
-    w = wp.tid()
-    active = bed.active[w]
-    if active == 0:
+    """List in order the groups that may touch soil, by box, or that still hold energy."""
+    lanes = wp.block_dim()
+    count = wp.int32(0)
+    for first in range(0, bed.rows.shape[2], lanes):
+        if lane < 8:
+            _put(words, lane, wp.uint32(0))
+        _wait()
+        c = first + lane
+        k = c * _GROUPS + g
+        near = wp.int32(0)
+        if k < groups.shape[0]:
+            if bed.active[w] == 1 and _low(m, groups[k]) < m.upper:
+                for box in range(k * _BOXES, wp.min((k + 1) * _BOXES, boxes.shape[0])):
+                    if _buried(bed, m, boxes[box], w):
+                        near |= 1 << (box % _BOXES)
+            if bed.chunk_stored[w, k] != 0:
+                bed.chunk_stored[w, k] = 0
+                near |= _HELD
+        bit = wp.uint32(1) << wp.uint32(lane % 32)
+        if near != 0:
+            _mark(words, lane // 32, bit)
+        _wait()
+        before = wp.int32(0)
+        found = wp.int32(0)
+        for word in range((lanes + 31) // 32):
+            bits = words[word]
+            found += int(wp.bit_count(bits))
+            if word < lane // 32:
+                before += int(wp.bit_count(bits))
+            elif word == lane // 32:
+                before += int(wp.bit_count(bits & (bit - wp.uint32(1))))
+        if near != 0:
+            bed.rows[w, g, count + before] = wp.vec2i(c, near)
+        count += found
+        _wait()
+    return count
+
+
+@wp.func
+def _screen(bed: _Bed, m: _Motion, w: int, k: int, near: int):
+    """Whether a sample may be under some column near it or holds energy to give back.
+
+    A sample touches columns less than half a patch and half a cell away, so while a step moves it
+    less than what is left of the highest column's reach, the cell it starts in will do.
+    """
+    if (near & _HELD) != 0:
+        if bed.active[w] == 2:
+            bed.stored[w, k] = 0.0
+            return False
+        if bed.stored[w, k] != 0.0:
+            return True
+    if (near & (1 << (k % _GROUP * _BOXES // _GROUP))) == 0:
+        return False
+    p = wp.transform_get_translation(m.bucket) + m.turn @ bed.points[k]
+    floor = wp.max(-_DEPTH, p[2] - 1.0e-5)
+    if floor >= m.upper:
+        return False
+    side = bed.flow.shape[1]
+    cell = _nearest(bed, m, p)
+    if cell[0] < 0 or cell[0] >= side or cell[1] < 0 or cell[1] >= side:
+        return True
+    if m.slow:
+        return floor < bed.top[w, cell[0], cell[1]]
+    return floor < bed.wide[w, cell[0], cell[1]]
+
+
+@wp.func
+def _bit(i: int):
+    return wp.uint32(1) << wp.uint32(i)
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return __ballot_sync(0xffffffffu, bits != 0u);
+#else
+return bits;
+#endif
+""")
+def _vote(bits: wp.uint32) -> wp.uint32:
+    """The bits of all lanes of a warp, each of which may set its own."""
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return __shfl_sync(0xffffffffu, value, 0);
+#else
+return value;
+#endif
+""")
+def _first(value: int) -> int:
+    """What the first lane of a warp holds."""
+    ...
+
+
+@wp.kernel
+def _near(
+    bed: _Bed,
+    motion: wp.array(dtype=_Motion),
+    groups: wp.array(dtype=_Box),
+    boxes: wp.array(dtype=_Box),
+):
+    """List the groups of samples that may be in soil, by site and for the whole batch."""
+    w, g, lane = wp.tid()
+    if bed.active[w] == 0:
+        if lane == 0:
+            bed.listed[w, g] = 0
         return
-    for lane in range(_CHUNK):
-        partial[w, lane] = wp.spatial_vector()
-        bed.resistance[w, lane] = wp.spatial_vector()
-    m = _motion(bed, pose, velocity, w)
-    moved = wp.int32(0)
+    words = wp.tile_empty(shape=_GROUPS, dtype=wp.uint32, storage="shared")
+    start = wp.tile_empty(shape=1, dtype=int, storage="shared")
+    count = _list(bed, motion[w], groups, boxes, words, w, g, lane)
+    if lane == 0:
+        bed.listed[w, g] = count
+        bed.base[w, g] = 0
+        _put(start, 0, wp.atomic_add(bed.used, 2, count))
+    _wait()
+    for row in range(lane, count, wp.block_dim()):
+        bed.near[start[0] + row] = wp.vec3i(w, g, row)
+
+
+@wp.kernel
+def _sift(bed: _Bed, motion: wp.array(dtype=_Motion), warps: int):
+    """List the samples of those groups that may be in soil, a warp for each group."""
+    warp, lane = wp.tid()
+    for item in range(warp, bed.used[2], warps):
+        at = bed.near[item]
+        w, g, row = at[0], at[1], at[2]
+        near = bed.rows[w, g, row]
+        mine = wp.uint32(0)
+        for i in range(lane, _GROUP, wp.block_dim()):
+            k = near[0] * _CHUNK + g * _GROUP + i
+            if k < bed.points.shape[0] and _screen(bed, motion[w], w, k, near[1]):
+                mine |= _bit(i)
+        bits = _vote(mine)
+        if lane == 0:
+            bed.found[w, g, row] = int(bits)
+        if bed.hits.shape[0] == 0 or bits == wp.uint32(0):
+            continue
+        start = wp.int32(0)
+        if lane == 0:
+            start = wp.atomic_add(bed.used, 0, int(wp.bit_count(bits)))
+        start = _first(start)
+        if mine != wp.uint32(0):
+            place = start + int(wp.bit_count(bits & (mine - wp.uint32(1))))
+            if place < bed.hits.shape[0]:
+                bed.hits[place] = wp.vec3i(w, near[0] * _CHUNK + g * _GROUP + lane, row)
+            else:
+                bed.base[w, g] = -1
+
+
+@wp.kernel
+def _rank(bed: _Bed):
+    """Give every group with a sample in soil its place in the order of its site."""
+    w, g, lane = wp.tid()
+    if bed.active[w] != 1:
+        return
+    lanes = wp.block_dim()
+    words = wp.tile_empty(shape=_GROUPS, dtype=wp.uint32, storage="shared")
     kept = wp.int32(0)
-    for g in range(_GROUPS):
-        for c in range(bed.chunk_count[w, g]):
-            base = bed.chunks[w, g, c] * _CHUNK
-            stop = wp.min((g + 1) * _GROUP, bed.points.shape[0] - base)
-            for lane in range(g * _GROUP, stop):
-                if active == 2:
-                    bed.stored[w, base + lane] = 0.0
-                    continue
-                out = _react(bed, m, w, base + lane)
-                moved |= out.moved
-                kept |= out.stored
-                partial[w, lane] += out.force
-                if out.moved != 0:
-                    bed.resistance[w, lane] += out.relief
-                    bed.resistance[w, lane] += out.sweep
-    if moved != 0:
+    for first in range(0, bed.listed[w, g], lanes):
+        if lane < _GROUPS:
+            _put(words, lane, wp.uint32(0))
+        _wait()
+        row = first + lane
+        bits = wp.int32(0)
+        if row < bed.listed[w, g]:
+            bits = bed.found[w, g, row]
+        if bits != 0:
+            _mark(words, lane // 32, _bit(lane % 32))
+        _wait()
+        before = wp.int32(kept)
+        for word in range((lanes + 31) // 32):
+            count = int(wp.bit_count(words[word]))
+            kept += count
+            if word < lane // 32:
+                before += count
+            elif word == lane // 32:
+                before += int(wp.bit_count(words[word] & (_bit(lane % 32) - wp.uint32(1))))
+        if bits != 0:
+            bed.rows[w, g, row] = wp.vec2i(bed.rows[w, g, row][0], before)
+            bed.packed[w, g, before] = bits
+        _wait()
+    if lane == 0:
+        base = wp.int32(-1)
+        if bed.hits.shape[0] > 0 and bed.base[w, g] == 0:
+            base = wp.atomic_add(bed.used, 1, kept)
+            if (base + kept) * _GROUP > bed.force.shape[0]:
+                base = -1
+        bed.kept[w, g] = kept
+        bed.base[w, g] = base
+
+
+@wp.func
+def _react_narrow(bed: _Bed, m: _Motion, w: int, k: int, part: int):
+    return _react(bed, m, w, k, 1.0, 2, part)
+
+
+@wp.func
+def _react_wide(bed: _Bed, m: _Motion, w: int, k: int, part: int):
+    return _react(bed, m, w, k, m.width, m.size, part)
+
+
+@wp.func
+def _note(bed: _Bed, w: int, out: _Reaction):
+    if out.moved != 0:
         bed.moved[w] = 1
-    if kept != 0:
+    if out.stored != 0:
         bed.next_stored[w] = 1
 
 
+@wp.func
+def _slot(bed: _Bed, hit: wp.vec3i):
+    """Where a listed sample's reaction goes, or less than zero if its group found no place."""
+    w, g = hit[0], hit[1] % _CHUNK // _GROUP
+    base = bed.base[w, g]
+    return wp.where(base < 0, -1, (base + bed.rows[w, g, hit[2]][1]) * _GROUP + hit[1] % _GROUP)
+
+
+def _passes(react):
+    """The kernels for one width of patch, so that the common one stays within 64 registers."""
+
+    @wp.kernel
+    def _touch(bed: _Bed, motion: wp.array(dtype=_Motion), lanes: int):
+        """Work out what the listed samples of all worlds feel, side by side."""
+        for item in range(wp.tid(), wp.min(bed.used[0], bed.hits.shape[0]), lanes):
+            hit = bed.hits[item]
+            slot = _slot(bed, hit)
+            if slot >= 0:
+                out = react(bed, motion[hit[0]], hit[0], hit[1], _FORCE)
+                bed.force[slot] = out.force
+                bed.kind[slot] = out.moved
+                _note(bed, hit[0], out)
+
+    @wp.kernel
+    def _plough(bed: _Bed, motion: wp.array(dtype=_Motion), lanes: int):
+        """Move soil with the listed samples that do."""
+        for item in range(wp.tid(), wp.min(bed.used[0], bed.hits.shape[0]), lanes):
+            hit = bed.hits[item]
+            slot = _slot(bed, hit)
+            if slot >= 0 and bed.kind[slot] != 0:
+                out = react(bed, motion[hit[0]], hit[0], hit[1], _SOIL)
+                bed.sweep[slot] = out.sweep
+                if out.scraped != 0:
+                    bed.kind[slot] = 3
+                    bed.scraped[slot] = out.relief
+
+    return _touch, _plough
+
+
+_NARROW, _WIDE = _passes(_react_narrow), _passes(_react_wide)
+
+
 @wp.kernel
-def _aim(
-    bed: _Bed,
-    pose: wp.array2d(dtype=wp.transform),
-    velocity: wp.array2d(dtype=wp.spatial_vector),
-    work: _Work,
+def _add(bed: _Bed, partial: wp.array2d(dtype=wp.spatial_vector)):
+    """Add what the samples of 32 lanes felt in the order the processor does, 8 at a time."""
+    w, g, lane = wp.tid()
+    base = bed.base[w, g]
+    if bed.active[w] != 1 or base < 0:
+        return
+    felt = wp.tile_empty(shape=(12, _CHUNK), dtype=float, storage="shared")
+    sums = wp.tile_empty(shape=_PARTS, dtype=float, storage="shared")
+    words = wp.tile_empty(shape=1, dtype=wp.uint32, storage="shared")
+    row, i = lane // _GROUP, lane % _GROUP
+    kept = bed.kept[w, g]
+    for part in range(lane, _PARTS, _CHUNK):
+        _put(sums, part, 0.0)
+    _wait()
+    for first in range(0, kept, _GROUPS):
+        if lane == 0:
+            _put(words, 0, wp.uint32(0))
+        _wait()
+        slot = (base + first + row) * _GROUP + i
+        force = wp.spatial_vector()
+        sweep = wp.spatial_vector()
+        if first + row < kept:
+            if (wp.uint32(bed.packed[w, g, first + row]) & _bit(i)) != wp.uint32(0):
+                force = bed.force[slot]
+                kind = bed.kind[slot]
+                if (kind & 1) != 0:
+                    sweep = bed.sweep[slot]
+                if (kind & 2) != 0:
+                    _mark(words, 0, wp.uint32(1))
+            else:
+                bed.kind[slot] = 0
+        for axis in range(6):
+            _put(felt, axis * _CHUNK + lane, force[axis])
+            _put(felt, (6 + axis) * _CHUNK + lane, sweep[axis])
+        _wait()
+        scraped = words[0] != wp.uint32(0)
+        for part in range(lane, _PARTS, _CHUNK):
+            axis, column = part // _GROUP, part % _GROUP
+            value = wp.float32(sums[part])
+            for r in range(first, wp.min(first + _GROUPS, kept)):
+                if scraped and axis >= 6:
+                    spot = (base + r) * _GROUP + column
+                    if (bed.kind[spot] & 2) != 0:
+                        value += bed.scraped[spot][axis - 6]
+                value += felt[axis, (r - first) * _GROUP + column]
+            _put(sums, part, value)
+        _wait()
+    if row == 0:
+        force = wp.spatial_vector()
+        sweep = wp.spatial_vector()
+        for axis in range(6):
+            force[axis] = sums[axis * _GROUP + i]
+            sweep[axis] = sums[(6 + axis) * _GROUP + i]
+        partial[w, g * _GROUP + i] = force
+        bed.resistance[w, g * _GROUP + i] = sweep
+
+
+@wp.kernel
+def _alone(
+    bed: _Bed, motion: wp.array(dtype=_Motion), partial: wp.array2d(dtype=wp.spatial_vector)
 ):
-    w = wp.tid()
-    work.motion[w] = _motion(bed, pose, velocity, w)
-    for g in range(_GROUPS):
-        work.longest[w, g] = 0
-
-
-@wp.kernel
-def _queue(bed: _Bed, work: _Work):
-    """List the groups near soil in every world, in any order."""
-    w, c = wp.tid()
-    if bed.active[w] == 0 or bed.near[w, c] == 0:
-        return
-    bits = wp.uint32(bed.near[w, c])
-    item = wp.atomic_add(work.total, 0, int(wp.bit_count(bits)))
-    for g in range(_GROUPS):
-        if (bits >> wp.uint32(g)) & wp.uint32(1) != wp.uint32(0):
-            work.groups[item] = (w * bed.near.shape[1] + c) * _GROUPS + g
-            item += 1
-
-
-@wp.kernel
-def _screen(bed: _Bed, work: _Work, blocks: int):
-    """Mark the samples that meet soil."""
-    block, i = wp.tid()
-    chunks = bed.near.shape[1]
-    for item in range(block, work.total[0], blocks):
-        group = work.groups[item]
-        lane = (group % _GROUPS) * _GROUP + i
-        w, c = group // _GROUPS // chunks, group // _GROUPS % chunks
-        k = c * _CHUNK + lane
-        if k >= bed.points.shape[0]:
-            continue
-        if bed.active[w] == 1 and _reaches(bed, work.motion[w], bed.points[k], w):
-            wp.atomic_or(work.hits, w, c // 32, lane, wp.uint32(1) << wp.uint32(c % 32))
-        elif bed.stored[w, k] != 0.0:
-            bed.stored[w, k] = 0.0
-
-
-@wp.kernel
-def _rank(bed: _Bed, work: _Work):
-    """List each lane's samples in soil, in order."""
+    """Work out a lane's samples one after another, on the processor or if they found no place."""
     w, lane = wp.tid()
-    count = wp.int32(0)
-    if bed.active[w] == 1:
-        for word in range(work.hits.shape[1]):
-            bits = wp.uint32(work.hits[w, word, lane])
-            if bits == wp.uint32(0):
-                continue
-            work.hits[w, word, lane] = wp.uint32(0)
-            while bits != wp.uint32(0):
-                rest = bits & (bits - wp.uint32(1))
-                place = int(wp.bit_count((bits ^ rest) - wp.uint32(1)))
-                work.sample[w, count, lane] = (32 * word + place) * _CHUNK + lane
-                bits = rest
-                count += 1
-        if count > 0:
-            wp.atomic_max(work.longest, w, lane // _GROUP, count)
-    work.count[w, lane] = count
-
-
-@wp.kernel
-def _allot(work: _Work):
-    """Give each group of lanes rows for its reactions, or none once the rows run out."""
-    w, g = wp.tid()
-    work.base[w, g] = -1
-    count = work.longest[w, g]
-    if count == 0:
+    g, i = lane // _GROUP, lane % _GROUP
+    if bed.active[w] != 1 or bed.base[w, g] >= 0:
         return
-    size = work.rows.shape[0]
-    base = wp.atomic_add(work.total, 1, count)
-    fits = base + count <= size
-    if fits:
-        work.base[w, g] = base
-    for row in range(base, wp.min(base + count, size)):
-        work.rows[row] = wp.where(fits, w * _GROUPS + g, -1)
-
-
-@wp.kernel
-def _spread(bed: _Bed, work: _Work, blocks: int):
-    """Work out the reaction of every sample in soil, all at once."""
-    block, i = wp.tid()
-    for item in range(block, wp.min(work.total[1], work.rows.shape[0]), blocks):
-        owner = work.rows[item]
-        if owner < 0:
+    m = motion[w]
+    force = wp.spatial_vector()
+    sweep = wp.spatial_vector()
+    for row in range(bed.listed[w, g]):
+        if (wp.uint32(bed.found[w, g, row]) & _bit(i)) == wp.uint32(0):
             continue
-        w, g = owner // _GROUPS, owner % _GROUPS
-        lane, row = g * _GROUP + i, item - work.base[w, g]
-        if row >= work.count[w, lane]:
-            continue
-        k = work.sample[w, row, lane]
-        out = _react(bed, work.motion[w], w, k)
-        share = _Share()
-        share.force = out.force
-        share.relief = out.relief
-        share.sweep = out.sweep
-        work.share[item, i] = share
-        if out.moved != 0:
-            bed.moved[w] = 1
-        if out.stored != 0:
-            bed.next_stored[w] = 1
+        k = bed.rows[w, g, row][0] * _CHUNK + lane
+        out = _Reaction()
+        if m.size == 2:
+            out = _react_narrow(bed, m, w, k, _FORCE | _SOIL)
+        else:
+            out = _react_wide(bed, m, w, k, _FORCE | _SOIL)
+        force += out.force
+        if out.scraped != 0:
+            sweep += out.relief
+        sweep += out.sweep
+        _note(bed, w, out)
+    partial[w, lane] = force
+    bed.resistance[w, lane] = sweep
 
 
-@wp.kernel
-def _gather(bed: _Bed, work: _Work, partial: wp.array2d(dtype=wp.spatial_vector)):
-    """Sum each lane's reactions in the order the processor does. Work out any that had no row."""
-    w, lane = wp.tid()
-    if bed.active[w] != 1:
-        return
-    base = work.base[w, lane // _GROUP]
-    total = wp.spatial_vector()
-    resistance = wp.spatial_vector()
-    for row in range(work.count[w, lane]):
-        if base >= 0:
-            share = work.share[base + row, lane % _GROUP]
-            total += share.force
-            resistance += share.relief
-            resistance += share.sweep
-            continue
-        k = work.sample[w, row, lane]
-        out = _react(bed, work.motion[w], w, k)
-        total += out.force
-        resistance += out.relief
-        resistance += out.sweep
-        if out.moved != 0:
-            bed.moved[w] = 1
-        if out.stored != 0:
-            bed.next_stored[w] = 1
-    partial[w, lane] = total
-    bed.resistance[w, lane] = resistance
-
-
-@wp.kernel
-def _push(bed: _Bed, pose: wp.array2d(dtype=wp.transform)):
-    w, u, v = wp.tid()
-    if bed.moved[w] == 0:
-        return
+@wp.func
+def _push(bed: _Bed, pose: wp.array2d(dtype=wp.transform), w: int, u: int, v: int):
     flow = bed.flow[w, u, v]
     move = wp.vec2(float(flow[0]), float(flow[1])) / _FLUX
     bed.out[w, u, v] = 0
@@ -719,18 +921,19 @@ def _push(bed: _Bed, pose: wp.array2d(dtype=wp.transform)):
     bed.out[w, u, v] = sent
 
 
-@wp.kernel
+@wp.func
 def _commit(
-    bed: _Bed, pose: wp.array2d(dtype=wp.transform), bed_change: wp.array(dtype=wp.float64)
+    bed: _Bed,
+    pose: wp.array2d(dtype=wp.transform),
+    bed_change: wp.array(dtype=wp.float64),
+    w: int,
+    lane: int,
 ):
-    w, lane = wp.tid()
-    if bed.moved[w] == 0:
-        return
     pushed = wp.float64(0.0)
     side = bed.flow.shape[1]
     start = _start(pose[w, 1], bed.dx, bed.height.shape[1], side)
     rise = wp.float32(0.0)
-    for k in range(lane, side * side, bed.rise.shape[1]):
+    for k in range(lane, side * side, _CHUNK):
         u, v = k // side, k % side
         gain = wp.int32(bed.gain[w, u, v])
         loss = wp.int32(bed.out[w, u, v])
@@ -754,35 +957,56 @@ def _commit(
         bed.compaction[w, i, j] = c - released
         pushed += wp.float64(bed.height[w, i, j]) - wp.float64(h)
         pushed += wp.float64(bed.compaction[w, i, j]) - wp.float64(c)
-    bed.rise[w, lane] = bed.weight * bed.dx * bed.dx * rise
     if bed_change and pushed != wp.float64(0.0):
         wp.atomic_add(bed_change, w, pushed)
+    return bed.weight * bed.dx * bed.dx * rise
 
 
 @wp.kernel
-def _sum(
+def _yield(
     bed: _Bed,
+    pose: wp.array2d(dtype=wp.transform),
+    bed_change: wp.array(dtype=wp.float64),
     partial: wp.array2d(dtype=wp.spatial_vector),
     wrench: wp.array2d(dtype=wp.spatial_vector),
     velocity: wp.array2d(dtype=wp.spatial_vector),
 ):
-    w = wp.tid()
-    bed.has_stored[w] = bed.next_stored[w]
+    """Move the soil the bucket pushed and add up what it felt, lane after lane."""
+    w, lane = wp.tid()
+    lanes, side = wp.block_dim(), bed.flow.shape[1]
+    if lane == 0:
+        bed.has_stored[w] = bed.next_stored[w]
     if bed.active[w] != 1:
         return
-    total = wp.spatial_vector()
-    resistance = wp.spatial_vector()
-    rise = wp.float32(0.0)
     moved = bed.moved[w] != 0
-    for lane in range(partial.shape[1]):
-        total += partial[w, lane]
-        if moved:
-            resistance += bed.resistance[w, lane]
-            rise += bed.rise[w, lane]
+    parts = wp.tile_empty(shape=(13, _CHUNK), dtype=float, storage="shared")
+    sums = wp.tile_empty(shape=13, dtype=float, storage="shared")
     if moved:
+        for k in range(lane, side * side, lanes):
+            _push(bed, pose, w, k // side, k % side)
+        _wait()
+        for k in range(lane, _CHUNK, lanes):
+            _put(parts, 12 * _CHUNK + k, _commit(bed, pose, bed_change, w, k))
+            for axis in range(6):
+                _put(parts, (6 + axis) * _CHUNK + k, bed.resistance[w, k][axis])
+    for k in range(lane, _CHUNK, lanes):
+        for axis in range(6):
+            _put(parts, axis * _CHUNK + k, partial[w, k][axis])
+    _wait()
+    for part in range(lane, 13 if moved else 6, lanes):
+        value = wp.float32(0.0)
+        for k in range(_CHUNK):
+            value += parts[part, k]
+        _put(sums, part, value)
+    _wait()
+    if lane != 0:
+        return
+    total = wp.spatial_vector(sums[0], sums[1], sums[2], sums[3], sums[4], sums[5])
+    if moved:
+        resistance = wp.spatial_vector(sums[6], sums[7], sums[8], sums[9], sums[10], sums[11])
         volume = bed.dt * wp.dot(resistance, velocity[w, 1])
-        if rise > 0.0 and volume > 0.0:
-            total -= (rise / volume) * resistance
+        if sums[12] > 0.0 and volume > 0.0:
+            total -= (sums[12] / volume) * resistance
     wrench[w, 1] += total
 
 
@@ -806,21 +1030,22 @@ def _reset(
 
 
 class Shell:
-    def __init__(self, model, count, dx, dt, device, soil=SAND, parallel=None):
+    def __init__(self, model, count, dx, dt, device, soil=SAND):
         points, areas = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
         self.partial = wp.empty((count, _CHUNK), dtype=wp.spatial_vector, device=device)
         self.stored = wp.zeros((count, len(points)), dtype=float, device=device)
-        cuts = np.arange(0, len(points), _GROUP)
+        cuts = np.arange(0, len(points), _GROUP // _BOXES)
         low, high = np.minimum.reduceat(points, cuts), np.maximum.reduceat(points, cuts)
+        wide = np.arange(0, len(cuts), _BOXES)
         low[0], high[0] = np.minimum(low[0], 0.0), np.maximum(high[0], 0.0)
-        whole = np.arange(0, len(cuts), _GROUPS)
-        lo, hi = np.minimum.reduceat(low, whole), np.maximum.reduceat(high, whole)
-        self._boxes = [wp.array(a, dtype=wp.vec3, device=device) for a in (lo, hi)]
-        groups = 0.5 * (low + high), 0.5 * (high - low)
-        self._groups = [wp.array(a, dtype=wp.vec3, device=device) for a in groups]
-        self._lo, self._hi = wp.vec3(*lo.min(axis=0)), wp.vec3(*hi.max(axis=0))
+        pairs = (np.minimum.reduceat(low, wide), np.maximum.reduceat(high, wide)), (low, high)
+        self.groups, self._boxes = (
+            wp.array(np.stack((0.5 * (a + b), 0.5 * (b - a)), axis=1), dtype=_Box, device=device)
+            for a, b in pairs
+        )
+        self._lo, self._hi = wp.vec3(*low.min(axis=0)), wp.vec3(*high.max(axis=0))
         self.dt = dt
         self.change = None
         reach = np.linalg.norm(points, axis=1).max() + _RUNOUT + 0.25 * _WIDTH + _YIELD_DEPTH
@@ -828,6 +1053,7 @@ class Shell:
         shape = count, side, side
         self.bed = bed = _Bed()
         bed.dx, bed.dt = dx, dt
+        bed.reach = float(np.linalg.norm(points, axis=1).max())
         bed.points, bed.areas, bed.stored = self.points, self.areas, self.stored
         bed.stiffness = soil.stiffness
         bed.weight = soil.density * 9.81
@@ -841,7 +1067,6 @@ class Shell:
         bed.out = wp.zeros(shape, dtype=int, device=device)
         bed.gain = wp.zeros(shape, dtype=int, device=device)
         bed.resistance = wp.empty_like(self.partial)
-        bed.rise = wp.zeros(self.partial.shape, dtype=float, device=device)
         bed.upper = wp.empty(count, dtype=float, device=device)
         bed.active = wp.zeros(count, dtype=int, device=device)
         bed.busy = wp.ones(count, dtype=int, device=device)
@@ -850,60 +1075,51 @@ class Shell:
         bed.next_stored = wp.zeros(count, dtype=int, device=device)
         bed.cover = int(np.ceil(max(1.0, 2.0 * _YIELD_DEPTH / dx) / 2))
         bed.top = wp.zeros(shape, dtype=float, device=device)
-        bed.chunk_stored = wp.zeros((count, len(cuts)), dtype=int, device=device)
-        bed.near = wp.zeros((count, len(whole)), dtype=int, device=device)
-        self._work = None
-        if wp.get_device(device).is_cuda if parallel is None else parallel:
-            chunks = len(whole)
-            rows = min(count * _GROUPS * chunks, max(_POOL, _ROWS * count))
-            self._work = work = _Work()
-            work.motion = wp.empty(count, dtype=_Motion, device=device)
-            work.total = wp.zeros(2, dtype=int, device=device)
-            work.groups = wp.empty(count * _GROUPS * chunks, dtype=int, device=device)
-            work.hits = wp.zeros((count, -(-chunks // 32), _CHUNK), dtype=wp.uint32, device=device)
-            work.sample = wp.empty((count, chunks, _CHUNK), dtype=int, device=device)
-            work.count = wp.empty((count, _CHUNK), dtype=int, device=device)
-            work.longest = wp.empty((count, _GROUPS), dtype=int, device=device)
-            work.base = wp.empty((count, _GROUPS), dtype=int, device=device)
-            work.rows = wp.empty(rows, dtype=int, device=device)
-            work.share = wp.empty((rows, _GROUP), dtype=_Share, device=device)
-        else:
-            bed.chunks = wp.zeros((count, _GROUPS, len(whole)), dtype=int, device=device)
-            bed.chunk_count = wp.zeros((count, _GROUPS), dtype=int, device=device)
+        bed.wide = wp.zeros(shape, dtype=float, device=device)
+        chunks = math.ceil(len(points) / _CHUNK)
+        groups = math.ceil(len(points) / _GROUP)
+        bed.chunk_stored = wp.zeros((count, groups), dtype=int, device=device)
+        bed.rows = wp.empty((count, _GROUPS, chunks), dtype=wp.vec2i, device=device)
+        bed.found, bed.packed = (
+            wp.empty(bed.rows.shape, dtype=int, device=device) for _ in range(2)
+        )
+        bed.near = wp.empty(bed.rows.size, dtype=wp.vec3i, device=device)
+        bed.listed, bed.kept, bed.base = (
+            wp.zeros((count, _GROUPS), dtype=int, device=device) for _ in range(3)
+        )
+        bed.used = wp.zeros(3, dtype=int, device=device)
+        self._motion = wp.empty(count, dtype=_Motion, device=device)
+        cuda = wp.get_device(device).is_cuda
+        slots = min(count * groups, max(_POOL, _ROWS * count)) * _GROUP if cuda else 0
+        bed.hits = wp.empty(slots, dtype=wp.vec3i, device=device)
+        bed.kind = wp.empty(slots, dtype=int, device=device)
+        bed.force, bed.sweep, bed.scraped = (
+            wp.empty(slots, dtype=wp.spatial_vector, device=device) for _ in range(3)
+        )
+        self._lanes = _CHUNK if cuda else 1
+        self._passes = _NARROW if 2.0 * _YIELD_DEPTH <= dx else _WIDE
 
     def apply(self, height, compaction, pose, velocity, wrench):
-        device = self.partial.device
-        bed = self.bed
+        bed, motion, device = self.bed, self._motion, self.partial.device
         bed.height, bed.compaction = height, compaction
         count = self.partial.shape[0]
-        wp.launch(_prep_upper, count, [bed], device=device)
-        wp.launch(_upper, bed.flow.shape[:2], [bed, pose], device=device)
-        wp.launch(_classify, count, [bed, pose, self._lo, self._hi], device=device)
-        wp.launch(_tops, bed.top.shape, [bed, pose], device=device)
-        boxes = [*self._boxes, *self._groups]
-        wp.launch(_near, bed.near.shape, [bed, pose, velocity, *boxes], device=device)
-        if self._work is None:
-            wp.launch(_select, bed.chunk_count.shape, [bed], device=device)
-            wp.launch(_contact, count, [bed, pose, velocity, self.partial], device=device)
-        else:
-            self._parallel_contact(pose, velocity)
-        wp.launch(_push, bed.flow.shape, [bed, pose], device=device)
-        wp.launch(_commit, self.partial.shape, [bed, pose, self.change], device=device)
-        wp.launch(_sum, count, [bed, self.partial, wrench, velocity], device=device)
+        self._launch(_look, count, bed, pose, velocity, motion, self._lo, self._hi)
+        bed.used.zero_()
+        self._launch(_near, (count, _GROUPS), bed, motion, self.groups, self._boxes)
+        warps, lanes = (_SIFTS, _GROUP) if device.is_cuda else (1, 1)
+        inputs = [bed, motion, warps]
+        wp.launch_tiled(_sift, dim=warps, inputs=inputs, block_dim=lanes, device=device)
+        self._launch(_rank, (count, _GROUPS), bed)
+        if len(bed.hits):
+            for kernel in self._passes:
+                wp.launch(kernel, _TASKS, [bed, motion, _TASKS], device=device)
+            self._launch(_add, (count, _GROUPS), bed, self.partial)
+        wp.launch(_alone, self.partial.shape, [bed, motion, self.partial], device=device)
+        self._launch(_yield, count, bed, pose, self.change, self.partial, wrench, velocity)
 
-    def _parallel_contact(self, pose, velocity):
-        """The same sums as _contact, with every sample in soil worked out side by side."""
-        bed, work, device = self.bed, self._work, self.partial.device
-        work.total.zero_()
-        wp.launch(_aim, len(work.motion), [bed, pose, velocity, work], device=device)
-        wp.launch(_queue, bed.near.shape, [bed, work], device=device)
-        blocks = min(_BLOCKS, len(work.groups))
-        wp.launch(_screen, (blocks, _GROUP), [bed, work, blocks], device=device)
-        wp.launch(_rank, work.count.shape, [bed, work], device=device)
-        wp.launch(_allot, work.base.shape, [work], device=device)
-        blocks = min(_BLOCKS, len(work.rows))
-        wp.launch(_spread, (blocks, _GROUP), [bed, work, blocks], device=device)
-        wp.launch(_gather, work.count.shape, [bed, work, self.partial], device=device)
+    def _launch(self, kernel, dim, *inputs):
+        device = self.partial.device
+        wp.launch_tiled(kernel, dim=dim, inputs=inputs, block_dim=self._lanes, device=device)
 
     def reset(self, mask=None):
         bed = self.bed
@@ -921,7 +1137,5 @@ class Shell:
             args = [selected, self.stored, bed.has_stored, bed.chunk_stored]
             wp.launch(_reset, bed.chunk_stored.shape, args, device=device)
         scratch = [bed.flow, bed.depth, bed.relief, bed.out, bed.gain]
-        if self._work is not None:
-            scratch.append(self._work.hits)
         for array in scratch:
             array.zero_()
