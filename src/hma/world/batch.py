@@ -230,7 +230,6 @@ class Batch:
             _WARPS,
             replace,
             whole=True,
-            local=False,
             times=self._steps,
         )
 
