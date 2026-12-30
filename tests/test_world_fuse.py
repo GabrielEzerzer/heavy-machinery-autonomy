@@ -53,7 +53,8 @@ def test_only_the_recording_thread_is_joined():
     with ThreadPoolExecutor(1) as other, wp.ScopedDevice("cuda:0"), Fused(2):
         ours.fill_(1.0)
         other.submit(theirs.fill_, 2.0).result()
-        assert (theirs.numpy() == 2).all() and (ours.numpy() == 0).all()
+        assert (other.submit(theirs.numpy).result() == 2).all()
+        assert (other.submit(ours.numpy).result() == 0).all()
     assert (ours.numpy() == 1).all()
 
 
