@@ -3,7 +3,7 @@
     python flagged.py OUT DEVICE DX SOIL:INDEX ...
 
 These are the jobs and movement challenges of `hma.world.qualify --profile campaign`. Each leaves
-its result in OUT-SOIL-INDEX-DX.json and its inputs in the npz of the same name.
+its result in OUT-SOIL-INDEX-DX.json and its commands and 32 Hz states in the npz of the same name.
 """
 
 import json
@@ -25,7 +25,7 @@ for name in names:
     path = f"{out}-{soil}-{index}-{float(dx) * 1000:.0f}"
     try:
         actions = np.stack([job.commands(challenge=True)], axis=1)
-        result = run(env, [job], actions)["results"][0]
+        result = run(env, [job], actions, record=True)["results"][0]
         env.save_inputs(path + ".npz")
     finally:
         env.close()
