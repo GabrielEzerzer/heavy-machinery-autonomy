@@ -97,13 +97,6 @@ class Memory:
             return
         run.withdraw(column, round(reach / CELL), self._n, *state)
 
-    def _settle(self, parts):
-        """Median offset between ground that has not changed and its first settled height."""
-        gap = np.empty(len(parts))
-        found = _kernels().settle(parts, self._cells, self._held, self.lift_m, ANCHOR_GATE_M, gap)
-        if found >= ANCHOR_COLUMNS:
-            self.lift_m = float(np.median(gap[:found]))
-
     def fuse(self, exposure):
         """Add one exposure and drop surfaces that several rays in a row passed through."""
         run, depth, pose = _kernels(), exposure.depth, exposure.pose
@@ -126,7 +119,9 @@ class Memory:
         )  # fmt: skip
         found = run.surfaces(column, *values, GAP, head, after, touched, work, parts)
         parts = parts[:found]
-        self._settle(parts)
+        self.lift_m = run.settle(
+            parts, self._cells, self._held, self.lift_m, ANCHOR_GATE_M, ANCHOR_COLUMNS, work[0]
+        )
         rules = *GATE_M, DRIFT_M2_S, CONFIRM, ANCHOR_SIGHTINGS
         run.merge(
             parts, self.lift_m, SPREAD_M**2, exposure.time_s, rules,
@@ -181,7 +176,8 @@ class Memory:
         return int((held.sum(axis=1) > 1).sum())
 
     def _view(self, column, shape):
-        state, view = np.empty(len(column), np.int64), np.empty((4, len(column)))
+        size = int(np.prod(shape))
+        state, view = np.empty(size, np.int64), np.empty((4, size))
         _kernels().view(column, self._cells, self._held, CONFIRM, state, *view)
         height, variance, sigma, seen_s = view.reshape(4, *shape)
         return {
@@ -203,7 +199,7 @@ class Memory:
 
         A disturbed column keeps its last height for reference and is no measurement of now.
         """
-        return self._view(np.arange(len(self._z)), (self._n, self._n))
+        return self._view(np.empty(0, np.int64), (self._n, self._n))
 
 
 def change(before, after):

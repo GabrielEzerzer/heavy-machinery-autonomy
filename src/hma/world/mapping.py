@@ -11,7 +11,7 @@ from numba import njit, types
 from numba.extending import intrinsic
 
 SLACK = 1e-9
-TILE, LONG = 8, 32
+TILE, SHORT, BINS = 8, 8, 512
 SURFACE = np.dtype(
     [
         ("z", "f8"),
@@ -229,11 +229,8 @@ def _pairwise(a, low, high):
 
 @njit(cache=True)
 def _mean(a, low, high):
-    """The mean of a run, bit for bit np.add.reduceat over its length."""
-    total = a[low]
-    if high - low > 1:
-        total += _pairwise(a, low + 1, high)
-    return total / (high - low)
+    """The mean of a longer run, bit for bit np.add.reduceat over its length."""
+    return (a[low] + _pairwise(a, low + 1, high)) / (high - low)
 
 
 @njit(cache=True)
@@ -253,27 +250,39 @@ def surfaces(column, z, noise, bias, gap, head, after, touched, run, parts):
             head[c] = i
     found = 0
     heights, noises, biases = run[0], run[1], run[2]
+    height, who = np.empty(SHORT), np.empty(SHORT, np.int32)
     for k in range(held):
         c = touched[k]
         i = head[c]
         head[c] = -1
-        if after[i] < 0:
-            part = parts[found]
+        j = after[i]
+        part = parts[found]
+        if j < 0:
             part.column, part.z, part.noise, part.bias = c, z[i], noise[i], bias[i]
             found += 1
             continue
+        if after[j] < 0 and abs(z[i] - z[j]) <= gap:
+            part.column, part.z = c, (z[i] + z[j]) / 2
+            part.noise, part.bias = (noise[i] + noise[j]) / 2, (bias[i] + bias[j]) / 2
+            found += 1
+            continue
         count = 0
-        while i >= 0:
-            height, at = z[i], count
-            if count < LONG:
-                while at > 0 and heights[at - 1] > height:
-                    heights[at], noises[at] = heights[at - 1], noises[at - 1]
-                    biases[at] = biases[at - 1]
-                    at -= 1
-            heights[at], noises[at], biases[at] = height, noise[i], bias[i]
+        while i >= 0 and count < SHORT:
+            height[count], who[count] = z[i], i
             count += 1
             i = after[i]
-        if count > LONG:
+        for a in range(count):
+            at, own = 0, height[a]
+            for b in range(a):
+                at += height[b] <= own
+            for b in range(a + 1, count):
+                at += height[b] < own
+            heights[at], noises[at], biases[at] = own, noise[who[a]], bias[who[a]]
+        if i >= 0:
+            while i >= 0:
+                heights[count], noises[count], biases[count] = z[i], noise[i], bias[i]
+                count += 1
+                i = after[i]
             order = np.argsort(heights[:count], kind="mergesort")
             for a in range(3):
                 run[a, :count] = run[a, :count][order]
@@ -283,18 +292,32 @@ def surfaces(column, z, noise, bias, gap, head, after, touched, run, parts):
             while stop < count and heights[stop] - heights[stop - 1] <= gap:
                 stop += 1
             part = parts[found]
-            part.column = c
-            part.z = _mean(heights, start, stop)
-            part.noise = _mean(noises, start, stop)
-            part.bias = _mean(biases, start, stop)
+            part.column, size = c, stop - start
+            if size > TILE:
+                part.z = _mean(heights, start, stop)
+                part.noise = _mean(noises, start, stop)
+                part.bias = _mean(biases, start, stop)
+            else:
+                rest = rough = off = -0.0
+                for a in range(start + 1, stop):
+                    rest += heights[a]
+                    rough += noises[a]
+                    off += biases[a]
+                part.z = (heights[start] + rest) / size
+                part.noise = (noises[start] + rough) / size
+                part.bias = (biases[start] + off) / size
             found += 1
             start = stop
     return found
 
 
-@njit(cache=True)
-def settle(parts, state, held, lift, gate, out):
-    """Offsets between settled ground and this view of it, where they are close to the last one."""
+@njit(cache=True, error_model="numpy")
+def settle(parts, state, held, lift, gate, enough, out):
+    """Median offset between settled ground and this view of it, near the last one.
+
+    Give the last one back when fewer than enough places agree. The offsets are counted into bins
+    so that only those next to the median need sorting.
+    """
     found = 0
     for i in range(len(parts)):
         c, height = parts[i].column, parts[i].z
@@ -305,10 +328,29 @@ def settle(parts, state, held, lift, gate, out):
             if off <= gate and off < best:
                 best, chosen = off, offset
             k += 1
-        if best < np.inf:
-            out[found] = chosen
-            found += 1
-    return found
+        out[found] = chosen
+        found += best < np.inf
+    if found < enough:
+        return lift
+    low, scale = lift - gate, BINS / (2 * gate)
+    share = np.zeros(BINS, np.int64)
+    for i in range(found):
+        share[min(max(int((out[i] - low) * scale), 0), BINS - 1)] += 1
+    below, a = 0, 0
+    while below + share[a] <= (found - 1) // 2:
+        below += share[a]
+        a += 1
+    b, upto = a, below + share[a]
+    while upto <= found // 2:
+        b += 1
+        upto += share[b]
+    kept = 0
+    for i in range(found):
+        if a <= min(max(int((out[i] - low) * scale), 0), BINS - 1) <= b:
+            out[kept] = out[i]
+            kept += 1
+    near = np.sort(out[:kept])
+    return (near[(found - 1) // 2 - below] + near[found // 2 - below]) / 2
 
 
 @njit(cache=True, error_model="numpy")
@@ -499,15 +541,22 @@ def _top(c, state, held, confirm):
 
 @njit(cache=True)
 def view(column, state, held, confirm, trust, height, variance, sigma, seen_s):
-    """Trust, height, variance, sigma and last sighting of each column. NaN where unknown."""
-    for i in range(len(column)):
-        trust[i], k = _top(column[i], state, held, confirm)
+    """Trust, height, variance, sigma and last sighting of each column. NaN where unknown.
+
+    No columns stand for all of them in order.
+    """
+    for out in (height, variance, sigma, seen_s):
+        out[:] = np.nan
+    trust[:] = 0
+    for i in range(len(trust)):
+        c = column[i] if len(column) else i
+        if not held[c]:
+            continue
+        trust[i], k = _top(c, state, held, confirm)
         if trust[i]:
-            cell = state[k, column[i]]
+            cell = state[k, c]
             height[i], variance[i], seen_s[i] = cell.z, cell.var, cell.time
             sigma[i] = math.sqrt(cell.var + cell.bias)
-        else:
-            height[i] = variance[i] = sigma[i] = seen_s[i] = np.nan
 
 
 @njit(cache=True, error_model="numpy")
