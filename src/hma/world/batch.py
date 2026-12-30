@@ -24,7 +24,7 @@ _NO_CONTACT = (
     "_efc_contact_update",
     "_update_gradient_JTCJ_dense",
 )
-_APART = "_patch", "_cut", "_queue", "_screen", "_rank", "_allot", "_spread", "_gather"
+_APART = "_patch", "_overlap", "_relax_cuda"
 
 
 @wp.struct
@@ -115,7 +115,8 @@ class Batch:
             self._clearance = Clearance(model).cuda()
             self.m = mjw.put_model(model)
             self.m.opt.deterministic = mjw.DeterminismType.CONTACTS | mjw.DeterminismType.CONSTRAINT
-            self.d = mjw.make_data(model, nworld=count, nconmax=128, njmax=400)
+            rows = model.neq + model.nv + model.njnt
+            self.d = mjw.make_data(model, nworld=count, nconmax=128, njmax=rows)
             self._cursor = wp.empty(count, dtype=int)
             self._before = wp.empty_like(self.d.qpos)
             self._acc = wp.zeros_like(self.d.qvel)
@@ -273,6 +274,7 @@ class Batch:
             )
             if self.monitor is not None:
                 self.monitor.observe()
+        self._memory = joined.memory
         return capture.graph
 
     def _gather(self):

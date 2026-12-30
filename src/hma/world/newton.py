@@ -84,10 +84,10 @@ _SUMS = """
     auto add = [](wp::vec2 a, wp::vec2 b) { return wp::vec2(a[0] + b[0], a[1] + b[1]); };
     if (lane < N) {
         wp::vec2 sums = wp::warp_reduce(wp::vec2(x * x, g * x), add, (1u << N) - 1u);
-        search.data[w * N + lane] = x * -1.0f;
+        search.data[w * (search.strides[0] / sizeof(float)) + lane] = x * -1.0f;
         if (lane == 0) {
-            dot.data[w] = sums[0];
-            decrement.data[w] = sums[1];
+            *wp::address(dot, w) = sums[0];
+            *wp::address(decrement, w) = sums[1];
         }
     }
 """
@@ -101,7 +101,7 @@ def factor(n):
         + """
     const int first = 0;
     const float* kept = nullptr;
-    float* out = L.data + w * N * N;
+    float* out = L.data + w * (L.strides[0] / sizeof(float));
 """
         + _ELIMINATE
         + """
@@ -132,7 +132,7 @@ def solve(n):
     """Solve with the kept factor of the inertia matrix."""
     body = (
         """
-    const float* kept = L.data + w * N * N;
+    const float* kept = L.data + w * (L.strides[0] / sizeof(float));
     if (lane < N) {
         WP_PRAGMA_UNROLL
         for (int k = 0; k < N; ++k) if (k <= lane) U[k][lane] = kept[k * N + lane];
@@ -140,7 +140,7 @@ def solve(n):
     }
     __shared__ float R[N], Q[N];
     if (lane < N) {
-        R[lane] = b.data[w * N + lane];
+        R[lane] = b.data[w * (b.strides[0] / sizeof(float)) + lane];
         Q[lane] = 1.0f / kept[lane * N + lane];
     }
     __syncwarp();
@@ -156,7 +156,7 @@ def solve(n):
 """
         + _BACK
         + """
-    if (lane < N) out.data[w * N + lane] = x;
+    if (lane < N) out.data[w * (out.strides[0] / sizeof(float)) + lane] = x;
 """
     )
 
@@ -180,12 +180,12 @@ def damped(n):
         _dense("M")
         + """
     __shared__ int F[N];
-    const float* kept = L.data + w * N * N;
+    const float* kept = L.data + w * (L.strides[0] / sizeof(float));
     int place = lane < N ? elements.data[lane * N + lane] : 0;
-    if (lane < N) F[lane] = sparse[place] != before.data[w * before.shape[1] + place] ? lane : N;
+    if (lane < N) F[lane] = sparse[place] != before.data[w * (before.strides[0] / sizeof(float)) + place] ? lane : N;
     if (lane == N) {
         WP_PRAGMA_UNROLL
-        for (int k = 0; k < N; ++k) v[k] = b.data[w * N + k];
+        for (int k = 0; k < N; ++k) v[k] = b.data[w * (b.strides[0] / sizeof(float)) + k];
     }
     __syncwarp();
     int first = N;
@@ -196,7 +196,7 @@ def damped(n):
         + _KEEP
         + _BACK
         + """
-    if (lane < N) out.data[w * N + lane] = x;
+    if (lane < N) out.data[w * (out.strides[0] / sizeof(float)) + lane] = x;
 """
     )
 
@@ -238,10 +238,10 @@ def descend(n, quadratic, after):
         _dense("M")
         + """
     __shared__ int F[N];
-    const float* kept = L.data + w * N * N;
+    const float* kept = L.data + w * (L.strides[0] / sizeof(float));
     const float* rows = J.data + w * (J.strides[0] / sizeof(float));
     const int wide = J.strides[1] / sizeof(float);
-    const int stride = D.shape[1];
+    
     float g = 0.0f;
     if (lane < N) {
         g = gradient.data[w * (gradient.strides[0] / sizeof(float)) + lane];
@@ -251,9 +251,9 @@ def descend(n, quadratic, after):
         bool touched = false;
         for (int r = 0; r < count; ++r) {
             float mine = rows[r * wide + lane];
-            if (mine == 0.0f || state.data[w * stride + r] != QUADRATIC) continue;
+            if (mine == 0.0f || *wp::address(state, w, r) != QUADRATIC) continue;
             touched = true;
-            float d = D.data[w * stride + r];
+            float d = *wp::address(D, w, r);
             WP_PRAGMA_UNROLL
             for (int j = 0; j < N; ++j) sum[j] = fmaf(rows[r * wide + j] * d, mine, sum[j]);
         }
