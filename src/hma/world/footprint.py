@@ -3,6 +3,7 @@ Weight stretch by the square root of coverage so a growing patch cannot create s
 """
 
 import math
+from typing import Any
 
 import numpy as np
 import warp as wp
@@ -18,13 +19,21 @@ _DEPTH = 2.0
 _DAMPING = 1.8e5
 _SHEAR_DAMPING = 7.0e4
 _WIDTH = 8
-_LANES = 128
+_LANES = 256
+_HELD = 512
+_HELD_COUNT = 8 * _HELD
+_BITS = 1 << _WIDTH
 _MARGIN = 1.0e-3
 _Strip = wp.types.vector(length=_WIDTH, dtype=float)
 _Cell = wp.types.vector(length=8, dtype=float)
 _Flags = wp.types.vector(length=_WIDTH, dtype=wp.int8)
-_Block = wp.types.matrix(shape=(_WIDTH, 8), dtype=float)
+_Words = wp.types.vector(length=8, dtype=int)
 _Side = wp.types.vector(length=7, dtype=float)
+
+
+@wp.func_native("tile.data(i) = value;")
+def _put(tile: Any, i: int, value: Any):
+    """Write to block memory without the barrier that comes with an assignment in Warp."""
 
 
 @wp.func
@@ -74,6 +83,10 @@ class _Frame:
     omega: wp.vec3
     linear: wp.vec3
     belt: wp.vec2
+    by_x: wp.vec4
+    by_y: wp.vec4
+    by_z: wp.vec4
+    rest: wp.vec4
 
 
 @wp.func
@@ -91,21 +104,48 @@ def _locate(pose: wp.transform, velocity: wp.spatial_vector, dx: float, n: int, 
     f.horizontal = wp.normalize(up[2] * f.forward - f.forward[2] * up)
     f.omega = wp.spatial_top(velocity)
     f.linear = wp.spatial_bottom(velocity)
+    n0, f0, l0, h0 = f.normal, f.forward, f.lateral, f.horizontal
+    f.by_x = wp.vec4(n0[0], f0[0], l0[0], h0[0])
+    f.by_y = wp.vec4(n0[1], f0[1], l0[1], h0[1])
+    f.by_z = wp.vec4(n0[2], f0[2], l0[2], h0[2])
+    f.rest = wp.vec4(0.0, 0.0, 0.0, -0.5 * TRACK_HEIGHT * wp.dot(h0, n0))
     for axis in range(2):
         f.corner[axis] = int(wp.floor(f.centre[axis] / dx + 0.5 * float(n))) - span // 2
     return f
 
 
 @wp.func
-def _near(f: _Frame, r: wp.vec3, dx: float):
-    """Whether a track may press on a column, with a margin for rounding."""
+def _near(flip: float, r: wp.vec4, dx: float):
+    """Whether a track may press on a column, with a margin for rounding.
+
+    The column is measured along the normal, forward, lateral and level axes of the tracks.
+    """
     mid = 0.5 * TRACK_HEIGHT
     reach = TUMBLER + mid + _MARGIN
-    ahead = wp.dot(f.horizontal, r - mid * f.normal)
-    off = wp.abs(wp.abs(wp.dot(f.lateral, r)) - 0.5 * GAUGE)
-    deep = mid - (mid - wp.dot(f.normal, r)) * f.flip
-    far = wp.abs(wp.dot(f.forward, r)) >= reach and wp.abs(ahead) >= reach
+    off = wp.abs(wp.abs(r[2]) - 0.5 * GAUGE)
+    deep = mid - (mid - r[0]) * flip
+    far = wp.abs(r[1]) >= reach and wp.abs(r[3]) >= reach
     return not (far or off >= 0.5 * (SHOE_WIDTH + dx) + _MARGIN or deep <= -_MARGIN)
+
+
+@wp.func
+def _hold(held: Any, cells: wp.array2d(dtype=_Cell), w: int, item: int, cell: _Cell):
+    """Leave what a column bears where the block can read it. The first ones stay on the chip."""
+    if item >= _HELD:
+        cells[w, item] = cell
+        return
+    for i in range(8):
+        _put(held, 8 * item + i, cell[i])
+
+
+@wp.func
+def _held(held: Any, cells: wp.array2d(dtype=_Cell), w: int, item: int):
+    if item >= _HELD:
+        return cells[w, item]
+    cell = _Cell()
+    for i in range(8):
+        cell[i] = held[8 * item + i]
+    return cell
 
 
 @wp.func
@@ -215,10 +255,10 @@ def _support(
     v: wp.array2d(dtype=float),
     history: wp.array3d(dtype=wp.vec4),
     used: wp.array3d(dtype=wp.int8),
-    near: wp.array3d(dtype=wp.uint8),
+    near: wp.array3d(dtype=int),
     todo: wp.array2d(dtype=int),
     count: wp.array(dtype=int),
-    cells: wp.array3d(dtype=_Cell),
+    cells: wp.array2d(dtype=_Cell),
     bed_change: wp.array(dtype=wp.float64),
     loads: wp.array2d(dtype=float),
     forces: wp.array2d(dtype=float),
@@ -226,6 +266,7 @@ def _support(
     """Share a site's columns between lanes. Sums run along each row and then over the rows."""
     w, lane = wp.tid()
     lanes = wp.block_dim()
+    held = wp.tile_empty(shape=_HELD_COUNT, dtype=float, storage="shared")
     n, span, strips = bed.height.shape[1], used.shape[1], near.shape[2]
     f = _locate(pose[w, 0], velocity[w, 0], bed.dx, n, span)
     belt = wp.vec2()
@@ -238,37 +279,40 @@ def _support(
     wait_block()
     for k in range(lane, span * strips, lanes):
         row, strip = k // strips, k % strips
-        ix = f.corner[0] + row
-        a = (ix % span + span) % span
+        ix, first = f.corner[0] + row, f.corner[1] + strip * _WIDTH
+        a, around = (ix % span + span) % span, (first % span + span) % span
         x = (float(ix) + 0.5 - 0.5 * float(n)) * bed.dx - f.centre[0]
         heights = _Strip()
         worn = _Flags()
         for j in range(_WIDTH):
-            iy = f.corner[1] + strip * _WIDTH + j
-            heights[j] = bed.height[w, wp.clamp(ix, 0, n - 1), wp.clamp(iy, 0, n - 1)]
-            worn[j] = used[w, a, (iy % span + span) % span]
+            b = wp.where(around + j < span, around + j, around + j - span)
+            heights[j] = bed.height[w, wp.clamp(ix, 0, n - 1), wp.clamp(first + j, 0, n - 1)]
+            worn[j] = used[w, a, b]
         solid = ix >= 0 and ix < n and f.vertical[2] > 1.0e-8
+        level = f.rest + x * f.by_x
         bits = wp.int32(0)
         found = wp.int32(0)
         for j in range(_WIDTH):
-            iy = f.corner[1] + strip * _WIDTH + j
+            iy = first + j
             y = (float(iy) + 0.5 - 0.5 * float(n)) * bed.dx - f.centre[1]
             inside = solid and iy >= 0 and iy < n and strip * _WIDTH + j < span
             pressed = inside and not heights[j] <= -_DEPTH
-            if pressed and _near(f, wp.vec3(x, y, heights[j] - f.centre[2]), bed.dx):
+            r = level + y * f.by_y + (heights[j] - f.centre[2]) * f.by_z
+            if pressed and _near(f.flip, r, bed.dx):
                 bits |= 1 << j
                 found += 1
             elif worn[j] != wp.int8(0) and strip * _WIDTH + j < span:
-                b = (iy % span + span) % span
+                b = wp.where(around + j < span, around + j, around + j - span)
                 used[w, a, b] = wp.int8(0)
                 history[w, a, b] = wp.vec4()
-        near[w, row, strip] = wp.uint8(bits)
+        free = wp.int32(0)
         if found > 0:
             free = wp.atomic_add(count, w, found)
-            for j in range(_WIDTH):
-                if bits & (1 << j):
-                    todo[w, free] = k * _WIDTH + j
-                    free += 1
+        near[w, row, strip] = free * _BITS + bits
+        for j in range(_WIDTH):
+            if bits & (1 << j):
+                todo[w, free] = k * _WIDTH + j
+                free += 1
     wait_block()
     for item in range(lane, count[w], lanes):
         k = todo[w, item]
@@ -276,31 +320,29 @@ def _support(
         ix, iy = f.corner[0] + row, f.corner[1] + col
         cell = wp.vec2i((ix % span + span) % span, (iy % span + span) % span)
         used[w, cell[0], cell[1]] = wp.int8(1)
-        cells[w, row, col] = _press(bed, f, w, ix, iy, cell, history, bed_change)
+        _hold(held, cells, w, item, _press(bed, f, w, ix, iy, cell, history, bed_change))
     wait_block()
-    for row in range(lane, span, lanes):
-        left, right = _Side(), _Side()
-        for strip in range(strips):
-            bits = int(near[w, row, strip])
-            if bits == 0:
-                continue
-            block = _Block()
-            for j in range(_WIDTH):
-                block[j] = cells[w, row, strip * _WIDTH + j]
-            for j in range(_WIDTH):
-                area = block[j, 6]
-                if (bits & (1 << j)) == 0 or area == 0.0:
-                    continue
-                first = area > 0.0
-                for i in range(6):
-                    left[i] += wp.where(first, block[j, i], 0.0)
-                    right[i] += wp.where(first, 0.0, block[j, i])
-                pull = fused(wp.abs(area), block[j, 7], wp.where(first, left[6], right[6]))
-                left[6] = wp.where(first, pull, left[6])
-                right[6] = wp.where(first, right[6], pull)
+    for k in range(lane, 2 * span, lanes):
+        row, side = k // 2, k % 2
+        carried = _Side()
+        for ahead in range(0, strips, 8):
+            words = _Words()
+            for j in range(8):
+                words[j] = near[w, row, wp.min(ahead + j, strips - 1)]
+            for strip in range(ahead, wp.min(ahead + 8, strips)):
+                word = words[strip - ahead]
+                item = word // _BITS
+                for j in range(_WIDTH):
+                    if word & (1 << j):
+                        load = _held(held, cells, w, item)
+                        item += 1
+                        area = load[6]
+                        if area != 0.0 and (area > 0.0) == (side == 0):
+                            for i in range(6):
+                                carried[i] += load[i]
+                            carried[6] = fused(wp.abs(area), load[7], carried[6])
         for i in range(7):
-            keep_float(14 * row + i, left[i])
-            keep_float(14 * row + 7 + i, right[i])
+            keep_float(7 * k + i, carried[i])
     wait_block()
     for k in range(lane, 14, lanes):
         total = wp.float32(0.0)
@@ -344,8 +386,8 @@ class Footprint:
         self.history = wp.zeros((count, span, span), dtype=wp.vec4, device=device)
         self.used = wp.ones((count, span, span), dtype=wp.int8, device=device)
         strips = math.ceil(span / _WIDTH)
-        self.near = wp.empty((count, span, strips), dtype=wp.uint8, device=device)
-        self.cells = wp.empty((count, span, strips * _WIDTH), dtype=_Cell, device=device)
+        self.near = wp.empty((count, span, strips), dtype=int, device=device)
+        self.cells = wp.empty((count, span * span), dtype=_Cell, device=device)
         self.todo = wp.empty((count, span * span), dtype=int, device=device)
         self.listed = wp.empty(count, dtype=int, device=device)
         self.loads = wp.empty((count, 2), dtype=float, device=device)
