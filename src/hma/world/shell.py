@@ -40,6 +40,7 @@ class _Bed:
     points: wp.array(dtype=wp.vec3)
     areas: wp.array(dtype=wp.vec3)
     spans: wp.array(dtype=_Span)
+    corners: wp.array2d(dtype=wp.vec3)
     stored: wp.array2d(dtype=float)
     stiffness: float
     weight: float
@@ -80,16 +81,6 @@ class _Reaction:
     sweep: wp.spatial_vector
     moved: int
     stored: int
-
-
-@wp.struct
-class _Shove:
-    """What a panel does to each cell of its patch."""
-
-    relief: wp.bool
-    sweeps: wp.bool
-    rate: float
-    flux: wp.vec3
 
 
 @wp.func
@@ -146,7 +137,7 @@ def _samples(model, spacing):
 
 
 def _panels(points, areas, size):
-    """Merge samples into panels that keep their area, centre and spread about it."""
+    """Merge samples into panels that keep their area, centre, spread about it and four corners."""
     normal = areas / np.linalg.norm(areas, axis=1)[:, None]
     tooth = points[:, 2] >= BUCKET_LENGTH - _TOOTH
     outer = (areas * (points - np.array(PAYLOAD_CENTRE))).sum(axis=1) > 0
@@ -172,7 +163,17 @@ def _panels(points, areas, size):
     square = (total(square * weight[:, None]) / whole).reshape(-1, 3, 3)
     values, axes = np.linalg.eigh(square)
     spans = np.sqrt(3 * values[:, 1:].clip(0))[:, :, None] * axes[:, :, 1:].transpose(0, 2, 1)
-    return centre, total(areas), spans
+    facing = total(areas) / whole
+    along = np.eye(3)[(np.abs(facing).argmax(axis=1) + 1) % 3]
+    along -= (along * facing).sum(axis=1)[:, None] * facing
+    along /= np.linalg.norm(along, axis=1)[:, None]
+    axes = np.stack([along, np.cross(facing, along)], axis=1)
+    out = (axes[which] * apart[:, None]).sum(axis=2)
+    corners = np.empty((count, 4, 3))
+    for k in range(4):
+        order = np.lexsort(((out * (2 * k % 4 - 1, k // 2 * 2 - 1)).sum(axis=1).round(9), which))
+        corners[:, k] = points[order[np.bincount(which).cumsum() - 1]]
+    return centre, total(areas), spans, corners
 
 
 @wp.func_native("WP_TILE_SYNC();")
@@ -297,29 +298,72 @@ def _touches(bed: _Bed, m: _Motion, w: int, k: int):
 
 
 @wp.func
-def _shove(bed: _Bed, w: int, u: int, v: int, weight: float, middle: float, e: float, p: _Shove):
-    """Move soil in one cell of a panel's patch, whose surface is so far above its centre."""
-    contact = middle + e
-    if p.relief and contact > _YIELD_DEPTH:
-        exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
-        fraction = wp.min(1.0, p.rate * exposure)
-        amount = fraction * (contact - _YIELD_DEPTH)
-        if amount > bed.relief[w, u, v]:
-            _raise(bed.relief, w, u, v, amount)
-    if p.sweeps:
-        moved = p.flux * (weight * _wet(middle, e))
-        cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
-        if cell[0] != wp.int64(0) or cell[1] != wp.int64(0):
-            wp.atomic_add(bed.flow, w, u, v, cell)
-        if contact > bed.depth[w, u, v]:
-            _raise(bed.depth, w, u, v, contact)
+def _heading(m: _Motion, point: wp.vec3, z: float, horizontal: wp.vec3):
+    """The part of a point's motion that pushes soil ahead or aside."""
+    drawing = wp.dot(horizontal, m.forward) * wp.dot(m.mouth, m.forward) > 0.0
+    tooth = point[2] >= BUCKET_LENGTH - _TOOTH
+    if tooth or (drawing and z >= m.lip[2] + point[1] * m.span[2]):
+        return wp.dot(horizontal, m.across) * m.across
+    return horizontal
+
+
+@wp.func
+def _yield(bed: _Bed, m: _Motion, w: int, point: wp.vec3):
+    """Lower the soil a point of steel stands too deep in and return the way it scrapes."""
+    r = m.turn @ point
+    speed = wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r)
+    at = _place(bed, m, r, speed)
+    if _off(bed, at):
+        return wp.vec3()
+    n, width, size = bed.height.shape[1], m.width, m.size
+    x = wp.clamp(at[0], 0.0, float(n - 1))
+    y = wp.clamp(at[1], 0.0, float(n - 1))
+    floor = wp.max(-_DEPTH, at[2])
+    left = int(wp.floor(x - 0.5 * (width - 1.0)))
+    back = int(wp.floor(y - 0.5 * (width - 1.0)))
+    low = bed.height[w, int(x + 0.5), int(y + 0.5)]
+    if low <= -_DEPTH:
+        return wp.vec3()
+    under = wp.vec3()
+    for c in range(size * size):
+        row, col = left + c % size, back + c // size
+        weight = _cover(row, x, width) * _cover(col, y, width)
+        if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
+            low = wp.min(low, bed.height[w, row, col])
+            contact = bed.height[w, row, col] - floor
+            if contact > 0.0:
+                under += weight * wp.vec3(contact, wp.max(0.0, contact - _YIELD_DEPTH), 1.0)
+    under = under / (width * width)
+    if under[0] <= _YIELD_DEPTH:
+        return wp.vec3()
+    behind = m.lip - wp.transform_get_translation(m.bucket) - r
+    scrape = wp.vec3(speed[0], speed[1], 0.0)
+    wall = wp.dot(behind, m.forward) * wp.sign(wp.dot(m.mouth, m.forward)) > _TOOTH
+    if not wall or low > floor + _YIELD_DEPTH:
+        scrape = _heading(m, point, at[2], scrape)
+    pace = wp.length(scrape)
+    if pace == 0.0:
+        return wp.vec3()
+    rate = wp.min(4.0 * bed.dt * pace / (width * bed.dx), (under[0] - _YIELD_DEPTH) / under[1])
+    for c in range(size * size):
+        row, col = left + c % size, back + c // size
+        weight = _cover(row, x, width) * _cover(col, y, width)
+        if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
+            contact = bed.height[w, row, col] - floor
+            u, v = row - m.start[0], col - m.start[1]
+            if contact > _YIELD_DEPTH:
+                exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
+                amount = wp.min(1.0, rate * exposure) * (contact - _YIELD_DEPTH)
+                if amount > bed.relief[w, u, v]:
+                    _raise(bed.relief, w, u, v, amount)
+    return (under[2] / wp.max(0.01, pace)) * scrape
 
 
 @wp.func
 def _react(bed: _Bed, m: _Motion, w: int, k: int):
     """What a panel feels and does to the soil."""
     out = _Reaction()
-    bucket, twist, start = m.bucket, m.twist, m.start
+    bucket, twist = m.bucket, m.twist
     width, size = m.width, m.size
     origin = wp.transform_get_translation(bucket)
     n = bed.height.shape[1]
@@ -342,27 +386,18 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     horizontal = wp.vec3(speed[0], speed[1], 0.0)
     tooth = bed.points[k][2] >= BUCKET_LENGTH - _TOOTH
     drawing = wp.dot(horizontal, m.forward) * wp.dot(m.mouth, m.forward) > 0.0
-    push = horizontal
-    if tooth or (drawing and at[2] >= m.lip[2] + bed.points[k][1] * m.span[2]):
-        push = wp.dot(horizontal, m.across) * m.across
+    push = _heading(m, bed.points[k], at[2], horizontal)
     sliding = push if tooth and drawing else horizontal
     drag_limit = _DAMPING * wp.length(sliding)
     patch = wp.vec3()
-    under = wp.vec2()
-    low = bed.height[w, int(x + 0.5), int(y + 0.5)]
-    if low <= -_DEPTH:
+    if bed.height[w, int(x + 0.5), int(y + 0.5)] <= -_DEPTH:
         return out
     for c in range(size * size):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
         if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            z = bed.height[w, row, col]
-            low = wp.min(low, z)
-            patch += weight * _patch(z, floor, e, bed.stiffness, drag_limit)
-            lowest = wp.max(0.0, z - floor + e)
-            under += weight * wp.vec2(lowest, wp.max(0.0, lowest - _YIELD_DEPTH))
+            patch += weight * _patch(bed.height[w, row, col], floor, e, bed.stiffness, drag_limit)
     patch = patch / (width * width)
-    under = under / (width * width)
     if patch[1] <= 0.0:
         return out
     depth = patch[0] / patch[1]
@@ -370,34 +405,30 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     area = steel * patch[1]
     sweep = wp.dot(area, push)
     outer = wp.dot(bed.areas[k], bed.points[k] - _CENTRE) > 0.0
-    behind = wp.dot(m.lip - (origin + r), m.forward) * wp.sign(wp.dot(m.mouth, m.forward))
-    wall = behind > _TOOTH and low <= floor - e + _YIELD_DEPTH
-    scrape = horizontal if wall else push
-    relief = not tooth and under[0] > _YIELD_DEPTH and wp.length(scrape) > 0.0
-    if outer and (relief or sweep > 0.0):
+    face = wp.vec3()
+    if outer and not tooth:
+        for corner in range(4):
+            face += 0.25 * wp.length(steel) * _yield(bed, m, w, bed.corners[k, corner])
+    if outer and sweep > 0.0:
         out.moved = 1
-        rate = 4.0 * bed.dt * wp.length(scrape) / (width * bed.dx)
-        if relief and under[1] > 0.0:
-            rate = wp.min(rate, (under[0] - _YIELD_DEPTH) / under[1])
         travel = wp.normalize(push)
         volume = sweep * bed.dt / (width * width * patch[1])
-        shove = _Shove()
-        shove.relief = relief
-        shove.sweeps = sweep > 0.0
-        shove.rate = rate
-        shove.flux = travel * (volume / (bed.dx * bed.dx) * _FLUX)
+        flux = travel * (volume / (bed.dx * bed.dx) * _FLUX)
         for c in range(size * size):
             row, col = left + c % size, back + c // size
             weight = _cover(row, x, width) * _cover(col, y, width)
             if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
                 middle = bed.height[w, row, col] - floor
-                if middle > -e:
-                    _shove(bed, w, row - start[0], col - start[1], weight, middle, e, shove)
-        face = wp.vec3()
-        if relief:
-            face += (wp.length(area) / wp.max(0.01, wp.length(scrape))) * scrape
-        if sweep > 0.0:
-            face += (sweep / wp.max(0.01, wp.length(push))) * travel
+                moved = flux * (weight * _wet(middle, e))
+                cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
+                u, v = row - m.start[0], col - m.start[1]
+                if cell[0] != wp.int64(0) or cell[1] != wp.int64(0):
+                    wp.atomic_add(bed.flow, w, u, v, cell)
+                if middle > -e and middle + e > bed.depth[w, u, v]:
+                    _raise(bed.depth, w, u, v, middle + e)
+        face += (sweep / wp.max(0.01, wp.length(push))) * travel
+    if wp.abs(face[0]) + wp.abs(face[1]) > 0.0:
+        out.moved = 1
         out.sweep = wp.spatial_vector(wp.cross(r, face), face)
     down = wp.max(0.0, -area[2])
     dz = bed.dt * speed[2]
@@ -647,9 +678,10 @@ def _reset(
 class Shell:
     def __init__(self, model, count, dx, dt, device, soil=SAND):
         dense = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
-        points, areas, spans = _panels(*dense, dx / 2)
+        points, areas, spans, corners = _panels(*dense, dx / 2)
         steel = np.unique(_samples(model, dx / 2)[0].round(6), axis=0)
         self.steel = wp.array(steel, dtype=wp.vec3, device=device)
+        self.corners = wp.array(corners, dtype=wp.vec3, device=device)
         self.spans = wp.array(spans, dtype=_Span, device=device)
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
@@ -663,7 +695,7 @@ class Shell:
         self.bed = bed = _Bed()
         bed.dx, bed.dt = dx, dt
         bed.points, bed.areas, bed.stored = self.points, self.areas, self.stored
-        bed.spans = self.spans
+        bed.spans, bed.corners = self.spans, self.corners
         bed.stiffness = soil.stiffness
         bed.weight = soil.density * 9.81
         bed.friction = soil.steel_friction

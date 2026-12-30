@@ -2,7 +2,7 @@
 
 Counts checks over the limits for the original, the first panels and this checkout, and names what is new.
 """
-import json, sys
+import json, os, sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 here = Path(__file__).parent; sys.path.insert(0, str(here.parent / "src"))
@@ -26,7 +26,7 @@ if __name__ == "__main__":
     cells = [float(a) for a in args] or [100.0, 50.0, 25.0]
     known = json.loads((here / "references.json").read_text())["paths"]
     jobs = [(p, q, c, s) for s in soils for c in cells for p in ("load", "push", "loosen") for q in ("aligned", "turned")]
-    with ProcessPoolExecutor(3) as pool:
+    with ProcessPoolExecutor(int(os.environ.get("JOBS", 3))) as pool:
         mine = dict(pool.map(one, jobs))
     for s in soils:
         for c in cells:

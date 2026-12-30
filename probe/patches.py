@@ -2,7 +2,7 @@
 
 Prints the mean and worst error of the original, the first panels and this checkout.
 """
-import contextlib, io, json, sys
+import contextlib, io, json, os, sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 here = Path(__file__).parent; sys.path.insert(0, str(here.parent / "src"))
@@ -24,7 +24,7 @@ if __name__ == "__main__":
     known = json.loads((here / "references.json").read_text())["patches"]
     index = lambda rows: {(r["case"], r["pass"], r["cell_mm"]): r for r in rows}
     jobs = [(n, c) for c in cells for n in names]
-    with ProcessPoolExecutor(3) as pool:
+    with ProcessPoolExecutor(int(os.environ.get("JOBS", 3))) as pool:
         mine = index(r for rows in pool.map(one, jobs) for r in rows)
     sets = {"original": index(known["original"]), "panels": index(known["panels"]), "this": mine}
     for c in cells:
