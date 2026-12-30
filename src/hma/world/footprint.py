@@ -9,7 +9,16 @@ import warp as wp
 
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_HEIGHT, TUMBLER
 from hma.world.drive import RADIUS, ROLLERS
-from hma.world.lanes import dot, fused, keep_float, kept_float, product, wait_block
+from hma.world.lanes import (
+    LANES,
+    dot,
+    fused,
+    keep_float,
+    kept_float,
+    product,
+    summed,
+    wait_block,
+)
 from hma.world.material import SAND
 
 wp.set_module_options({"enable_backward": False})
@@ -117,9 +126,11 @@ def _press(
     iy: int,
     at: wp.vec2i,
     history: wp.array3d(dtype=wp.vec4),
-    bed_change: wp.array(dtype=wp.float64),
 ):
-    """Load one column. A column under no track has no area, the right track a negative one."""
+    """Load one column and return what the soil gained with its load.
+
+    A column under no track has no area, the right track a negative one.
+    """
     dx, dt, modulus, hardening = bed.dx, bed.dt, bed.modulus, bed.hardening
     n = bed.height.shape[1]
     previous = history[w, at[0], at[1]]
@@ -137,13 +148,13 @@ def _press(
     offset = local[1] - wp.sign(local[1]) * (0.5 * GAUGE)
     t = wp.clamp(0.5 + (0.5 * SHOE_WIDTH - wp.abs(offset)) / dx, 0.0, 1.0)
     if t <= 0.0:
-        return _Cell()
+        return _Cell(), wp.float64(0.0)
     cover = t * t * (3.0 - 2.0 * t)
     gradient = -wp.sign(offset) * 6.0 * t * (1.0 - t) / dx
     below = (mid - local[2]) * flip
     depth = mid - below
     if depth <= 0.0:
-        return _Cell()
+        return _Cell(), wp.float64(0.0)
     axis = up
     drop = 0.0
     along = local[0] - wp.clamp(local[0], -TUMBLER, TUMBLER)
@@ -160,7 +171,7 @@ def _press(
             end_centre = mid * normal + wp.sign(projection) * TUMBLER * forward
             drop = wp.dot(r - end_centre, vertical) / vertical[2]
     if depth <= 0.0:
-        return _Cell()
+        return _Cell(), wp.float64(0.0)
     excess = modulus * depth * axis[2] - (bed.yield_pressure + hardening * c)
     flow = cover * dt / (0.025 + cover * dt)
     limit = wp.max(0.0, 0.1 * wp.min(_DEPTH, _DEPTH + h + c) - c)
@@ -172,8 +183,6 @@ def _press(
     bed.compaction[w, ix, iy] = packed
     settled = wp.float64(surface) - wp.float64(h)
     settled += wp.float64(packed) - wp.float64(c)
-    if bed_change and settled != wp.float64(0.0):
-        wp.atomic_add(bed_change, w, settled)
     depth -= sink * axis[2]
     tangent = wp.cross(lateral, axis)
     edge = 0.5 * modulus * depth * depth * dx * dx * gradient * lateral
@@ -204,7 +213,7 @@ def _press(
         cell[j] = wrench[j]
     cell[6] = wp.where(index == 0, area, -area)
     cell[7] = wp.dot(shear, tangent)
-    return cell
+    return cell, settled
 
 
 @wp.kernel
@@ -270,13 +279,19 @@ def _support(
                     todo[w, free] = k * _WIDTH + j
                     free += 1
     wait_block()
+    gained = wp.float64(0.0)
     for item in range(lane, count[w], lanes):
         k = todo[w, item]
         row, col = k // (strips * _WIDTH), k % (strips * _WIDTH)
         ix, iy = f.corner[0] + row, f.corner[1] + col
         cell = wp.vec2i((ix % span + span) % span, (iy % span + span) % span)
         used[w, cell[0], cell[1]] = wp.int8(1)
-        cells[w, row, col] = _press(bed, f, w, ix, iy, cell, history, bed_change)
+        loaded, settled = _press(bed, f, w, ix, iy, cell, history)
+        cells[w, row, col] = loaded
+        gained += settled
+    gained = summed(gained)
+    if bed_change and lane % LANES == 0 and gained != wp.float64(0.0):
+        wp.atomic_add(bed_change, w, gained)
     wait_block()
     for row in range(lane, span, lanes):
         left, right = _Side(), _Side()
