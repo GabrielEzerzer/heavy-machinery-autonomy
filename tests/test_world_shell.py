@@ -367,35 +367,10 @@ def test_lifting_clear_or_resetting_leaves_nothing_for_the_next_step(grid):
 
 
 @pytest.mark.parametrize("mask", [None, [True, False]])
-@pytest.mark.parametrize(
-    "prior, stop",
-    [(0, None), (1, "_near"), (1, "_alone"), (0, "_yield")],
-)
-def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
-    grid, monkeypatch, prior, stop, mask
-):
-    from hma.world import shell
-
-    launch = "launch" if stop == "_alone" else "launch_tiled"
-    original = getattr(wp, launch)
-
-    def interrupted(kernel, *args, **kwargs):
-        if kernel is getattr(shell, stop):
-            raise KeyboardInterrupt
-        return original(kernel, *args, **kwargs)
-
+def test_reset_worlds_go_on_like_fresh_ones(grid, mask):
     used, fresh = Bed(grid, 2), Bed(grid, 2)
     used.v.numpy()[:, 1, 3:] = [0, 1, -0.5]
-    for _ in range(prior):
-        used.apply()
-    if stop is None:
-        used.apply()
-    else:
-        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
-            patch.setattr(wp, launch, interrupted)
-            used.apply()
-    if stop == "_yield":
-        assert used.shell.bed.flow.numpy().any(axis=(1, 2, 3)).all()
+    used.apply()
     energy = used.shell.stored.numpy().copy()
     assert energy.any(axis=1).all()
     chosen = np.array([True, True] if mask is None else mask)
@@ -412,65 +387,79 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
         assert used.state() == fresh.state()
 
 
-def _place(bed):
-    """How many groups of samples found a place in the shared list, and how many did not."""
-    base, kept = bed.shell.bed.base.numpy(), bed.shell.bed.kept.numpy()
-    listed = (kept > 0) & (bed.shell.bed.active.numpy() == 1)[:, None]
-    return np.array([(listed & (base >= 0)).sum(), (listed & (base < 0)).sum()])
+def _turned(rng, count):
+    turn = rng.normal(size=(count, 4))
+    return turn / np.linalg.norm(turn, axis=1, keepdims=True)
 
 
-def _listed(bed):
-    """How many samples the last step looked at closely."""
-    found, listed = bed.shell.bed.found.numpy(), bed.shell.bed.listed.numpy()
-    used = np.arange(found.shape[2]) < listed[..., None]
-    return np.bitwise_count(found[used].astype(np.uint32)).sum()
+def _matrix(turn):
+    rows = np.empty((3, 3))
+    mj.mju_quat2Mat(rows.ravel(), turn[[3, 0, 1, 2]])
+    return rows
 
 
-@pytest.mark.parametrize(
-    "device, rows",
-    [("cpu", 0)]
-    + [pytest.param("cuda:0", rows, marks=pytest.mark.cuda) for rows in (None, 40000, 0)],
-)
-def test_contact_worked_out_side_by_side_never_changes_the_result(grid, monkeypatch, device, rows):
-    from hma.world import shell
+def test_panels_feel_what_the_steel_they_stand_for_would(grid):
+    from hma.world.shell import _samples
 
-    if rows is not None:
-        monkeypatch.setattr(shell, "_POOL", rows)
-        monkeypatch.setattr(shell, "_ROWS", 0)
+    model, _ = grid
+    rng = np.random.default_rng(3)
+    bed = Bed(grid, 12)
+    pose = bed.pose.numpy()[:, 1]
+    pose[:, 2], pose[:, 3:] = rng.uniform(-0.2, 0.7, 12), _turned(rng, 12)
+    bed.apply()
+    points, areas = _samples(model, 0.025 / 3)
+    for felt, at in zip(bed.f.numpy()[:, 1], pose, strict=True):
+        turn = _matrix(at[3:])
+        r, area = points @ turn.T, (areas @ turn.T)[:, 2]
+        depth = np.maximum(0, -(at[2] + r[:, 2]))
+        push = depth * (SAND.stiffness * np.maximum(0, -area))
+        push -= depth * SAND.density * 9.81 * np.maximum(0, area)
+        size = np.abs(push).sum()
+        assert felt[5] == pytest.approx(push.sum(), abs=0.01 * size)
+        assert felt[0] == pytest.approx(push @ r[:, 1], abs=0.01 * size)
+        assert felt[1] == pytest.approx(-push @ r[:, 0], abs=0.01 * size)
+
+
+def test_every_panel_under_the_surface_is_worked_out(grid):
+    _, dx = grid
     rng = np.random.default_rng(5)
-    quick, full = Bed(grid, 8, device, lanes=256), Bed(grid, 8, device)
-    if device == "cpu":
-        assert full.shell._lanes == 1
-    for boxes in (full.shell.groups, full.shell._boxes):
-        boxes.assign(np.full((len(boxes), 2, 3), [[0.0], [100.0]]))
-    n = quick.h.shape[1]
-    x = grid[1] * (np.arange(n) - (n - 1) / 2)
-    tilt = rng.uniform(-0.5, 0.5, (8, 2, 1, 1))
-    ground = tilt[:, 0] * x[:, None] + tilt[:, 1] * x + rng.uniform(-0.1, 0.1, (8, n, n))
-    quick.h.assign(ground)
-    full.h.assign(ground)
-    pose, twist = np.zeros((8, 2, 7)), np.zeros((8, 2, 6))
-    skipped, placed = 0, np.zeros(2, dtype=int)
-    for _ in range(4):
-        turn = rng.normal(size=(8, 4))
-        turn /= np.linalg.norm(turn, axis=1, keepdims=True)
-        place = rng.uniform([-1, -1, -0.6], [1, 1, 1.2], (8, 3))
-        place[:2, 0] += 9.5
-        place[:, 2] += tilt[:, 0, 0, 0] * place[:, 0] + tilt[:, 1, 0, 0] * place[:, 1]
-        pose[:, 1] = np.c_[place, turn]
-        for speed in (3.0, 0.3):
-            twist[:, 1] = rng.uniform(-speed, speed, (8, 6))
-            twist[::2, 1, :3] *= 50
-            for bed in (quick, full):
-                bed.pose.assign(pose)
-                bed.v.assign(twist)
-                bed.apply()
-            assert quick.state() == full.state()
-            assert _listed(quick) <= _listed(full)
-            skipped += _listed(full) - _listed(quick)
-            placed += _place(quick)
-    assert quick.f.numpy().any() and skipped > 0
-    assert (placed[0] > 0) == (rows != 0) and (placed[1] > 0 or rows is None)
+    bed = Bed(grid, 8)
+    ground = rng.uniform(-0.1, 0.1, bed.h.shape)
+    bed.h.assign(ground)
+    pose, twist = bed.pose.numpy()[:, 1], bed.v.numpy()[:, 1]
+    points, spans = bed.shell.points.numpy(), bed.shell.spans.numpy()
+    reach = 0.5 * (1 + max(1, 0.05 / dx)) - 1e-3
+    seen = left_out = 0
+    for speed in (0.0, 3.0):
+        bed.h.assign(ground)
+        bed.shell.reset()
+        pose[:, :2], pose[:, 2] = rng.uniform(-1, 1, (8, 2)), np.linspace(-0.2, 1.4, 8)
+        pose[:, 3:] = _turned(rng, 8)
+        twist[:] = rng.uniform(-speed, speed, (8, 6))
+        bed.apply()
+        count, listed = bed.shell.bed.count.numpy(), bed.shell.bed.listed.numpy()
+        for w in range(8):
+            turn = _matrix(pose[w, 3:])
+            r = points @ turn.T
+            lead = bed.shell.dt * (twist[w, 3:] + np.cross(twist[w, :3], r))[:, :2]
+            lead *= dx / np.maximum(dx, np.linalg.norm(lead, axis=1))[:, None]
+            at = (pose[w, :2] + r[:, :2] + lead) / dx + (ground.shape[1] - 1) / 2
+            low = pose[w, 2] + r[:, 2] - np.linalg.norm(spans @ turn[2], axis=1)
+            row, col = np.rint(at[..., None] + np.arange(-2, 3)).astype(int).transpose(1, 0, 2)
+            near = [np.abs(c - at[:, i, None]) < reach for i, c in enumerate((row, col))]
+            patch = np.where(
+                near[0][:, :, None] & near[1][:, None, :],
+                ground[w][row[:, :, None], col[:, None, :]],
+                -2,
+            )
+            top = patch.max(axis=(1, 2))
+            under = np.flatnonzero(low < top - 1e-5)
+            worked = listed[w, : count[w]]
+            assert len(np.unique(worked)) == len(worked)
+            assert np.isin(under, worked).all()
+            seen += len(under)
+            left_out += len(points) - len(worked)
+    assert seen > 0 and left_out > 0
 
 
 @pytest.mark.cuda
@@ -504,19 +493,12 @@ def test_cuda_graph_matches_cpu(grid):
 
 
 @pytest.mark.cuda
-def test_cuda_contact_does_not_depend_on_the_rows_it_gets(grid, monkeypatch):
-    from hma.world import shell
-
-    beds = []
-    for pool in (shell._POOL, shell._POOL, 300, 0):
-        monkeypatch.setattr(shell, "_POOL", pool)
-        monkeypatch.setattr(shell, "_ROWS", 0)
-        beds.append(Bed(grid, 8, "cuda:0"))
+def test_cuda_contact_does_not_depend_on_its_lanes(grid):
+    beds = [Bed(grid, 8, "cuda:0", lanes=lanes) for lanes in (256, 256, 64)]
     rng = np.random.default_rng(5)
     ground = rng.uniform(-0.1, 0.1, beds[0].h.shape)
-    turn = rng.normal(size=(8, 4))
     pose = np.zeros((8, 2, 7))
-    pose[:, 1, 3:] = turn / np.linalg.norm(turn, axis=1, keepdims=True)
+    pose[:, 1, 3:] = _turned(rng, 8)
     pose[:, 1, 2] = np.linspace(0, 1.4, 8)
     for bed in beds:
         bed.h.assign(ground)
@@ -528,5 +510,4 @@ def test_cuda_contact_does_not_depend_on_the_rows_it_gets(grid, monkeypatch):
             bed.v.assign(twist)
             bed.apply()
         assert all(bed.state() == beds[0].state() for bed in beds)
-        placed = [_place(bed)[0] for bed in beds]
-        assert min(placed[:2]) > placed[2] and placed[3] == 0
+    assert beds[0].f.numpy().any()

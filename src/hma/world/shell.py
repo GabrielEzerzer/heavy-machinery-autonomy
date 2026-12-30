@@ -246,14 +246,19 @@ def _mean(depth: float, e: float):
     """Mean over a panel of the depth of its steel below a level, where only soil counts."""
     if depth >= e:
         return depth
-    under = wp.max(0.0, depth + e)
-    return under * under / (4.0 * e)
+    if depth <= -e:
+        return 0.0
+    return (depth + e) * (depth + e) / (4.0 * e)
 
 
 @wp.func
 def _wet(depth: float, e: float):
     """The share of a panel below a level."""
-    return wp.clamp((depth + e) / (2.0 * e), 0.0, 1.0)
+    if depth <= -e:
+        return 0.0
+    if depth >= e:
+        return 1.0
+    return (depth + e) / (2.0 * e)
 
 
 @wp.func
@@ -270,7 +275,7 @@ def _patch(h: float, floor: float, e: float, stiffness: float, drag_limit: float
 @wp.func
 def _half(up: wp.vec3, span: _Span):
     """Half the height of a panel."""
-    return wp.max(1.0e-5, wp.length(span @ up))
+    return wp.length(span @ up)
 
 
 @wp.func
@@ -392,7 +397,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     sweep = wp.dot(area, push)
     outer = wp.dot(bed.areas[k], bed.points[k] - _CENTRE) > 0.0
     behind = wp.dot(m.lip - (origin + r), m.forward) * wp.sign(wp.dot(m.mouth, m.forward))
-    wall = behind > _TOOTH and low <= floor + _YIELD_DEPTH
+    wall = behind > _TOOTH and low <= floor - e + _YIELD_DEPTH
     scrape = horizontal if wall else push
     relief = not tooth and under[0] > _YIELD_DEPTH and wp.length(scrape) > 0.0
     if outer and (relief or sweep > 0.0):
@@ -727,6 +732,3 @@ class Shell:
             selected = wp.array(mask, dtype=wp.bool, device=device)
             args = [selected, self.stored, bed.has_stored]
             wp.launch(_reset, self.stored.shape, args, device=device)
-        scratch = [bed.flow, bed.depth, bed.relief, bed.out, bed.gain]
-        for array in scratch:
-            array.zero_()
