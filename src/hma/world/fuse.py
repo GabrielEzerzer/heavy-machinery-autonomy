@@ -239,7 +239,8 @@ class Fused:
             return
         if name in self.apart or dim[0] != self.count:
             self._run()
-            self._saved[tiled](kernel, dim, inputs, outputs, block_dim=block_dim or 256)
+            run, block = self._saved[tiled], block_dim or 256
+            run(kernel, dim=dim, inputs=inputs, outputs=outputs, block_dim=block)
             return
         args = [*inputs, *outputs]
         other = self.replace.get(name, lambda _: None)(args)
