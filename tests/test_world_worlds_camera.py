@@ -165,7 +165,7 @@ def test_bad_soil_ends_one_attempt_and_a_drawing_error_ends_all(film, monkeypatc
     env.spoiled = []
     env.reset({1: JOBS[1]})
     with monkeypatch.context() as patch:
-        patch.setattr(StandInView, "range", lambda self: 1 / 0)
+        patch.setattr(StandInView, "start", lambda self: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             for t in range(2, 4):
                 env.step(_targets(2, t))

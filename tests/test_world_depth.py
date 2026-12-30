@@ -1,10 +1,10 @@
-
 import mujoco as mj
 import numpy as np
 import pytest
 
 from hma.world import camera, depth
 from hma.world.depth import DepthSensor, range_noise
+from hma.world.raster import metres
 from hma.world.scenario import Scenario
 from hma.world.surface import update_surface
 from test_world_camera import world as machine  # noqa: F401
@@ -143,7 +143,35 @@ def test_depth_stream_is_separate_and_follows_the_sensor_seed():
 
 
 @pytest.mark.cuda
-def test_rendered_depth_matches_rays_and_keeps_colour_pixels(machine):  # noqa: F811  # noqa: F811
+def test_depth_has_the_bits_of_mujocos_own_renderer(machine):  # noqa: F811
+    rng, ready = np.random.default_rng(4), machine.data.qpos.copy()
+    theirs, ours = camera._CabView(machine, samples=0), camera._DepthView(machine)
+    theirs.context.readDepthMap = mj.mjtDepthMap.mjDEPTH_ZEROFAR
+    limits = machine.model.jnt_range[2:5]
+    buffers, shots = [], []
+    try:
+        for loose in (0, 40, 400):
+            q = ready.copy()
+            q[:3] += rng.normal(0, 0.2, 3)
+            q[7], q[8:11] = rng.uniform(-3, 3), rng.uniform(*limits.T)
+            soil = np.c_[rng.normal((4, 0, 1), 1, (loose, 3)), rng.uniform(0, 5, loose)]
+            load = np.array([loose, loose, 0, 0])
+            camera.pose(machine, q, 0, rng.normal(0, 0.1, (200, 200)), load, soil)
+            shots.append(ours.start())
+            buffers.append(np.empty((180, 320), np.float32))
+            theirs._render(None, buffers[-1])
+        assert len(set(shots)) == 3
+        for shot, buffer in zip(shots, buffers, strict=True):
+            np.testing.assert_array_equal(
+                ours.finish(shot), metres(buffer, float(np.float32(0.03)), 100.0)
+            )
+    finally:
+        ours.close()
+        theirs.close()
+
+
+@pytest.mark.cuda
+def test_rendered_depth_matches_rays_and_keeps_colour_pixels(machine):  # noqa: F811
     model, data = machine.model, machine.data
     bed = np.zeros((200, 200))
     bed[140:150, 80:120] = -0.4

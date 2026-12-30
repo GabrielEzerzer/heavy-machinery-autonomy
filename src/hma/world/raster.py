@@ -68,7 +68,12 @@ def _round_shapes(slices, stacks):
             ]
     rise = [_F(2 * i) / _F(stacks) - _F(1) for i in range(stacks + 1)]
     wall = [
-        ((cos(a), sin(a), low), (cos(b), sin(b), low), (cos(b), sin(b), high), (cos(a), sin(a), high))
+        (
+            (cos(a), sin(a), low),
+            (cos(b), sin(b), low),
+            (cos(b), sin(b), high),
+            (cos(a), sin(a), high),
+        )
         for low, high in zip(rise[:-1], rise[1:], strict=True)
         for a, b in pairs
     ]
@@ -229,8 +234,9 @@ def _field(n, radius, tiles):
     grid = _F(radius) * (np.arange(n, dtype=_F) / (_F(0.5) * _F(n - 1)) - _F(1))
     tile = _F(radius) * (np.arange(tiles + 1, dtype=_F) / (_F(0.5) * _F(tiles)) - _F(1))
     end = np.full(n, _F(radius))
-    pairs = [np.meshgrid(grid, grid), (-end, grid), (end, grid), (grid, -end), (grid, end)]
-    plan = np.concatenate([np.stack(p, -1).reshape(-1, 2) for p in (*pairs, np.meshgrid(tile, tile))])
+    sides = (-end, grid), (end, grid), (grid, -end), (grid, end)
+    corners = np.meshgrid(grid, grid), *sides, np.meshgrid(tile, tile)
+    plan = np.concatenate([np.stack(p, -1).reshape(-1, 2) for p in corners])
 
     def cells(rows, columns, width):
         return np.add.outer(np.asarray(rows) * width, columns).ravel()
@@ -262,11 +268,13 @@ def _shader():
         GL.glShaderSource(shader, text)
         GL.glCompileShader(shader)
         if not GL.glGetShaderiv(shader, GL.GL_COMPILE_STATUS):
-            raise RuntimeError(f"Could not compile the depth shader: {GL.glGetShaderInfoLog(shader)}")
+            raise RuntimeError(
+                f"Could not compile the depth shader: {GL.glGetShaderInfoLog(shader)}"
+            )
         GL.glAttachShader(program, shader)
     GL.glLinkProgram(program)
     if not GL.glGetProgramiv(program, GL.GL_LINK_STATUS):
-        raise RuntimeError(f"Could not link the depth shader: {GL.glGetProgramInfoLog(program)}")
+        raise RuntimeError(f"Could not link the shaders: {GL.glGetProgramInfoLog(program)}")
     return program
 
 
@@ -333,6 +341,8 @@ class Raster:
 
     def __init__(self, model, scene, width, height):
         self.width, self.height = width, height
+        if (GL.glGetIntegerv(GL.GL_MAJOR_VERSION), GL.glGetIntegerv(GL.GL_MINOR_VERSION)) < (4, 5):
+            raise RuntimeError("Depth images need OpenGL 4.5")
         eye = mj.mjv_averageCamera(*scene.camera)
         self.lens, self.far = _lens(eye, width, height), _F(eye.frustum_far) * _F(0.7)
         self.edge = np.array([[v / math.hypot(1, v), 1 / math.hypot(1, v)] for v in self.lens[:2]])
@@ -395,7 +405,11 @@ class Raster:
         self.fixed, self.ids = len(parts), np.array([g.objid for g in parts])
         self.shape = np.zeros(room, int)
         self.shape[: self.fixed] = [keys.index((g.type, g.dataid)) for g in parts]
-        self.pos, self.size, self.reach = np.zeros((room, 3), _F), np.ones((room, 3), _F), np.zeros(room)
+        self.pos, self.size, self.reach = (
+            np.zeros((room, 3), _F),
+            np.ones((room, 3), _F),
+            np.zeros(room),
+        )
         self.mat = np.tile(np.eye(3, dtype=_F).ravel(), (room, 1))
         for i, g in enumerate(parts):
             if g.type == kind.mjGEOM_MESH:
@@ -417,7 +431,8 @@ class Raster:
         side = 4 * (self.n - 1)
         starts = np.cumsum([0, *counts, *[side] * 4])
         counts += [side] * 4 + [len(indices) - starts[-1]]
-        self.patches = np.array([(c, 0, s, 0, 0) for c, s in zip(counts, starts, strict=True)], _COMMAND)
+        self.patches = np.zeros(len(counts), _COMMAND)
+        self.patches["count"], self.patches["first"] = counts, starts
         self.patches["instances"][-1] = 1
         self.plan, self.heights = _store(plan), len(plan)
         self.soil_indices = _store(indices.astype(np.uint32))
@@ -429,7 +444,8 @@ class Raster:
         s = _Slot()
         size, shapes, start = _COMMAND.itemsize, len(self.used), 64 * (len(self.shape) + 2)
         commands = start + 4 * self.heights
-        s.buffer, raw = _mapped(commands + size * (2 * shapes + 2 + len(self.patches)), GL.GL_ARRAY_BUFFER, _STREAM)
+        end = commands + size * (2 * shapes + 2 + len(self.patches))
+        s.buffer, raw = _mapped(end, GL.GL_ARRAY_BUFFER, _STREAM)
         s.place = raw[:start].view(_F).reshape(-1, 4, 4)
         s.up = raw[start:commands].view(_F)
         s.up[self.n**2 :] = self.under
@@ -440,9 +456,9 @@ class Raster:
         orders[2 * shapes : 2 * shapes + 2] = self.runs[:, 1]
         orders["instances"][2 * shapes : 2 * shapes + 2] = 1
         orders["base"][2 * shapes : 2 * shapes + 2] = 1
-        first = [commands + size * k for k in (0, shapes, 2 * shapes, 2 * shapes + 1, 2 * shapes + 2)]
-        first.append(first[-1] + size * (len(self.patches) - 5))
-        s.first = [ctypes.c_void_p(f) for f in first]
+        sky, rim = 2 * shapes, 2 * shapes + len(self.patches) - 3
+        first = 0, shapes, sky, sky + 1, sky + 2, rim
+        s.first = [ctypes.c_void_p(commands + size * k) for k in first]
         s.solid = self._array(s, self.indices, (self.corners, 12, 0), (self.corners, 12, 8))
         s.ground = self._array(s, self.soil_indices, (self.plan, 8, 0), (s.buffer, 4, start))
         s.target, image = GL.glGenFramebuffers(1), GL.glGenRenderbuffers(1)
@@ -500,7 +516,7 @@ class Raster:
         self.mat[fixed:count] = np.eye(3).ravel()
         self.pos[fixed:count], self.size[fixed:count] = grains[:, :3], grains[:, 3:]
         self.reach[fixed:count] = grains[:, 3]
-        if load is not None:
+        if load is not None and count < len(self.pos):
             self.size[count], self.pos[count], self.mat[count] = load
             self.reach[count] = max(load[0])
             count += 1
