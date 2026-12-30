@@ -24,7 +24,7 @@ _CHUNK = 20
 _KEEP_M = 0.01
 _COMMAND = np.dtype([(k, np.uint32) for k in ("count", "instances", "first", "vertex", "base")])
 _STREAM = GL.GL_MAP_WRITE_BIT | GL.GL_MAP_PERSISTENT_BIT | GL.GL_MAP_COHERENT_BIT
-_RETURN = GL.GL_MAP_READ_BIT | GL.GL_MAP_PERSISTENT_BIT | GL.GL_MAP_COHERENT_BIT
+_RETURN = GL.GL_CLIENT_STORAGE_BIT | GL.GL_MAP_READ_BIT | GL.GL_MAP_PERSISTENT_BIT | GL.GL_MAP_COHERENT_BIT
 _F = np.float32
 
 
@@ -88,54 +88,41 @@ def _box(cells):
     return [], quads
 
 
-def _corners(shapes):
-    return np.array(shapes, _F).reshape(-1, 3)
+@njit(cache=True, nogil=True)
+def _look(at, forward, up):
+    """MuJoCo's view matrix by columns, in its order of rounding."""
+
+    def unit(v):
+        return v * (np.float32(1) / np.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]))
+
+    def cross(a, b):
+        out = np.empty(3, np.float32)
+        for k in range(3):
+            i, j = (k + 1) % 3, (k + 2) % 3
+            out[k] = a[i] * b[j] - a[j] * b[i]
+        return out
+
+    ahead = unit(forward)
+    right = unit(cross(ahead, up))
+    view = np.zeros((4, 4), np.float32)
+    for k, v in enumerate((right, unit(cross(right, ahead)), -ahead)):
+        view[:3, k] = v
+        view[3, k] = -(v[0] * at[0] + v[1] * at[1] + v[2] * at[2])
+    view[3, 3] = 1
+    return view
 
 
 @njit(cache=True, nogil=True)
-def _place(view, lens, order, pos, mat, size, out):
-    """Projection * view * translation * rotation * scale in the driver's order of rounding."""
-    m = np.empty((4, 4), np.float32)
-    for k in range(len(order)):
-        i = order[k]
-        for r in range(4):
-            for c in range(3):
-                m[c, r] = (
-                    (view[0, r] * mat[i, c] + view[1, r] * mat[i, 3 + c]) + view[2, r] * mat[i, 6 + c]
-                ) * size[i, c]
-            m[3, r] = (
-                (view[0, r] * pos[i, 0] + view[1, r] * pos[i, 1]) + view[2, r] * pos[i, 2]
-            ) + view[3, r]
-        for c in range(4):
-            out[k, c, 0] = lens[0] * m[c, 0]
-            out[k, c, 1] = lens[1] * m[c, 1]
-            out[k, c, 2] = lens[2] * m[c, 2] + lens[3] * m[c, 3]
-            out[k, c, 3] = -m[c, 2]
-
-
-@njit(cache=True, nogil=True)
-def _parts(pos, reach, shape, eye, axes, edge, order, used):
-    """List the parts that may be in view, grouped by shape. used counts them for each shape."""
-    used[:] = 0
-    seen = np.empty(len(pos), np.bool_)
-    for i in range(len(pos)):
-        x, y, z = pos[i, 0] - eye[0], pos[i, 1] - eye[1], pos[i, 2] - eye[2]
-        side = abs(axes[0, 0] * x + axes[0, 1] * y + axes[0, 2] * z)
-        up = abs(axes[1, 0] * x + axes[1, 1] * y + axes[1, 2] * z)
-        away = axes[2, 0] * x + axes[2, 1] * y + axes[2, 2] * z
-        far = reach[i] + _KEEP_M
-        seen[i] = not (
-            away < -far
-            or side * edge[0] - away * edge[1] > far
-            or up * edge[2] - away * edge[3] > far
-        )
-        used[shape[i]] += seen[i]
-    start = np.cumsum(used) - used
-    for i in range(len(pos)):
-        if seen[i]:
-            order[start[shape[i]]] = i
-            start[shape[i]] += 1
-    return used.sum()
+def _planes(view, edge):
+    """Inward normals of the four sides of the view, then of the plane through the eye."""
+    out = np.empty((5, 3))
+    for k in range(3):
+        away = -view[k, 2]
+        for side in range(2):
+            out[2 * side, k] = edge[side, 1] * away + edge[side, 0] * view[k, side]
+            out[2 * side + 1, k] = edge[side, 1] * away - edge[side, 0] * view[k, side]
+        out[4, k] = away
+    return out
 
 
 @njit(cache=True, nogil=True)
@@ -150,114 +137,120 @@ def _hidden(low, high, eye, planes):
     return False
 
 
+@njit(cache=True, nogil=True)
+def _parts(pos, reach, shape, eye, planes, order, used):
+    """List the parts that may be in view, grouped by shape. used counts them for each shape."""
+    used[:] = 0
+    seen = np.empty(len(pos), np.bool_)
+    for i in range(len(pos)):
+        seen[i] = True
+        for p in planes:
+            inside = 0.0
+            for k in range(3):
+                inside += p[k] * (pos[i, k] - eye[k])
+            seen[i] &= inside > -reach[i] - _KEEP_M
+        used[shape[i]] += seen[i]
+    start = np.cumsum(used) - used
+    for i in range(len(pos)):
+        if seen[i]:
+            order[start[shape[i]]] = i
+            start[shape[i]] += 1
+    return used.sum()
+
+
+@njit(cache=True, nogil=True)
+def _place(view, lens, order, pos, mat, size, out):
+    """Projection * view * translation * rotation * scale in the driver's order of rounding."""
+    m = np.empty((4, 4), np.float32)
+    for k in range(len(order)):
+        i = order[k]
+        x, turn = pos[i], mat[i]
+        for r in range(4):
+            v = view[0, r], view[1, r], view[2, r]
+            for c in range(3):
+                across = (v[0] * turn[c] + v[1] * turn[3 + c]) + v[2] * turn[6 + c]
+                m[c, r] = across * size[i, c]
+            m[3, r] = ((v[0] * x[0] + v[1] * x[1]) + v[2] * x[2]) + view[3, r]
+        for c in range(4):
+            out[k, c, 0] = lens[0] * m[c, 0]
+            out[k, c, 1] = lens[1] * m[c, 1]
+            out[k, c, 2] = lens[2] * m[c, 2] + lens[3] * m[c, 3]
+            out[k, c, 3] = -m[c, 2]
+
+
 @njit(cache=True, nogil=True, fastmath={"nnan", "nsz"})
-def _span(row):
-    low = high = row[0]
-    for h in row:
-        low, high = min(low, h), max(high, h)
+def _reach(rows):
+    low = high = rows[0, 0]
+    for row in rows:
+        for h in row:
+            low, high = min(low, h), max(high, h)
     return low, high
 
 
 @njit(cache=True, nogil=True)
-def _finite(row):
-    good = True
-    for h in row:
-        good &= h - h == 0
-    return good
-
-
-@njit(cache=True, nogil=True)
-def _fill(row, floor, size, out):
-    scale = np.float32(size)
-    for j in range(len(row)):
-        out[j] = np.float32((max(np.float64(row[j]), floor) - floor) / size) * scale
-
-
-@njit(cache=True, nogil=True)
-def _soil(height, floor, ceiling, grid, eye, planes, z, shown):
-    """Write the heights of the soil in view, rounded as MuJoCo does. False if any is not finite.
-
-    shown flags the chunks to draw, then the four sides.
-    """
-    n = len(height)
-    across = (n - 2) // _CHUNK + 1
-    low, high = np.empty((across, across)), np.empty((across, across))
-    top = ceiling
-    for a in range(across):
-        for b in range(across):
-            j0, j1 = b * _CHUNK, min(n, (b + 1) * _CHUNK + 1)
-            low[a, b], high[a, b] = np.inf, -np.inf
-            for i in range(a * _CHUNK, min(n, (a + 1) * _CHUNK + 1)):
-                if not _finite(height[i, j0:j1]):
-                    return False
-                lo, hi = _span(height[i, j0:j1])
-                low[a, b], high[a, b] = min(low[a, b], lo), max(high[a, b], hi)
-            top = max(top, high[a, b])
-    size = top - floor
-    for a in range(across):
-        x0, x1 = grid[a * _CHUNK], grid[min(n - 1, (a + 1) * _CHUNK)]
-        for b in range(across):
-            j0, j1 = b * _CHUNK, min(n, (b + 1) * _CHUNK + 1)
-            box = (x0, grid[j0], max(low[a, b], floor)), (x1, grid[j1 - 1], max(high[a, b], floor))
-            shown[a * across + b] = not _hidden(box[0], box[1], eye, planes)
-            if shown[a * across + b]:
-                for i in range(a * _CHUNK, min(n, (a + 1) * _CHUNK + 1)):
-                    _fill(height[i, j0:j1], floor, size, z[i * n + j0 : i * n + j1])
-    edge, side = grid[n - 1], across * across
-    for k, (x0, x1, y0, y1) in enumerate(
-        ((-edge, -edge, -edge, edge), (edge, edge, -edge, edge),
-         (-edge, edge, -edge, -edge), (-edge, edge, edge, edge))
-    ):
-        shown[side + k] = not _hidden((x0, y0, floor - 1), (x1, y1, top), eye, planes)
-        if shown[side + k] and k < 2:
-            i = k * (n - 1)
-            _fill(height[i], floor, size, z[i * n : i * n + n])
-        elif shown[side + k]:
-            j = (k - 2) * (n - 1)
+def _soil(data, size, floor, under, grid, eye, planes, z, shown):
+    """Write the heights of the soil in view, and flag its chunks and then its sides to draw."""
+    n = len(data)
+    chunks = (n - 2) // _CHUNK + 1
+    top = 0.0
+    for a in range(chunks):
+        r0, r1 = a * _CHUNK, min(n, (a + 1) * _CHUNK + 1)
+        for b in range(chunks):
+            c0, c1 = b * _CHUNK, min(n, (b + 1) * _CHUNK + 1)
+            low, high = _reach(data[r0:r1, c0:c1])
+            top = max(top, high)
+            near = grid[c0], grid[r0], floor + low * size
+            seen = not _hidden(near, (grid[c1 - 1], grid[r1 - 1], floor + high * size), eye, planes)
+            shown[a * chunks + b] = seen
+            if seen:
+                for r in range(r0, r1):
+                    for c in range(c0, c1):
+                        z[r * n + c] = data[r, c] * size
+    edge = grid[n - 1]
+    for k in range(4):
+        far = edge if k % 2 else -edge
+        near = (far, -edge, floor + under) if k < 2 else (-edge, far, floor + under)
+        upto = (far, edge, floor + top * size) if k < 2 else (edge, far, floor + top * size)
+        seen = not _hidden(near, upto, eye, planes)
+        shown[chunks * chunks + k] = seen
+        if seen:
             for i in range(n):
-                _fill(height[i, j : j + 1], floor, size, z[i * n + j : i * n + j + 1])
-    return True
+                r, c = (i, k % 2 * (n - 1)) if k < 2 else (k % 2 * (n - 1), i)
+                z[r * n + c] = data[r, c] * size
 
 
-def _field(n, radius, depth, cells):
-    """Corners across the soil, then its rim and floor, with indices of the top and the sides."""
+def _field(n, radius, tiles):
+    """Corners of the soil in the plane, its rim and its underside, then the indices to draw them.
+
+    The top is cut into square chunks, whose index counts come last.
+    """
     grid = _F(radius) * (np.arange(n, dtype=_F) / (_F(0.5) * _F(n - 1)) - _F(1))
-    tile = _F(radius) * (np.arange(cells + 1, dtype=_F) / (_F(0.5) * _F(cells)) - _F(1))
-    ends = np.full(n, _F(radius))
-    across = [np.stack(np.meshgrid(grid, grid, indexing="ij"), -1).reshape(-1, 2)]
-    across += [np.stack(pair, -1) for pair in ((-ends, grid), (ends, grid), (grid, -ends), (grid, ends))]
-    across += [np.stack(np.meshgrid(tile, tile, indexing="ij"), -1).reshape(-1, 2)]
-    top, starts = [], []
-    for a in range(0, n - 1, _CHUNK):
-        for b in range(0, n - 1, _CHUNK):
-            x, y = np.meshgrid(
-                np.arange(a, min(n - 1, a + _CHUNK)), np.arange(b, min(n - 1, b + _CHUNK)), indexing="ij"
-            )
-            here = (x * n + y).ravel()
-            ahead, right = here + 1, here + n
-            starts.append(6 * here.size)
-            top.append(np.stack([ahead, here, ahead + n, here, right, ahead + n], -1).ravel())
+    tile = _F(radius) * (np.arange(tiles + 1, dtype=_F) / (_F(0.5) * _F(tiles)) - _F(1))
+    end = np.full(n, _F(radius))
+    pairs = [np.meshgrid(grid, grid), (-end, grid), (end, grid), (grid, -end), (grid, end)]
+    plan = np.concatenate([np.stack(p, -1).reshape(-1, 2) for p in (*pairs, np.meshgrid(tile, tile))])
+
+    def cells(rows, columns, width):
+        return np.add.outer(np.asarray(rows) * width, columns).ravel()
+
+    cuts = [range(a, min(n - 1, a + _CHUNK)) for a in range(0, n - 1, _CHUNK)]
+    top = []
+    for rows in cuts:
+        for columns in cuts:
+            b = cells(rows, columns, n)
+            a = b + n
+            top.append(np.stack([a, b, a + 1, b, b + 1, a + 1], -1).ravel())
     k = np.arange(n - 1)
-    rim = [n * n + side * n + k for side in range(4)]
-    surface = [k, (n - 1) * n + k, k * n, k * n + n - 1]
-    step = [1, 1, n, n]
     quads = []
-    for side, back in enumerate((True, False, False, True)):
-        low, high, d = rim[side], surface[side], step[side]
-        quads.append(
-            np.stack([low + 1, low, high, high + d] if back else [low, low + 1, high + d, high], -1)
-        )
-    x, y = (v.ravel() for v in np.meshgrid(np.arange(cells), np.arange(cells), indexing="ij"))
-    here = n * n + 4 * n + x * (cells + 1) + y
-    quads.append(np.stack([here, here + 1, here + cells + 2, here + cells + 1], -1))
-    return (
-        grid.astype(float),
-        np.concatenate(across),
-        np.concatenate(top),
-        np.array(starts),
-        np.concatenate(quads).ravel(),
-        -_F(depth),
-    )
+    for side, (first, step) in enumerate(((0, n), (n - 1, n), (0, 1), (n * (n - 1), 1))):
+        low, high = n * (n + side) + k, first + step * k
+        turned = low + 1, low, high, high + step
+        quads.append(np.stack(turned if side in (0, 3) else (*turned[1::-1], *turned[:1:-1]), -1))
+    b = n * (n + 4) + cells(range(tiles), range(tiles), tiles + 1)
+    a = b + tiles + 1
+    quads.append(np.stack([b, a, a + 1, b + 1], -1))
+    counts = [len(t) for t in top]
+    return grid.astype(float), plan, np.concatenate([*top, np.concatenate(quads).ravel()]), counts
 
 
 def _shader():
@@ -288,39 +281,23 @@ def _mapped(size, flags):
     name = GL.glGenBuffers(1)
     GL.glBindBuffer(GL.GL_COPY_WRITE_BUFFER, name)
     GL.glBufferStorage(GL.GL_COPY_WRITE_BUFFER, size, None, flags)
-    start = GL.glMapBufferRange(GL.GL_COPY_WRITE_BUFFER, 0, size, flags)
+    start = GL.glMapBufferRange(
+        GL.GL_COPY_WRITE_BUFFER, 0, size, flags & ~GL.GL_CLIENT_STORAGE_BIT
+    )
     if not start:
         raise RuntimeError("Could not map a depth buffer")
     return name, np.ctypeslib.as_array((ctypes.c_ubyte * size).from_address(start))
 
 
-def _commands(counts, firsts, vertices, bases):
-    out = np.zeros(len(counts), _COMMAND)
-    out["count"], out["first"], out["vertex"], out["base"] = counts, firsts, vertices, bases
+@njit(cache=True, nogil=True)
+def metres(depth, near, far):
+    """Distance along the axis of an image whose rows run up from the bottom, turned upright."""
+    rows, columns = depth.shape
+    out = np.empty((rows, columns))
+    for i in range(rows):
+        for j in range(columns):
+            out[i, j] = near * far / (near + depth[rows - 1 - i, j] * (far - near))
     return out
-
-
-def _look(eye):
-    """MuJoCo's view matrix, by columns, in its own order of rounding."""
-
-    def unit(v):
-        return v * (_F(1) / np.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]))
-
-    def cross(a, b):
-        return np.array(
-            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], _F
-        )
-
-    def dot(a, b):
-        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-    at, ahead = np.array(eye.pos, _F), unit(np.array(eye.forward, _F))
-    right = unit(cross(ahead, np.array(eye.up, _F)))
-    up = unit(cross(right, ahead))
-    view = np.zeros((4, 4), _F)
-    view[:3, 0], view[:3, 1], view[:3, 2] = right, up, -ahead
-    view[3] = -dot(right, at), -dot(up, at), dot(ahead, at), 1
-    return view
 
 
 def _lens(eye, width, height):
@@ -341,159 +318,128 @@ def _lens(eye, width, height):
 
 
 class _Slot:
-    """What one exposure sends to the card and gets back, kept until it is read."""
+    """What one exposure sends to the card and gets back, kept until the next one."""
 
 
 class Raster:
-    """Draws the depth of one model for a pinhole eye. Each slot holds one exposure in flight."""
+    """Draws the depth that one eye sees of a model. Each slot holds one exposure in flight.
 
-    def __init__(self, model, scene, eye, floor, ceiling, width, height, extra):
+    The parts, their colours and their sizes are read once, from a scene without loose soil that
+    has room for the grains to come.
+    """
+
+    def __init__(self, model, scene, width, height):
         self.width, self.height = width, height
-        self.floor, self.ceiling = floor, ceiling
-        self.lens = _lens(eye, width, height)
-        self.edge = []
-        for tan in (1 / float(self.lens[0]), 1 / float(self.lens[1])):
-            self.edge += [1 / math.hypot(1, tan), tan / math.hypot(1, tan)]
-        self.edge = np.array(self.edge)
-        self._list(model, scene, extra)
-        soil = model.hfield("soil").id
-        self.n = model.hfield_nrow[soil]
-        sides = model.hfield_size[soil]
-        self.grid, across, top, chunks, rim, self.under = _field(
-            self.n, sides[0], sides[3], model.vis.quality.numquads
-        )
-        self.corners = len(across)
-        self.soil_top = _commands(chunks, np.cumsum(chunks) - chunks, 0, 0)
-        side = 4 * (self.n - 1)
-        self.soil_rim = _commands(
-            [side] * 4 + [len(rim) - 4 * side], side * np.arange(5) + len(top), 0, 0
-        )
-        self.program = _shader()
-        self.shapes, self.across = _store(self.vertices), _store(across)
-        self.faces = _store(self.indices.astype(np.uint32))
-        self.soil_faces = _store(np.concatenate([top, rim]).astype(np.uint32))
-        del self.vertices, self.indices
+        eye = mj.mjv_averageCamera(*scene.camera)
+        self.lens, self.far = _lens(eye, width, height), _F(eye.frustum_far) * _F(0.7)
+        self.edge = np.array([[v / math.hypot(1, v), 1 / math.hypot(1, v)] for v in self.lens[:2]])
+        self._list(model, scene)
+        self._ground(model, scene)
         self.slots = []
-        GL.glUseProgram(self.program)
+        GL.glUseProgram(_shader())
         GL.glClipControl(GL.GL_LOWER_LEFT, GL.GL_ZERO_TO_ONE)
         GL.glEnable(GL.GL_DEPTH_TEST)
         GL.glDepthFunc(GL.GL_GEQUAL)
         GL.glClearDepth(0)
         GL.glEnable(GL.GL_CULL_FACE)
-        GL.glDisable(GL.GL_MULTISAMPLE)
         GL.glViewport(0, 0, width, height)
 
-    def _list(self, model, scene, extra):
-        """Collect the opaque parts of a drawn scene, and the triangles and quads of each shape."""
-        kind = mj.mjtGeom
-        parts = [g for g in scene.geoms[: scene.ngeom] if g.rgba[3] >= 0.995]
-        parts = [g for g in parts if g.type != kind.mjGEOM_HFIELD]
-        ball, tube = _round_shapes(model.vis.quality.numslices, model.vis.quality.numstacks)
-        solids = {
-            kind.mjGEOM_SPHERE: ball,
-            kind.mjGEOM_CYLINDER: tube,
-            kind.mjGEOM_BOX: _box(model.vis.quality.numquads),
-        }
-        vertices, indices, runs = [model.mesh_vert.astype(_F)], [], {}
-        placed, drawn = model.nmeshvert, 0
+    def _list(self, model, scene):
+        """Collect the opaque parts and send the triangles and quads of each shape once."""
+        kind, quality = mj.mjtGeom, model.vis.quality
+        parts = [
+            g
+            for g in scene.geoms[: scene.ngeom]
+            if g.rgba[3] >= 0.995 and g.type != kind.mjGEOM_HFIELD
+        ]
+        ball, tube = _round_shapes(quality.numslices, quality.numstacks)
+        solids = [
+            (kind.mjGEOM_SPHERE, ball),
+            (kind.mjGEOM_CYLINDER, tube),
+            (kind.mjGEOM_BOX, _box(quality.numquads)),
+        ]
+        corners, indices, runs, keys = [model.mesh_vert.astype(_F)], [], ([], []), []
+        placed, sent = model.nmeshvert, 0
+        for shape, faces in solids:
+            keys.append((shape, -1))
+            for run, face in zip(runs, faces, strict=True):
+                face = np.array(face, _F).reshape(-1, 3)
+                run.append((len(face), 0, sent, placed, 0))
+                corners.append(face)
+                indices.append(np.arange(len(face)))
+                placed, sent = placed + len(face), sent + len(face)
+        for part in parts:
+            key = part.type, part.dataid
+            if key not in keys and (part.type != kind.mjGEOM_MESH or part.dataid % 2):
+                raise ValueError(f"Cannot draw the depth of {kind(part.type).name}")
+            if key not in keys:
+                mesh = part.dataid // 2
+                start = model.mesh_faceadr[mesh]
+                face = model.mesh_face[start : start + model.mesh_facenum[mesh]].ravel()
+                keys.append(key)
+                runs[0].append((len(face), 0, sent, model.mesh_vertadr[mesh], 0))
+                runs[1].append((0, 0, 0, 0, 0))
+                indices.append(face)
+                sent += len(face)
+        self.runs = np.array(runs[0] + runs[1], _COMMAND).reshape(2, -1)
+        self.corners = _store(np.concatenate(corners))
+        self.indices = _store(np.concatenate(indices).astype(np.uint32))
+        self.sky = np.any(model.tex_type == mj.mjtTexture.mjTEXTURE_SKYBOX)
 
-        def run(index, base):
-            nonlocal drawn
-            indices.append(index)
-            drawn += len(index)
-            return len(index), drawn - len(index), base
-
-        shape = []
-        meshes = sorted({g.dataid // 2 for g in parts if g.type == kind.mjGEOM_MESH})
-        for mesh in meshes:
-            start = model.mesh_faceadr[mesh]
-            faces = model.mesh_face[start : start + model.mesh_facenum[mesh]].ravel()
-            runs[kind.mjGEOM_MESH, mesh] = run(faces, model.mesh_vertadr[mesh]), (0, 0, 0)
-        for name, solid in solids.items():
-            pair = []
-            for corners in map(_corners, solid):
-                vertices.append(corners)
-                pair.append(run(np.arange(len(corners)), placed))
-                placed += len(corners)
-            runs[name, 0] = tuple(pair)
-        keys = list(runs)
-        for g in parts:
-            if g.objtype != mj.mjtObj.mjOBJ_GEOM or g.type not in (*solids, kind.mjGEOM_MESH):
-                raise ValueError(f"Cannot draw the depth of a {kind(g.type).name}")
-            if g.type == kind.mjGEOM_MESH and g.dataid % 2:
-                raise ValueError("Cannot draw the depth of a convex hull")
-            mesh = g.type == kind.mjGEOM_MESH
-            shape.append(keys.index((kind(g.type), g.dataid // 2 if mesh else 0)))
-        self.ball, self.tube = keys.index((kind.mjGEOM_SPHERE, 0)), keys.index((kind.mjGEOM_CYLINDER, 0))
-        self.ids = np.array([g.objid for g in parts])
-        count = len(parts) + extra
-        self.fixed = len(parts)
-        self.shape = np.full(count, self.ball)
-        self.shape[: self.fixed] = shape
-        self.size, self.reach = np.ones((count, 3), _F), np.zeros(count)
+        room = len(parts) + scene.maxgeom - scene.ngeom
+        self.fixed, self.ids = len(parts), np.array([g.objid for g in parts])
+        self.shape = np.zeros(room, int)
+        self.shape[: self.fixed] = [keys.index((g.type, g.dataid)) for g in parts]
+        self.pos, self.size, self.reach = np.zeros((room, 3), _F), np.ones((room, 3), _F), np.zeros(room)
+        self.mat = np.tile(np.eye(3, dtype=_F).ravel(), (room, 1))
         for i, g in enumerate(parts):
             if g.type == kind.mjGEOM_MESH:
-                at = model.mesh_vertadr[g.dataid // 2]
-                corners = model.mesh_vert[at : at + model.mesh_vertnum[g.dataid // 2]]
-                self.reach[i] = np.linalg.norm(corners, axis=1).max()
+                start = model.mesh_vertadr[g.dataid // 2]
+                points = model.mesh_vert[start : start + model.mesh_vertnum[g.dataid // 2]]
+                self.reach[i] = np.linalg.norm(points, axis=1).max()
             else:
-                self.size[i] = g.size
-                self.reach[i] = np.linalg.norm(g.size)
-        self.pos = np.zeros((count, 3), _F)
-        self.mat = np.tile(np.eye(3, dtype=_F).ravel(), (count, 1))
-        self.vertices, self.indices = np.concatenate(vertices), np.concatenate(indices)
-        self.runs = [_commands(*zip(*(r[k] for r in runs.values()), strict=True), 0) for k in (0, 1)]
-        self.sky = np.any(model.tex_type == mj.mjtTexture.mjTEXTURE_SKYBOX)
-        self.used, self.order = np.zeros(len(keys), np.int64), np.zeros(count, np.int64)
+                self.size[i], self.reach[i] = g.size, np.linalg.norm(g.size)
+        self.order, self.used = np.zeros(room, int), np.zeros(len(keys), int)
+
+    def _ground(self, model, scene):
+        """Send the plan of the soil once. Only its heights change."""
+        (soil,) = (g for g in scene.geoms[: scene.ngeom] if g.type == mj.mjtGeom.mjGEOM_HFIELD)
+        self.bed, self.soil = soil.objid, soil.dataid
+        self.n = int(model.hfield_nrow[self.soil])
+        radius, _, _, under = model.hfield_size[self.soil]
+        self.under = -_F(under)
+        self.grid, plan, indices, counts = _field(self.n, radius, model.vis.quality.numquads)
+        side = 4 * (self.n - 1)
+        starts = np.cumsum([0, *counts, *[side] * 4])
+        counts += [side] * 4 + [len(indices) - starts[-1]]
+        self.patches = np.array([(c, 0, s, 0, 0) for c, s in zip(counts, starts, strict=True)], _COMMAND)
+        self.patches["instances"][-1] = 1
+        self.plan, self.heights = _store(plan), len(plan)
+        self.soil_indices = _store(indices.astype(np.uint32))
+        self.home = np.zeros((2, 3), _F), np.tile(np.eye(3, dtype=_F).ravel(), (2, 1))
+        self.home += (np.array([[1] * 3, [self.far] * 3], _F),)
 
     def _open(self):
-        """Lay out matrices, soil heights and commands in one mapped buffer, and the depth it gives."""
+        """Lay out one exposure's matrices, heights and commands in a buffer the card reads."""
         s = _Slot()
-        sizes = dict(
-            place=(np.float32, (len(self.shape) + 2, 4, 4)),
-            up=(np.float32, (self.corners,)),
-            parts=(_COMMAND, (2, len(self.used))),
-            sky=(_COMMAND, (2,)),
-            top=(_COMMAND, (len(self.soil_top),)),
-            rim=(_COMMAND, (5,)),
-        )
-        at, end = {}, 0
-        for name, (kind, shape) in sizes.items():
-            at[name] = end
-            end += int(np.prod(shape)) * np.dtype(kind).itemsize
-        s.buffer, raw = _mapped(end, _STREAM)
-        s.at = at
-        for name, (kind, shape) in sizes.items():
-            size = int(np.prod(shape)) * np.dtype(kind).itemsize
-            setattr(s, name, raw[at[name] : at[name] + size].view(kind).reshape(shape))
+        size, shapes, start = _COMMAND.itemsize, len(self.used), 64 * (len(self.shape) + 2)
+        commands = start + 4 * self.heights
+        s.buffer, raw = _mapped(commands + size * (2 * shapes + 2 + len(self.patches)), _STREAM)
+        s.place = raw[:start].view(_F).reshape(-1, 4, 4)
+        s.up = raw[start:commands].view(_F)
         s.up[self.n**2 :] = self.under
-        s.parts[:] = self.runs
-        s.sky[:] = [r[self.tube] for r in self.runs]
-        s.sky["instances"], s.sky["base"] = 1, 1
-        s.top[:], s.rim[:] = self.soil_top, self.soil_rim
-        s.rim["instances"][4] = 1
-        s.arrays = []
-        for faces, across, stride, up, offset, step in (
-            (self.faces, self.shapes, 12, self.shapes, 8, 12),
-            (self.soil_faces, self.across, 8, s.buffer, at["up"], 4),
-        ):
-            array = GL.glGenVertexArrays(1)
-            GL.glBindVertexArray(array)
-            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, faces)
-            for where, name, count, pace, start in ((0, across, 2, stride, 0), (1, up, 1, step, offset)):
-                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, name)
-                GL.glEnableVertexAttribArray(where)
-                GL.glVertexAttribPointer(
-                    where, count, GL.GL_FLOAT, False, pace, ctypes.c_void_p(start)
-                )
-            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, s.buffer)
-            for c in range(4):
-                GL.glEnableVertexAttribArray(2 + c)
-                GL.glVertexAttribPointer(
-                    2 + c, 4, GL.GL_FLOAT, False, 64, ctypes.c_void_p(at["place"] + 16 * c)
-                )
-                GL.glVertexAttribDivisor(2 + c, 1)
-            s.arrays.append(array)
+        orders = raw[commands:].view(_COMMAND)
+        s.parts = orders[: 2 * shapes].reshape(2, shapes)
+        s.patches = orders[2 * shapes + 2 :]
+        s.parts[:], s.patches[:] = self.runs, self.patches
+        orders[2 * shapes : 2 * shapes + 2] = self.runs[:, 1]
+        orders["instances"][2 * shapes : 2 * shapes + 2] = 1
+        orders["base"][2 * shapes : 2 * shapes + 2] = 1
+        first = [commands + size * k for k in (0, shapes, 2 * shapes, 2 * shapes + 1, 2 * shapes + 2)]
+        first.append(first[-1] + size * (len(self.patches) - 5))
+        s.first = [ctypes.c_void_p(f) for f in first]
+        s.solid = self._array(s, self.indices, (self.corners, 12, 0), (self.corners, 12, 8))
+        s.ground = self._array(s, self.soil_indices, (self.plan, 8, 0), (s.buffer, 4, start))
         s.target, image = GL.glGenFramebuffers(1), GL.glGenRenderbuffers(1)
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, s.target)
         GL.glBindRenderbuffer(GL.GL_RENDERBUFFER, image)
@@ -508,83 +454,89 @@ class Raster:
         if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
             raise RuntimeError("Could not make a depth buffer")
         s.result, raw = _mapped(4 * self.width * self.height, _RETURN)
-        s.depth = raw.view(np.float32).reshape(self.height, self.width)
-        s.shown = np.zeros(len(self.soil_top) + 4, np.int64)
-        s.fence = None
+        s.depth = raw.view(_F).reshape(self.height, self.width)
+        s.shown = np.zeros(len(self.patches) - 1, np.uint32)
         self.slots.append(s)
 
-    def draw(self, slot, eye, data, height, grains, load):
-        """Start one exposure: grains are (x, y, z, radius), load is (position, rotation, size)."""
+    def _array(self, slot, indices, across, up):
+        """Bind plan, height and matrix of each corner to the shader's inputs."""
+        array = GL.glGenVertexArrays(1)
+        GL.glBindVertexArray(array)
+        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, indices)
+        columns = [(slot.buffer, 64, 16 * c) for c in range(4)]
+        for k, (buffer, stride, start) in enumerate((across, up, *columns)):
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, buffer)
+            GL.glEnableVertexAttribArray(k)
+            GL.glVertexAttribPointer(
+                k, (2, 1, 4, 4, 4, 4)[k], GL.GL_FLOAT, False, stride, ctypes.c_void_p(start)
+            )
+            GL.glVertexAttribDivisor(k, k > 1)
+        return array
+
+    def draw(self, slot, eye, model, data, grains, load):
+        """Start one exposure and return at once.
+
+        Grains are rows of position and radius. The load is a size, a centre and a rotation.
+        """
         while len(self.slots) <= slot:
             self._open()
         s, fixed = self.slots[slot], self.fixed
-        view = _look(eye)
-        axes = view[:3, :3].T.astype(float) * [[1], [1], [-1]]
-        at = np.array(eye.pos, float)
-        (a, b), (c, d) = self.edge[:2], self.edge[2:]
-        planes = np.stack(
-            [b * axes[2] + a * axes[0], b * axes[2] - a * axes[0],
-             d * axes[2] + c * axes[1], d * axes[2] - c * axes[1], axes[2]]
-        )
-        if not _soil(height, self.floor, self.ceiling, self.grid, at, planes, s.up, s.shown):
-            return False
-        s.top["instances"], s.rim["instances"][:4] = s.shown[:-4], s.shown[-4:]
+        view = _look(np.array(eye.pos, _F), np.array(eye.forward, _F), np.array(eye.up, _F))
+        at, planes = np.array(eye.pos, float), _planes(view, self.edge)
+        start = model.hfield_adr[self.soil]
+        heights = model.hfield_data[start : start + self.n**2].reshape(self.n, self.n)
+        self.home[0][:] = data.geom_xpos[self.bed], eye.pos
+        self.home[1][0] = data.geom_xmat[self.bed]
+        size, floor = _F(model.hfield_size[self.soil, 2]), float(data.geom_xpos[self.bed, 2])
+        _soil(heights, size, floor, float(self.under), self.grid, at, planes, s.up, s.shown)
+        s.patches["instances"][:-1] = s.shown
         self.pos[:fixed], self.mat[:fixed] = data.geom_xpos[self.ids], data.geom_xmat[self.ids]
         count = fixed + len(grains)
-        self.pos[fixed:count], self.mat[fixed:count] = grains[:, :3], np.eye(3).ravel()
-        self.size[fixed:count] = grains[:, 3:]
+        self.mat[fixed:count] = np.eye(3).ravel()
+        self.pos[fixed:count], self.size[fixed:count] = grains[:, :3], grains[:, 3:]
         self.reach[fixed:count] = grains[:, 3]
         if load is not None:
-            self.pos[count], self.mat[count], self.size[count] = load
-            self.reach[count] = np.linalg.norm(load[2])
+            self.size[count], self.pos[count], self.mat[count] = load
+            self.reach[count] = max(load[0])
             count += 1
-        _parts(self.pos[:count], self.reach, self.shape, at, axes, self.edge, self.order, self.used)
-        _place(
-            view, self.lens, np.arange(2),
-            np.array([[0, 0, self.floor], at], _F), np.tile(np.eye(3, dtype=_F).ravel(), (2, 1)),
-            np.array([[1, 1, 1], [_F(eye.frustum_far) * _F(0.7)] * 3], _F), s.place[:2],
-        )
-        total = self.used.sum()
-        _place(view, self.lens, self.order[:total], self.pos, self.mat, self.size, s.place[2 : 2 + total])
+        total = _parts(self.pos[:count], self.reach, self.shape, at, planes, self.order, self.used)
+        _place(view, self.lens, np.arange(2), *self.home, s.place)
+        _place(view, self.lens, self.order[:total], self.pos, self.mat, self.size, s.place[2:])
         s.parts["instances"] = self.used
         s.parts["base"] = 2 + np.cumsum(self.used) - self.used
+        self._send(s)
 
+    def _send(self, s):
+        shapes, size = len(self.used), _COMMAND.itemsize
+        parts, quads, sky, sky_quads, soil, rim = s.first
+        triangle, quad, index = GL.GL_TRIANGLES, GL.GL_QUADS, GL.GL_UNSIGNED_INT
+        draw = GL.glMultiDrawElementsIndirect
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, s.target)
         GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
         GL.glBindBuffer(GL.GL_DRAW_INDIRECT_BUFFER, s.buffer)
-        GL.glBindVertexArray(s.arrays[0])
-        size = _COMMAND.itemsize
-
-        def draw(kind, start, commands):
-            GL.glMultiDrawElementsIndirect(
-                kind, GL.GL_UNSIGNED_INT, ctypes.c_void_p(start), commands, size
-            )
-
-        shapes = len(self.used)
-        draw(GL.GL_TRIANGLES, s.at["parts"], shapes)
-        draw(GL.GL_QUADS, s.at["parts"] + size * shapes, shapes)
+        GL.glBindVertexArray(s.solid)
+        draw(triangle, index, parts, shapes, size)
+        draw(quad, index, quads, shapes, size)
         if self.sky:
             GL.glCullFace(GL.GL_FRONT)
-            draw(GL.GL_TRIANGLES, s.at["sky"], 1)
-            draw(GL.GL_QUADS, s.at["sky"] + size, 1)
+            draw(triangle, index, sky, 1, size)
+            draw(quad, index, sky_quads, 1, size)
             GL.glCullFace(GL.GL_BACK)
-        GL.glBindVertexArray(s.arrays[1])
-        draw(GL.GL_TRIANGLES, s.at["top"], len(s.top))
-        draw(GL.GL_QUADS, s.at["rim"], 5)
+        GL.glBindVertexArray(s.ground)
+        draw(triangle, index, soil, len(self.patches) - 5, size)
+        draw(quad, index, rim, 5, size)
         GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, s.result)
         GL.glReadPixels(
             0, 0, self.width, self.height, GL.GL_DEPTH_COMPONENT, GL.GL_FLOAT, ctypes.c_void_p(0)
         )
         s.fence = GL.glFenceSync(GL.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
         GL.glFlush()
-        return True
 
     def read(self, slot):
-        """Wait for an exposure. Its rows run from the bottom and are overwritten by the next one."""
+        """Wait for an exposure. Its rows run up from the bottom, until the slot is drawn again."""
         s = self.slots[slot]
         done = GL.glClientWaitSync(s.fence, GL.GL_SYNC_FLUSH_COMMANDS_BIT, 10**10)
         GL.glDeleteSync(s.fence)
-        s.fence = None
         if done not in (GL.GL_ALREADY_SIGNALED, GL.GL_CONDITION_SATISFIED):
             raise RuntimeError("The depth image was not drawn in time")
         return s.depth

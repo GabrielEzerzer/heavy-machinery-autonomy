@@ -10,8 +10,9 @@ import numpy as np
 from hma.world.articulation import sync
 from hma.world.depth import DepthSensor
 from hma.world.dig import FPS
+from hma.world.raster import Raster, metres
 from hma.world.surface import _GROUND, update_surface
-from hma.world.viewer import _material, _scene
+from hma.world.viewer import _heap, _material, _projected_radius, _scene
 
 WIDTH, HEIGHT = 320, 180
 FOV_Y_DEG = 60.0
@@ -31,16 +32,20 @@ def pose(world, q, v, height, inventory, particles):
     world.particles = particles[particles[:, 3] > 0]
 
 
-def _update_scene(world, scene):
+def _aim(world, eye):
     upper = world.data.body("upper")
     rotation = upper.xmat.reshape(3, 3)
+    eye.pos[:] = upper.xpos + rotation @ MOUNT_M
+    eye.forward[:] = rotation @ _FORWARD
+    eye.up[:] = rotation @ _UP
+    eye.frustum_near, eye.frustum_far = 0.03, 100
+    eye.frustum_top = eye.frustum_near * np.tan(np.radians(FOV_Y_DEG / 2))
+    eye.frustum_bottom = -eye.frustum_top
+
+
+def _machine(world, scene):
     for eye in scene.camera:
-        eye.pos[:] = upper.xpos + rotation @ MOUNT_M
-        eye.forward[:] = rotation @ _FORWARD
-        eye.up[:] = rotation @ _UP
-        eye.frustum_near, eye.frustum_far = 0.03, 100
-        eye.frustum_top = eye.frustum_near * np.tan(np.radians(FOV_Y_DEG / 2))
-        eye.frustum_bottom = -eye.frustum_top
+        _aim(world, eye)
     camera = mj.MjvCamera()
     camera.type = mj.mjtCamera.mjCAMERA_USER
     options = mj.MjvOption()
@@ -48,6 +53,10 @@ def _update_scene(world, scene):
     mj.mjv_updateScene(
         world.model, world.data, options, None, camera, mj.mjtCatBit.mjCAT_ALL, scene
     )
+
+
+def _update_scene(world, scene):
+    _machine(world, scene)
     for geom in scene.geoms[: scene.ngeom]:
         if geom.objtype == mj.mjtObj.mjOBJ_GEOM and world.model.geom_bodyid[geom.objid] == 0:
             geom.castshadow = 0
@@ -110,25 +119,43 @@ class _CabView:
         self.gl.free()
 
 
-class _DepthView(_CabView):
-    """A separate buffer with one central sample per pixel.
-
-    The colour buffer averages several samples and its resolved depth comes from one off centre.
-    Sharing its OpenGL state would change the colour image.
-    """
+class _DepthView:
+    """Depth at pixel centres, drawn apart from the colour image, which it must not change."""
 
     def __init__(self, world):
-        super().__init__(world, samples=0)
-        self.context.readDepthMap = mj.mjtDepthMap.mjDEPTH_ZEROFAR
-        self.scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 0
+        self.world, self.eye = world, mj.MjvGLCamera()
+        scene = _scene(world)
+        _machine(world, scene)
+        self.gl = mj.GLContext(WIDTH, HEIGHT)
+        try:
+            with self.gl.as_current():
+                self.raster = Raster(world.model, scene, WIDTH, HEIGHT)
+        except Exception:
+            self.close()
+            raise
+
+    def start(self, slot=0):
+        """Send the current state to be drawn and return at once. A slot holds one exposure."""
+        world, packets = self.world, self.world.particles
+        _aim(world, self.eye)
+        eye = mj.mjv_averageCamera(self.eye, self.eye)
+        radius = _projected_radius(packets[:, 3:], world.soil.density)
+        grains = np.concatenate([packets[:, :3], radius], 1)
+        with self.gl.as_current():
+            self.raster.draw(slot, eye, world.model, world.data, grains, _heap(world))
+
+    def finish(self, slot=0):
+        """Metres along the optical axis at pixel centres of the exposure that was started."""
+        with self.gl.as_current():
+            depth = self.raster.read(slot)
+        return metres(depth, float(self.eye.frustum_near), float(self.eye.frustum_far))
 
     def range(self):
-        """Metres along the optical axis at pixel centres."""
-        buffer = np.empty((HEIGHT, WIDTH), np.float32)
-        self._render(None, buffer)
-        eye = self.scene.camera[0]
-        near, far = float(eye.frustum_near), float(eye.frustum_far)
-        return near * far / (near + buffer[::-1].astype(float) * (far - near))
+        self.start()
+        return self.finish()
+
+    def close(self):
+        self.gl.free()
 
 
 class Views:

@@ -6,6 +6,7 @@ off by the mount error. Reading camera.mount() instead of the packet would remov
 """
 
 import numpy as np
+from numba import njit
 
 RANGE_M = (0.6, 8.0)
 BASELINE_M = 0.095
@@ -31,15 +32,39 @@ def _rotation(vector):
     return np.eye(3) + np.sin(angle) * skew + (1 - np.cos(angle)) * skew @ skew
 
 
-def _broken(z):
-    """Pixels beside an occlusion edge or on a surface seen at a shallow angle."""
-    mask = np.zeros(z.shape, bool)
-    for axis in (0, 1):
-        a, b = (np.moveaxis(x, axis, 0) for x in (z, mask))
-        jump = np.abs(np.diff(a, axis=0)) > EDGE * np.minimum(a[1:], a[:-1])
-        b[1:] |= jump
-        b[:-1] |= jump
-    return mask
+@njit(cache=True, nogil=True, error_model="numpy")
+def _measure(z, focal, scale, pixel, patch, holes, gaps, limits, out):
+    """Write what the camera reports of true ranges in metres, as millimetres.
+
+    Pixels beside an occlusion edge, or on a surface seen at a shallow angle, give no return.
+    """
+    pixel_noise, pixel_loss, patch_loss, step, jump, near, far = limits
+    rows, columns = z.shape
+    coarse, seen = np.empty(columns), np.empty(columns)
+    blank, edge = np.empty(columns, np.bool_), np.zeros(columns + 1, np.bool_)
+    broken = np.zeros((rows + 1, columns), np.bool_)
+    for i in range(rows - 1):
+        for j in range(columns):
+            a, b = z[i, j], z[i + 1, j]
+            broken[i + 1, j] = np.abs(b - a) > jump * (a if a < b else b)
+    for i in range(rows):
+        if i % PATCH == 0:
+            for j in range(columns):
+                coarse[j] = patch[i // PATCH, j // PATCH]
+                blank[j] = gaps[i // PATCH, j // PATCH] < patch_loss
+        for j in range(columns):
+            blur = focal / (z[i, j] * scale) + pixel_noise * pixel[i, j] + coarse[j]
+            seen[j] = np.rint(blur / step) * step
+        for j in range(columns - 1):
+            a, b = z[i, j], z[i, j + 1]
+            edge[j + 1] = np.abs(b - a) > jump * (a if a < b else b)
+        for j in range(columns):
+            r = focal / seen[j]
+            good = (seen[j] > 0) & (r >= near) & (r <= far) & (holes[i, j] >= pixel_loss)
+            seen[j] = np.rint(1000 * (r if good else 0.0))
+        for j in range(columns):
+            lost = blank[j] | broken[i, j] | broken[i + 1, j] | edge[j] | edge[j + 1]
+            out[i, j] = 0 if lost else np.uint16(np.int32(seen[j]))
 
 
 class DepthSensor:
@@ -50,7 +75,7 @@ class DepthSensor:
         self._matrix = np.array(matrix, float)
         self._scale = 1.0
         self._mount = np.array(mount, float)
-        self._held = None
+        self._held = self._drawn = None
         if not ideal:
             turn = _rotation(rng.normal(0, MOUNT_ROTATION_RAD, 3))
             shift = rng.normal(0, MOUNT_POSITION_M, 3)
@@ -59,28 +84,27 @@ class DepthSensor:
 
     def expose(self, z, time_s):
         """Return depth from this exposure, or repeat the previous one when the frame is lost."""
-        z = np.asarray(z, float)
+        z = np.ascontiguousarray(z, float)
         lost = False
-        if not self._ideal:
+        if self._ideal:
+            valid = (z >= RANGE_M[0]) & (z <= RANGE_M[1])
+            millimetres = np.rint(1000 * np.where(valid, z, 0)).astype(np.uint16)
+        else:
             shape, rng = z.shape, self._rng
             coarse = tuple(-(-n // PATCH) for n in shape)
-            pixel = rng.normal(0, PIXEL_NOISE, shape)
+            if self._drawn is None or self._drawn[0].shape != shape:
+                self._drawn = np.empty(shape), np.empty(shape)
+            pixel, holes = self._drawn
+            rng.standard_normal(out=pixel)
             patch = rng.normal(0, PATCH_NOISE, coarse)
-            holes = rng.random(shape) < PIXEL_LOSS
-            gaps = rng.random(coarse) < PATCH_LOSS
-            lost = rng.random() < FRAME_LOSS
-
-            def spread(a):
-                return a.repeat(PATCH, 0).repeat(PATCH, 1)[: shape[0], : shape[1]]
-
+            rng.random(out=holes)
+            gaps = rng.random(coarse)
+            lost = rng.random() < FRAME_LOSS and self._held is not None
+            millimetres = np.empty(shape, np.uint16)
             focal = self._matrix[0, 0] * MATCH_WIDTH / shape[1] * BASELINE_M
-            disparity = focal / (z * self._scale) + pixel + spread(patch)
-            disparity = np.rint(disparity / DISPARITY_STEP) * DISPARITY_STEP
-            missing = holes | spread(gaps) | _broken(z) | (disparity <= 0)
-            z = np.where(missing, 0, focal / np.where(missing, 1, disparity))
-        valid = (z >= RANGE_M[0]) & (z <= RANGE_M[1])
-        if self._held is None or not lost:
-            millimetres = np.rint(1000 * np.where(valid, z, 0)).astype(np.uint16)
+            limits = PIXEL_NOISE, PIXEL_LOSS, PATCH_LOSS, DISPARITY_STEP, EDGE, *RANGE_M
+            _measure(z, focal, self._scale, pixel, patch, holes, gaps, limits, millimetres)
+        if not lost:
             self._held = {"depth_mm": millimetres, "depth_time_s": time_s}
         return self._held | {
             "camera_matrix": self._matrix.copy(),
