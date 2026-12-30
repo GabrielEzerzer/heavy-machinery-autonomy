@@ -97,27 +97,41 @@ def _span(centre, sides, near, focal, middle, size, corner):
 
 
 @njit(cache=True)
-def hide(depth, near, far, across, down, matrix, frames, centres, halves, machine, unsure):
+def hide(depth, near, far, across, down, matrix, view, boxes, machine, unsure):
     """Mark the pixels whose return lies inside a box.
 
-    frames turn the camera's axes into each box's axes and centres are seen from the camera.
+    view is the turn and position of the camera. boxes hold the index of each geometry, the
+    position and turn of all of them, and each box's middle and half size in its geometry's frame.
     """
+    turn, position = view
+    index, places, turns, middles, halves = boxes
     focal, middle = (matrix[0, 0], matrix[1, 1]), (matrix[0, 2], matrix[1, 2])
     size, sides, corner = (depth.shape[1], depth.shape[0]), np.empty((3, 3)), np.empty((8, 3))
+    m, centre = np.empty((3, 3)), np.empty(3)
     nearest, farthest = near.min(), far.max()
-    for k in range(len(frames)):
-        m, h = frames[k], halves[k]
+    for k in range(len(index)):
+        g, h = index[k], halves[k]
+        for a in range(3):
+            centre[a] = 0.0
+            for b in range(3):
+                m[a, b] = 0.0
+                for c in range(3):
+                    m[a, b] += turn[c, a] * turns[g, 3 * c + b]
+                centre[a] += turn[b, a] * (places[g, b] - position[b])
+        for a in range(3):
+            for b in range(3):
+                centre[a] += m[a, b] * middles[k, b]
         for a in range(3):
             for b in range(3):
                 sides[a, b] = m[a, b] * (h[b] + 2 * SLACK)
         reach = abs(sides[2, 0]) + abs(sides[2, 1]) + abs(sides[2, 2])
         unsure[k] = False
-        front, back = centres[k, 2] - reach, centres[k, 2] + reach
+        front, back = centre[2] - reach, centre[2] + reach
         if front > farthest or back < nearest:
             continue
         clip = nearest * (1 - 1e-9)
-        left, right, top, bottom = _span(centres[k], sides, clip, focal, middle, size, corner)
-        c0, c1, c2 = centres[k]
+        left, right, top, bottom = _span(centre, sides, clip, focal, middle, size, corner)
+        c0, c1, c2 = centre
         o0 = c0 * m[0, 0] + c1 * m[1, 0] + c2 * m[2, 0]
         o1 = c0 * m[0, 1] + c1 * m[1, 1] + c2 * m[2, 1]
         o2 = c0 * m[0, 2] + c1 * m[1, 2] + c2 * m[2, 2]
@@ -125,25 +139,27 @@ def hide(depth, near, far, across, down, matrix, frames, centres, halves, machin
         h0, h1, h2 = h[0], h[1], h[2]
         close = 0
         for i in range(top // TILE, (bottom + TILE - 1) // TILE):
+            first, end = size[0], 0
             for j in range(left // TILE, (right + TILE - 1) // TILE):
-                if near[i, j] > back or far[i, j] < front:
-                    continue
-                first, end = j * TILE, min(j * TILE + TILE, size[0])
-                for r in range(i * TILE, min(i * TILE + TILE, size[1])):
-                    y = down[r]
-                    s0 = y * m[1, 0] + m[2, 0]
-                    s1 = y * m[1, 1] + m[2, 1]
-                    s2 = y * m[1, 2] + m[2, 2]
-                    row, own = depth[r], machine[r]
-                    for c in range(first, end):
-                        d, x = row[c], across[c]
-                        a0 = abs((x * m00 + s0) * d - o0)
-                        a1 = abs((x * m01 + s1) * d - o1)
-                        a2 = abs((x * m02 + s2) * d - o2)
-                        inner = (a0 < h0 - SLACK) & (a1 < h1 - SLACK) & (a2 < h2 - SLACK)
-                        outer = (a0 <= h0 + SLACK) & (a1 <= h1 + SLACK) & (a2 <= h2 + SLACK)
-                        own[c] |= inner
-                        close += outer & ~inner
+                if near[i, j] <= back and far[i, j] >= front:
+                    first, end = min(first, j * TILE), min(j * TILE + TILE, size[0])
+            if first >= end:
+                continue
+            for r in range(i * TILE, min(i * TILE + TILE, size[1])):
+                y = down[r]
+                s0 = y * m[1, 0] + m[2, 0]
+                s1 = y * m[1, 1] + m[2, 1]
+                s2 = y * m[1, 2] + m[2, 2]
+                row, own, along = depth[r, first:end], machine[r, first:end], across[first:end]
+                for c in range(end - first):
+                    d, x = row[c], along[c]
+                    a0 = abs((x * m00 + s0) * d - o0) - h0
+                    a1 = abs((x * m01 + s1) * d - o1) - h1
+                    a2 = abs((x * m02 + s2) * d - o2) - h2
+                    inner = (a0 < -SLACK) & (a1 < -SLACK) & (a2 < -SLACK)
+                    outer = (a0 <= SLACK) & (a1 <= SLACK) & (a2 <= SLACK)
+                    own[c] |= inner
+                    close += outer & ~inner
         unsure[k] = close > 0
 
 

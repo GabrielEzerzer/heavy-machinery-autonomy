@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 import zlib
 from pathlib import Path
@@ -26,27 +27,31 @@ def _parts() -> list[tuple[str, str, str, str, str]]:
 
 
 PARTS = _parts()
+SEATS = {name: (body, np.array(local)) for name, (body, local) in PINS.items()}
 ALONG_Z = {f"{name}_{piece}" for name in CYLINDERS for piece in ("barrel", "rod")}
 
 
 def pin_positions(model: mujoco.MjModel, data: mujoco.MjData, prefix: str) -> dict[str, np.ndarray]:
-    out = {}
-    for name, (body, local) in PINS.items():
-        b = model.body(prefix + body).id
-        out[name] = data.xpos[b] + data.xmat[b].reshape(3, 3) @ local
-    arm = model.body(prefix + "arm").id
+    places, turns = data.xpos, data.xmat
+    ids = {name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, prefix + name)
+           for name in ("upper", "boom", "arm", "bucket")}
+    frames = {name: (places[b], turns[b].reshape(3, 3)) for name, b in ids.items()}
     x, z = coupler(data.qpos[model.joint(prefix + "bucket").qposadr[0]])[0]
-    out["coupler"] = data.xpos[arm] + data.xmat[arm].reshape(3, 3) @ np.array([x, 0.0, z])
-    return out
+    pins = SEATS | {"coupler": ("arm", np.array([x, 0.0, z]))}
+    return {name: frames[body][0] + frames[body][1] @ local for name, (body, local) in pins.items()}
+
+
+def _cross(a: list[float], b: list[float]) -> list[float]:
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 
 
 def _frame(axis: np.ndarray, pin_axis: np.ndarray, along_z: bool) -> np.ndarray:
-    axis = axis / np.linalg.norm(axis)
+    axis = axis / math.sqrt(axis @ axis)
     y = pin_axis - (pin_axis @ axis) * axis
-    y /= np.linalg.norm(y)
-    if along_z:
-        return np.column_stack([np.cross(y, axis), y, axis])
-    return np.column_stack([axis, y, np.cross(axis, y)])
+    y /= math.sqrt(y @ y)
+    a, b = axis.tolist(), y.tolist()
+    columns = (_cross(b, a), b, a) if along_z else (a, b, _cross(a, b))
+    return np.array(columns).T
 
 
 def write_png(path: Path, rgb: np.ndarray) -> None:

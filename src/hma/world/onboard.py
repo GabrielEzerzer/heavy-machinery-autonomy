@@ -171,14 +171,12 @@ class Onboard:
 
         self._rig._place(joint)
         d = self._rig.data
-        axes = d.geom_xmat[self._boxes].reshape(-1, 3, 3)
-        centre = d.geom_xpos[self._boxes] + np.einsum("kij,kj->ki", axes, self._middle)
         grid = rays(matrix, depth.shape)
-        machine, unsure = np.zeros(depth.shape, bool), np.empty(len(axes), bool)
+        machine, unsure = np.zeros(depth.shape, bool), np.empty(len(self._boxes), bool)
+        boxes = self._boxes, d.geom_xpos, d.geom_xmat, self._middle, self._half
         hide(
             depth, near, far, grid[0, :, 0].copy(), grid[:, 0, 1].copy(), matrix,
-            np.ascontiguousarray(turn.T @ axes), (centre - position) @ turn, self._half,
-            machine, unsure,
+            (turn, position), boxes, machine, unsure,
         )  # fmt: skip
         if unsure.any():
             valid = np.isfinite(depth)
