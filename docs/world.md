@@ -145,6 +145,8 @@ The default uses 25 mm cells and 256 physics steps per second. Repeat the refere
 
 The [original comparison](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/tree/2f90234) measured the peak force after adding the carried soil’s weight and before adding payload inertia. This also applies to the interrupted trial below. Current runs subtract the weight from the vertical force before taking the magnitude of the lip and shell force. The machine still feels the full load. The old peak alone cannot tell us the corrected peak, which may occur at a different step.
 
+The table, the paragraph after it and the entry and clearance figures below also come from before the valves were metered for the speed the piston reaches. With that correction, the same four digs in table order held 307.0, 308.8, 310.4 and 310.9 kg on the first pass and 200.4, 205.9, 205.5 and 205.0 kg on the second. The second loads differ from the finest run by -2.2%, +0.5% and +0.2%.
+
 | Steps/s | Cell | First load | Second load | Total cut | Positive motor work | Peak with weight | Second load difference |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 256 | 50 mm | 319.3 kg | 185.9 kg | 511.7 kg | 194.1 kJ | 21.48 kN | -8.2% |
