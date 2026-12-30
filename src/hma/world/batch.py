@@ -8,13 +8,23 @@ from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
 from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
 from hma.world.clearance import Clearance
+from hma.world.fuse import Fused
 from hma.world.monitor import Monitor, Totals, raise_fault
+from hma.world.newton import Newton
 from hma.world.terrain import SOIL, Terrain
 
 wp.set_module_options({"enable_backward": False})
 
 
 _NQ, _NV = 21, 20
+_NO_CONTACT = (
+    "_primitive_narrowphase",
+    "_efc_contact_init",
+    "_efc_contact_jac_dense",
+    "_efc_contact_update",
+    "_update_gradient_JTCJ_dense",
+)
+_APART = ("_patch",)
 
 
 @wp.struct
@@ -183,10 +193,20 @@ class Batch:
             self._velocity_sum.zero_()
         return mean
 
+    def _joined(self):
+        """Join the small launches of a step into a few kernels with the same operations."""
+        constants = {
+            a.ptr: a.numpy()
+            for a in vars(self.m).values()
+            if isinstance(a, wp.array) and a.size and wp.types.type_is_int(a.dtype)
+        }
+        return Fused(self.count, _NO_CONTACT, constants, 4, Newton(self.m, self.d).table(), _APART)
+
     def _capture(self, commands):
         d = self.d
         observe = self.terrain is not None and commands.shape[2] == 6
-        with wp.ScopedCapture() as capture:
+        joined = self._joined()
+        with wp.ScopedCapture() as capture, joined:
             mjw.step1(self.m, d)
             self._clearance(d)
             if self.terrain is not None:
