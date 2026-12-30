@@ -19,7 +19,6 @@ _TIE = 2e-6
 _PUSH = wp.constant(F(0.02 * 0.5 * FRONT["bucket"]))
 _REACH = wp.constant(F(0.015))
 STREAMS = 10
-LANES = 256
 
 
 @wp.struct
