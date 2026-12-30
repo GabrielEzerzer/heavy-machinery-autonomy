@@ -352,6 +352,30 @@ def _heading(m: _Motion, point: wp.vec3, z: float, horizontal: wp.vec3):
 
 
 @wp.func
+def _bites(bed: _Bed, m: _Motion, w: int, k: int):
+    """Whether soil anywhere near a panel stands high enough over its steel to yield."""
+    low, high = wp.vec3(wp.inf, wp.inf, wp.inf), wp.vec2(-wp.inf, -wp.inf)
+    for i in range(9):
+        probe = bed.probes[k, i]
+        r = m.turn @ wp.vec3(probe[0], probe[1], probe[2])
+        at = _place(bed, m, r, wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r))
+        low = wp.min(low, at)
+        high = wp.max(high, wp.vec2(at[0], at[1]))
+    last = bed.height.shape[1] - 1
+    reach = 0.5 * (m.width - 1.0)
+    edge = float(last)
+    left = int(wp.floor(wp.clamp(low[0], 0.0, edge) - reach))
+    back = int(wp.floor(wp.clamp(low[1], 0.0, edge) - reach))
+    right = int(wp.floor(wp.clamp(high[0], 0.0, edge) - reach)) + m.size
+    front = int(wp.floor(wp.clamp(high[1], 0.0, edge) - reach)) + m.size
+    top = wp.float32(-_DEPTH)
+    for row in range(wp.max(left, 0), wp.min(right, last + 1)):
+        for col in range(wp.max(back, 0), wp.min(front, last + 1)):
+            top = wp.max(top, bed.height[w, row, col])
+    return top - wp.max(-_DEPTH, low[2]) > 0.999 * _YIELD_DEPTH
+
+
+@wp.func
 def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     """Lower the soil a point of steel stands too deep in and return what it scrapes."""
     point = wp.vec3(probe[0], probe[1], probe[2])
@@ -658,13 +682,14 @@ def _press(
             bed.stored[w, k] = 0.0
         elif _touches(bed, m, w, k):
             bed.listed[w, wp.atomic_add(bed.count, w, 1)] = k
-            first = bed.probes[k, 0]
-            if first[3] > 0.0:
-                bed.yielding[w, wp.atomic_add(bed.yields, w, 1)] = k
     _wait()
     felt = _Sum()
     for item in range(lane, bed.count[w], lanes):
-        out = _react(bed, m, w, bed.listed[w, item])
+        k = bed.listed[w, item]
+        first = bed.probes[k, 0]
+        if first[3] > 0.0 and _bites(bed, m, w, k):
+            bed.yielding[w, wp.atomic_add(bed.yields, w, 1)] = k
+        out = _react(bed, m, w, k)
         for axis in range(6):
             felt[axis] += wp.int64(wp.round(out.force[axis] * _EXACT))
             felt[6 + axis] += wp.int64(wp.round(out.sweep[axis] * _EXACT))
@@ -672,6 +697,7 @@ def _press(
             _mark(words, 0, wp.uint32(1))
         if out.stored != 0:
             _mark(words, 1, wp.uint32(1))
+    _wait()
     for item in range(lane, 9 * bed.yields[w], lanes):
         probe = bed.probes[bed.yielding[w, item // 9], item % 9]
         if probe[3] > 0.0:
