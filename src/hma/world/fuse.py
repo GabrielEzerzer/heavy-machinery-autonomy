@@ -4,7 +4,8 @@ Between two launches the card starts and drains a kernel. A step of the machine 
 most over in a microsecond. Here a block of threads a world does the work of them all. Stages that
 touch different arrays run side by side, one that needs another's result waits for it. The bodies
 are the original ones and still pass everything through memory, so every operation, its order
-within a thread and its rounding stay as they were. Arrays named as constant are read from the
+within a thread and its rounding stay as they were. A tiled kernel wider than a warp waits for
+its whole block, so it keeps its own launch. Arrays named as constant are read from the
 card's constant memory.
 """
 
@@ -237,14 +238,15 @@ class Fused:
         dim = tuple(dim) if hasattr(dim, "__len__") else (dim,)
         if name in self.skip or 0 in dim:
             return
-        if name in self.apart or dim[0] != self.count:
-            self._run()
-            run, block = self._saved[tiled], block_dim or 256
-            run(kernel, dim=dim, inputs=inputs, outputs=outputs, block_dim=block)
-            return
         args = [*inputs, *outputs]
-        other = self.replace.get(name, lambda _: None)(args)
+        same = dim[0] == self.count
+        other = self.replace.get(name, lambda _: None)(args) if same else None
         if other == ():
+            return
+        block = block_dim or 256
+        if name in self.apart or not same or (tiled and not other and block > WARP):
+            self._run()
+            self._saved[tiled](kernel, dim=dim, inputs=inputs, outputs=outputs, block_dim=block)
             return
         if other:
             (kernel, args), dim, tiled = other, (self.count,), True
@@ -266,7 +268,7 @@ class Fused:
         self._stages.append(stage)
 
     def _launch_tiled(self, kernel, dim, inputs=(), outputs=(), block_dim=None, **_):
-        self._launch(kernel, dim, inputs, outputs, tiled=True)
+        self._launch(kernel, dim, inputs, outputs, block_dim, tiled=True)
 
     def _flat(self, array):
         self._kept.append(array)

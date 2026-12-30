@@ -10,7 +10,7 @@ from hma.machine.kinematics import JOINT_LIMITS, LIMIT_TOLERANCE
 from hma.world import gpu_hydraulic as gpu
 from hma.world import hydraulic, pumps, transmission
 from hma.world.clearance import Clearance
-from hma.world.fuse import Fused
+from hma.world.fuse import WARP, Fused
 from hma.world.monitor import Monitor, Totals, raise_fault
 from hma.world.newton import Newton
 from hma.world.terrain import SOIL, Terrain
@@ -26,7 +26,7 @@ _NO_CONTACT = (
     "_efc_contact_update",
     "_update_gradient_JTCJ_dense",
 )
-_APART = "_support", "_overlap", "_relax_cuda"
+_APART = "_overlap", "_relax_cuda"
 
 
 @wp.struct
@@ -120,6 +120,8 @@ class Batch:
             self._collides = bool((model.geom_contype | model.geom_conaffinity).any())
             rows = 400 if self._collides else model.neq + model.nv + model.njnt
             self.d = mjw.make_data(model, nworld=count, nconmax=128, njmax=rows)
+            if not self._collides:
+                self.m.block_dim.linesearch_iterative = -(-rows // WARP) * WARP
             self._cursor = wp.empty(count, dtype=int)
             self._before = wp.empty_like(self.d.qpos)
             self._acc = wp.zeros_like(self.d.qvel)
