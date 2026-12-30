@@ -32,7 +32,10 @@ UNKNOWN, CURRENT, DISTURBED = 0, 1, 2
 
 
 def _kernels():
-    """The compiled loops, loaded when the first map needs them."""
+    """The compiled loops, loaded with the first map. Most load again on their first call.
+
+    withdraw first runs when the bucket meets the ground, so a new map loads it beforehand.
+    """
     from hma.world import mapping
 
     return mapping
@@ -52,6 +55,7 @@ class Memory:
         self._room = None
         self.time_s = None
         self.lift_m = 0.0
+        _kernels().withdraw(np.empty(0, np.int64), 0, n, self._cells, self._held)
 
     _z = property(lambda self: self._cells["z"].T)
     _var = property(lambda self: self._cells["var"].T)

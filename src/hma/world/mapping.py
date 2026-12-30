@@ -584,6 +584,8 @@ def lowered(points, lift, plan, limits, state, held, confirm, column):
 @njit(cache=True)
 def withdraw(column, reach, n, state, held):
     """Withdraw every surface within reach cells of these columns and forget their anchors."""
+    if not len(column):
+        return
     top, bottom, left, right = n, -1, n, -1
     for c in column:
         x, y = c // n, c % n

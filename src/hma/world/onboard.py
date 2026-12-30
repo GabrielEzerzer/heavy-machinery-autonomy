@@ -68,6 +68,7 @@ class Onboard:
         self._rig = Excavator()
         m = self._rig.model
         boom, bucket = m.body("boom").id, m.body("bucket").id
+        self._bucket_id = bucket
         hull = (m.geom_group == 3) & (m.geom_bodyid == boom)
         seen = (m.geom_group != 3) & (m.geom_bodyid > 0) & (m.geom_dataid != m.mesh("boom").id)
         self._boxes = np.flatnonzero(hull | seen)
@@ -107,8 +108,8 @@ class Onboard:
         d = self._rig.data
         d.qpos[:] = joint
         mj.mj_kinematics(self._rig.model, d)
-        body = d.body("bucket")
-        return self._bucket @ body.xmat.reshape(3, 3).T + body.xpos
+        turn = d.xmat[self._bucket_id].reshape(3, 3)
+        return self._bucket @ turn.T + d.xpos[self._bucket_id]
 
     def _start(self, time_s, packet):
         gyro, force = packet["gyro"], packet["specific_force"]
