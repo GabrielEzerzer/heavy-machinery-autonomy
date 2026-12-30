@@ -23,6 +23,10 @@ _CLEAR = 1.0e-4
 _BLOCK = 16
 _LANES = 256
 _Strip = wp.types.vector(length=_BLOCK + 2, dtype=float)
+_Points = wp.types.matrix(shape=(STEEL_BLOCK, 3), dtype=float)
+_Places = wp.types.vector(length=STEEL_BLOCK, dtype=int)
+_Heights = wp.types.vector(length=STEEL_BLOCK, dtype=float)
+_Corners = wp.types.matrix(shape=(STEEL_BLOCK, 4), dtype=float)
 
 
 @wp.struct
@@ -107,46 +111,88 @@ def _prep_ceiling(s: _Slope, pose: wp.array2d(dtype=wp.transform), lanes: int):
 
 
 @wp.func
-def _hold(s: _Slope, w: int, p: wp.vec3, top: float, origin: wp.vec2i):
-    """Lower the ceiling of the column a point of steel stands in."""
+def _column(s: _Slope, p: wp.vec3, top: float, origin: wp.vec2i):
+    """Which column of the window a point of steel stands in, or -1 if it holds back no soil."""
     n, side = s.height.shape[1], s.ceiling.shape[1]
     i = int(wp.floor(p[0] / s.dx + 0.5 * float(n)))
     j = int(wp.floor(p[1] / s.dx + 0.5 * float(n)))
-    if i >= 0 and j >= 0 and i < n and j < n:
-        u = i - origin[0]
-        v = j - origin[1]
-        if p[2] <= top and u >= 0 and u < side and v >= 0 and v < side:
-            if p[2] < s.ceiling[w, u, v]:
-                wp.atomic_min(s.ceiling, w, u, v, p[2])
-            return 1
-    return 0
+    u, v = i - origin[0], j - origin[1]
+    if i >= 0 and j >= 0 and i < n and j < n and p[2] <= top:
+        if u >= 0 and u < side and v >= 0 and v < side:
+            return u * side + v
+    return -1
 
 
 @wp.func
-def _spare(s: _Slope, w: int, p: wp.vec3, reach: wp.vec3, top: float, origin: wp.vec2i):
-    """Whether a box is above the soil or no lower than what its columns already hold."""
-    low = p[2] - reach[2]
-    if low > top:
-        return True
-    n, side = s.height.shape[1], s.ceiling.shape[1]
+def _hold(s: _Slope, w: int, points: _Points, top: float, origin: wp.vec2i):
+    """Lower the ceiling of the columns that a few points of steel stand in, read together."""
+    side = s.ceiling.shape[1]
+    at, held = _Places(), _Heights()
+    for k in range(STEEL_BLOCK):
+        at[k] = _column(s, points[k], top, origin)
+        c = wp.max(0, at[k])
+        held[k] = s.ceiling[w, c // side, c % side]
+    hit = wp.int32(0)
+    for k in range(STEEL_BLOCK):
+        c = at[k]
+        if c >= 0:
+            hit = 1
+            if points[k][2] < held[k]:
+                wp.atomic_min(s.ceiling, w, c // side, c % side, points[k][2])
+    return hit
+
+
+@wp.struct
+class _Boxes:
+    """The columns under a few boxes of steel and how low the boxes reach."""
+
+    low: _Heights
+    rows: _Places
+    cols: _Places
+    more: _Places
+
+
+@wp.func
+def _over(s: _Slope, p: wp.vec3, reach: wp.vec3):
+    """The first column under a box, and one bit each if it also covers the next row or column."""
+    n = s.height.shape[1]
     i0 = int(wp.floor((p[0] - reach[0]) / s.dx + 0.5 * float(n)))
     i1 = int(wp.floor((p[0] + reach[0]) / s.dx + 0.5 * float(n)))
     j0 = int(wp.floor((p[1] - reach[1]) / s.dx + 0.5 * float(n)))
     j1 = int(wp.floor((p[1] + reach[1]) / s.dx + 0.5 * float(n)))
-    if i1 - i0 > 1 or j1 - j0 > 1:
-        return False
-    for k in range(4):
-        i, j = wp.where(k < 2, i0, i1), wp.where(k % 2 == 0, j0, j1)
-        u, v = i - origin[0], j - origin[1]
-        if i >= 0 and j >= 0 and i < n and j < n:
-            if u >= 0 and u < side and v >= 0 and v < side and s.ceiling[w, u, v] > low:
-                return False
-    return True
+    more = i1 - i0 + 2 * (j1 - j0)
+    return wp.vec3i(i0, j0, wp.where(i1 - i0 > 1 or j1 - j0 > 1, 4, more))
+
+
+@wp.func
+def _spare(s: _Slope, w: int, boxes: _Boxes, top: float, origin: wp.vec2i):
+    """Which boxes are above the soil or no lower than what their columns already hold."""
+    n, side = s.height.shape[1], s.ceiling.shape[1]
+    lowest = _Corners()
+    for k in range(STEEL_BLOCK):
+        more = boxes.more[k]
+        for q in range(4):
+            i, j = boxes.rows[k] + (q & more & 1), boxes.cols[k] + ((q & more) >> 1)
+            u, v = i - origin[0], j - origin[1]
+            inside = i >= 0 and j >= 0 and i < n and j < n
+            inside = inside and u >= 0 and u < side and v >= 0 and v < side
+            held = s.ceiling[w, wp.clamp(u, 0, side - 1), wp.clamp(v, 0, side - 1)]
+            lowest[k, q] = wp.where(inside, held, -wp.inf)
+    bits = wp.int32(0)
+    for k in range(STEEL_BLOCK):
+        low = boxes.low[k]
+        high = wp.max(wp.max(lowest[k, 0], lowest[k, 1]), wp.max(lowest[k, 2], lowest[k, 3]))
+        if low > top or (boxes.more[k] < 4 and not high > low):
+            bits |= 1 << k
+    return bits
 
 
 @wp.kernel
 def _steel(s: _Slope, pose: wp.array2d(dtype=wp.transform), steel: Steel, lanes: int):
-    """Take one point of every block of steel, then the blocks that may still reach lower."""
+    """Take one point of every block of steel, then the blocks that may still reach lower.
+
+    A group of blocks above all the soil is left out at once.
+    """
     w, lane = wp.tid()
     if s.clock[w] != 0:
         return
@@ -159,28 +205,52 @@ def _steel(s: _Slope, pose: wp.array2d(dtype=wp.transform), steel: Steel, lanes:
     rows = int(wp.ceil(0.4 / s.dx))
     cols = int(wp.ceil(2.0 * _WIDTH / s.dx))
     hit = wp.int32(0)
-    for k in range(lane, (rows + 1) * (cols + 1), lanes):
-        t = float(k // (cols + 1)) / float(rows)
-        y = _WIDTH * (float(k % (cols + 1)) / float(cols) - 0.5)
-        point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
-        hit |= _hold(s, w, wp.transform_point(bucket, point), top, origin)
-    blocks = steel.centre.shape[0]
-    for b in range(lane, blocks, lanes):
-        point = steel.points[b * STEEL_BLOCK + STEEL_BLOCK // 2]
-        hit |= _hold(s, w, wp.transform_point(bucket, point), top, origin)
+    points = _Points()
+    lip = (rows + 1) * (cols + 1)
+    for first in range(lane, lip, STEEL_BLOCK * lanes):
+        for q in range(STEEL_BLOCK):
+            k = wp.min(first + q * lanes, lip - 1)
+            t = float(k // (cols + 1)) / float(rows)
+            y = _WIDTH * (float(k % (cols + 1)) / float(cols) - 0.5)
+            point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
+            points[q] = wp.transform_point(bucket, point)
+        hit |= _hold(s, w, points, top, origin)
+    groups = steel.group_centre.shape[0]
     turn = wp.quat_to_matrix(wp.transform_get_rotation(bucket))
-    for b in range(lane, blocks, lanes):
-        e = steel.half[b]
-        reach = wp.vec3(
-            wp.dot(wp.abs(turn[0]), e) + _CLEAR,
-            wp.dot(wp.abs(turn[1]), e) + _CLEAR,
-            wp.dot(wp.abs(turn[2]), e) + _CLEAR,
-        )
-        if _spare(s, w, wp.transform_point(bucket, steel.centre[b]), reach, top, origin):
+    ax, ay, az = wp.abs(turn[0]), wp.abs(turn[1]), wp.abs(turn[2])
+    clear = wp.vec3(_CLEAR, _CLEAR, _CLEAR)
+    for g in range(lane, groups, lanes):
+        reach = wp.dot(az, steel.group_half[g]) + _CLEAR
+        if wp.transform_point(bucket, steel.group_centre[g])[2] - reach > top:
             continue
-        for k in range(STEEL_BLOCK):
-            point = steel.points[b * STEEL_BLOCK + k]
-            hit |= _hold(s, w, wp.transform_point(bucket, point), top, origin)
+        first = g * STEEL_BLOCK
+        for q in range(STEEL_BLOCK):
+            point = steel.points[(first + q) * STEEL_BLOCK + STEEL_BLOCK // 2]
+            points[q] = wp.transform_point(bucket, point)
+        hit |= _hold(s, w, points, top, origin)
+    for g in range(lane, groups, lanes):
+        reach = wp.dot(az, steel.group_half[g]) + _CLEAR
+        if wp.transform_point(bucket, steel.group_centre[g])[2] - reach > top:
+            continue
+        first = g * STEEL_BLOCK
+        boxes = _Boxes()
+        for q in range(STEEL_BLOCK):
+            e = steel.half[first + q]
+            around = wp.vec3(wp.dot(ax, e), wp.dot(ay, e), wp.dot(az, e)) + clear
+            place = wp.transform_point(bucket, steel.centre[first + q])
+            over = _over(s, place, around)
+            boxes.low[q] = place[2] - around[2]
+            boxes.rows[q] = over[0]
+            boxes.cols[q] = over[1]
+            boxes.more[q] = over[2]
+        spare = _spare(s, w, boxes, top, origin)
+        for q in range(STEEL_BLOCK):
+            if spare & (1 << q):
+                continue
+            for k in range(STEEL_BLOCK):
+                point = steel.points[(first + q) * STEEL_BLOCK + k]
+                points[k] = wp.transform_point(bucket, point)
+            hit |= _hold(s, w, points, top, origin)
     if hit != 0:
         s.has_ceiling[w] = 1
 

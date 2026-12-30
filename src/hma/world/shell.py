@@ -94,11 +94,13 @@ class _Reaction:
 
 @wp.struct
 class Steel:
-    """Every sample of the bucket in blocks of neighbours, each with the box around it."""
+    """Every sample of the bucket in blocks and groups of neighbours, with the boxes around them."""
 
     points: wp.array(dtype=wp.vec3)
     centre: wp.array(dtype=wp.vec3)
     half: wp.array(dtype=wp.vec3)
+    group_centre: wp.array(dtype=wp.vec3)
+    group_half: wp.array(dtype=wp.vec3)
 
 
 @wp.func
@@ -159,13 +161,18 @@ def _steel(points, device):
     place = np.floor((points - points.min(axis=0)) / 0.004).astype(np.int64)
     code = sum(((place >> bit) & 1) << (3 * bit + 2 - np.arange(3)) for bit in range(10))
     points = points[np.argsort(code.sum(axis=1), kind="stable")]
-    points = np.pad(points, ((0, -len(points) % STEEL_BLOCK), (0, 0)), mode="edge")
-    block = points.reshape(-1, STEEL_BLOCK, 3).astype(float)
-    low, high = block.min(axis=1), block.max(axis=1)
+    points = np.pad(points, ((0, -len(points) % STEEL_BLOCK**2), (0, 0)), mode="edge")
     steel = Steel()
     steel.points = wp.array(points, dtype=wp.vec3, device=device)
-    steel.centre = wp.array(0.5 * (low + high), dtype=wp.vec3, device=device)
-    steel.half = wp.array(0.5 * (high - low), dtype=wp.vec3, device=device)
+
+    def boxes(size):
+        block = points.reshape(-1, size, 3).astype(float)
+        low, high = block.min(axis=1), block.max(axis=1)
+        sides = 0.5 * (low + high), 0.5 * (high - low)
+        return (wp.array(side, dtype=wp.vec3, device=device) for side in sides)
+
+    steel.centre, steel.half = boxes(STEEL_BLOCK)
+    steel.group_centre, steel.group_half = boxes(STEEL_BLOCK**2)
     return steel
 
 
