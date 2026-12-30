@@ -22,11 +22,12 @@ def grid(request):
 
 
 class Bed:
-    def __init__(self, grid, count=1, device="cpu", soil=SAND, parallel=None):
+    def __init__(self, grid, count=1, device="cpu", soil=SAND, lanes=None):
         from hma.world.shell import Shell
 
         model, dx = grid
-        self.shell = Shell(model, count, dx, model.opt.timestep, device, soil, parallel)
+        self.shell = Shell(model, count, dx, model.opt.timestep, device, soil)
+        self.shell._lanes = lanes or self.shell._lanes
         n = round(20 / dx)
         self.h = wp.zeros((count, n, n), dtype=float, device=device)
         self.c = wp.zeros_like(self.h)
@@ -365,22 +366,21 @@ def test_lifting_clear_or_resetting_leaves_nothing_for_the_next_step(grid):
 @pytest.mark.parametrize("mask", [None, [True, False]])
 @pytest.mark.parametrize(
     "prior, stop",
-    [(0, None), (1, "_contact"), (0, "_push"), (0, "_commit"), (1, "_rank"), (0, "_gather")],
+    [(0, None), (1, "_press"), (0, "_yield")],
 )
 def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
     grid, monkeypatch, prior, stop, mask
 ):
     from hma.world import shell
 
-    launch = wp.launch
+    launch = wp.launch_tiled
 
     def interrupted(kernel, *args, **kwargs):
         if kernel is getattr(shell, stop):
             raise KeyboardInterrupt
         return launch(kernel, *args, **kwargs)
 
-    parallel = stop in ("_rank", "_gather")
-    used, fresh = Bed(grid, 2, parallel=parallel), Bed(grid, 2, parallel=parallel)
+    used, fresh = Bed(grid, 2), Bed(grid, 2)
     used.v.numpy()[:, 1, 3:] = [0, 1, -0.5]
     for _ in range(prior):
         used.apply()
@@ -388,9 +388,9 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
         used.apply()
     else:
         with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
-            patch.setattr(wp, "launch", interrupted)
+            patch.setattr(wp, "launch_tiled", interrupted)
             used.apply()
-    if stop in ("_push", "_commit"):
+    if stop == "_yield":
         assert used.shell.bed.flow.numpy().any(axis=(1, 2, 3)).all()
     energy = used.shell.stored.numpy().copy()
     assert energy.any(axis=1).all()
@@ -408,49 +408,42 @@ def test_reset_after_an_interrupted_step_leaves_nothing_to_replay(
         assert used.state() == fresh.state()
 
 
-@pytest.mark.parametrize("rows", [None, 300, 0])
-def test_contact_worked_out_side_by_side_never_changes_the_result(grid, monkeypatch, rows):
-    from hma.world import shell
-
-    if rows is not None:
-        monkeypatch.setattr(shell, "_POOL", rows)
-        monkeypatch.setattr(shell, "_ROWS", 0)
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.cuda)])
+def test_contact_worked_out_side_by_side_never_changes_the_result(grid, device):
     rng = np.random.default_rng(5)
-    quick, full = Bed(grid, 8, parallel=True), Bed(grid, 8)
-    full.shell._boxes[0].fill_(-100.0)
+    quick, full = Bed(grid, 8, device, lanes=256), Bed(grid, 8, device)
+    if device == "cpu":
+        assert full.shell._lanes == 1
     full.shell._boxes[1].fill_(100.0)
-    full.shell._groups[1].fill_(100.0)
     n = quick.h.shape[1]
     x = grid[1] * (np.arange(n) - (n - 1) / 2)
     tilt = rng.uniform(-0.5, 0.5, (8, 2, 1, 1))
     ground = tilt[:, 0] * x[:, None] + tilt[:, 1] * x + rng.uniform(-0.1, 0.1, (8, n, n))
     quick.h.assign(ground)
     full.h.assign(ground)
-    skipped = within = without = 0
+    pose, twist = np.zeros((8, 2, 7)), np.zeros((8, 2, 6))
+    skipped = 0
     for _ in range(4):
         turn = rng.normal(size=(8, 4))
         turn /= np.linalg.norm(turn, axis=1, keepdims=True)
         place = rng.uniform([-1, -1, -0.6], [1, 1, 1.2], (8, 3))
         place[:2, 0] += 9.5
         place[:, 2] += tilt[:, 0, 0, 0] * place[:, 0] + tilt[:, 1, 0, 0] * place[:, 1]
-        for bed in (quick, full):
-            bed.pose.numpy()[:, 1] = np.c_[place, turn]
+        pose[:, 1] = np.c_[place, turn]
         for speed in (3.0, 0.3):
-            twist = rng.uniform(-speed, speed, (8, 6))
-            twist[::2, :3] *= 50
+            twist[:, 1] = rng.uniform(-speed, speed, (8, 6))
+            twist[::2, 1, :3] *= 50
+            listed = []
             for bed in (quick, full):
-                bed.v.numpy()[:, 1] = twist
+                bed.pose.assign(pose)
+                bed.v.assign(twist)
+                bed.shell.bed.chunks.fill_(-1)
                 bed.apply()
+                listed.append((bed.shell.bed.chunks.numpy() >= 0).sum())
             assert quick.state() == full.state()
-            work = quick.shell._work
-            listed = work.total.numpy()[0], full.shell.bed.chunk_count.numpy().sum()
             assert listed[0] <= listed[1]
             skipped += listed[1] - listed[0]
-            used, placed = work.longest.numpy() > 0, work.base.numpy() >= 0
-            within += (used & placed).sum()
-            without += (used & ~placed).sum()
-    assert quick.f.numpy().any()
-    assert skipped > 0 and (within > 0) == (rows != 0) and (without > 0 or rows is None)
+    assert quick.f.numpy().any() and skipped > 0
 
 
 @pytest.mark.cuda
@@ -481,32 +474,3 @@ def test_cuda_graph_matches_cpu(grid):
             for bed in (cpu, gpu):
                 bed.shell.reset(np.array([True, False, False]))
             cpu.v.numpy()[:, 1] *= -1
-
-
-@pytest.mark.cuda
-def test_cuda_contact_does_not_depend_on_the_rows_it_gets(grid, monkeypatch):
-    from hma.world import shell
-
-    beds = []
-    for pool in (shell._POOL, shell._POOL, 300, 0):
-        monkeypatch.setattr(shell, "_POOL", pool)
-        monkeypatch.setattr(shell, "_ROWS", 0)
-        beds.append(Bed(grid, 8, "cuda:0"))
-    rng = np.random.default_rng(5)
-    ground = rng.uniform(-0.1, 0.1, beds[0].h.shape)
-    turn = rng.normal(size=(8, 4))
-    pose = np.zeros((8, 2, 7))
-    pose[:, 1, 3:] = turn / np.linalg.norm(turn, axis=1, keepdims=True)
-    pose[:, 1, 2] = np.linspace(0, 1.4, 8)
-    for bed in beds:
-        bed.h.assign(ground)
-        bed.pose.assign(pose)
-    for _ in range(3):
-        twist = np.zeros((8, 2, 6))
-        twist[:, 1] = rng.uniform(-3, 3, (8, 6))
-        for bed in beds:
-            bed.v.assign(twist)
-            bed.apply()
-        assert all(bed.state() == beds[0].state() for bed in beds)
-        placed = [(bed.shell._work.base.numpy() >= 0).sum() for bed in beds]
-        assert min(placed[:2]) > placed[2] and placed[3] == 0
