@@ -8,6 +8,8 @@ No soil. Each case runs at 256 and 1,024 Hz from the start pose:
     curl        a curl against a hinge load that rises to 30 kN m in 0.5 s and vanishes at 0.8 s
     stall       a curl against a load that rises to 100 kN m, more than the cylinder can give
     chatter     a 20 kN m bucket load that switches on and off every 1/64 s
+    relief      boom valve open at relief pressure, under a load swinging 20% either side of the
+                most it can hold, 8 times a second
     hold        no motion asked, with a full bucket hung on at once
 `ring` is the share of bucket speed changes that undo the step before, by more than 1 mrad/s, after
 the first 0.1 s. A circuit ringing at its own timestep gives nearly 1.
@@ -20,12 +22,12 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 
-from hma.world import hydraulic
+from hma.world import hydraulic, transmission
 from hma.world.articulation import articulated_model
 from hma.world.balance import PAYLOAD_CENTRE
 
 SECONDS = 1.5
-CASES = "reverse", "all", "curl", "stall", "chatter", "hold"
+CASES = "reverse", "all", "curl", "stall", "chatter", "relief", "hold"
 
 
 def case(name, hz, late_oil):
@@ -61,14 +63,22 @@ def case(name, hz, late_oil):
         d.qfrc_applied[9] -= load
         if late_oil:
             c._speed = None
-        c.apply(d, c.request(m, d, target, *belts))
+        effort, command = c.request(m, d, target, *belts), None
+        if name == "relief":
+            lever = transmission.lever(d.qpos)
+            command, lift = transmission.targets(lever, effort), lever[1].argmin()
+            command[1] = transmission.LIMIT[1] * (np.arange(2) == lift)
+            most = lever[1, lift] * transmission.LIMIT[1, 0]
+            d.qfrc_applied[7] = d.qfrc_bias[7] - most * (1 + 0.2 * np.sin(16 * np.pi * t))
+        c.apply(d, effort, command=command)
         mj.mj_step2(m, d)
         c.settle(d)
         s = c.sample
         speed.append(d.qvel[6:10].copy())
         angle.append(d.qpos[7:11].copy())
         port.append(s["pressure"].copy())
-        out.append([float(s["residual"]), float(c.lag[0]), float(s["shaft"]) / hz])
+        row = s["residual"], c.lag[0], s["shaft"] / hz, np.sum(s["relief"]) / hz
+        out.append([float(x) for x in row])
     speed, angle, out, port = (np.array(a) for a in (speed, angle, out, port))
     late = np.diff(speed[hz // 10 :, 3])
     undone = (late[1:] * late[:-1] < 0) & (np.minimum(abs(late[1:]), abs(late[:-1])) > 1e-3)
@@ -79,13 +89,14 @@ def case(name, hz, late_oil):
         "peak_port_mpa": float(port.max() / 1e6),
         "residual_max_j": float(np.abs(out[:, 0]).max()),
         "lag_sum_j": float(out[:, 1].sum()),
+        "relief_l": float(1e3 * out[:, 3].sum()),
         "shaft_j": float(out[:, 2].sum()),
     }
 
 
 def main(args):
     report, taken = {}, hydraulic.LOAD_FILTER
-    for name in CASES:
+    for name in args.cases or CASES:
         paths = {}
         for hz in (256, 1024):
             hydraulic.LOAD_FILTER = taken
@@ -100,7 +111,7 @@ def main(args):
                 f"{name:8s} {hz:5d} finite {r['finite']} ring {r['ring']:.3f} "
                 f"speed {r['peak_speed']:6.2f} port {r['peak_port_mpa']:5.1f} MPa "
                 f"residual {r['residual_max_j']:.1e} J lag {r['lag_sum_j']:+8.2f} "
-                f"of {r['shaft_j']:8.0f} J",
+                f"of {r['shaft_j']:8.0f} J relief {r['relief_l']:.3f} L",
                 *(f"{x:.2f}" for x in r.get("gap_deg", ())),
             )
     args.out.write_text(json.dumps(report, indent=1))
@@ -109,6 +120,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--cases", nargs="+", choices=CASES)
     parser.add_argument("--late-filter", action="store_true")
     parser.add_argument("--late-oil", action="store_true")
     main(parser.parse_args())
