@@ -19,7 +19,6 @@ _TIE = 2e-6
 _PUSH = wp.constant(F(0.02 * 0.5 * FRONT["bucket"]))
 _REACH = wp.constant(F(0.015))
 STREAMS = 10
-LANES = 256
 
 
 @wp.struct
@@ -147,7 +146,7 @@ def contact(
 
 
 @wp.func
-def _fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k: int):
+def fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k: int):
     mass = state.particles[w, k, 3]
     if mass == F(0.0):
         return
@@ -176,7 +175,7 @@ def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, lanes:
     if state.live[w] == 0:
         return
     for k in range(lane, state.particles.shape[1], lanes):
-        _fly(state, height, dx, dt, w, k)
+        fly(state, height, dx, dt, w, k)
 
 
 @wp.func
@@ -302,16 +301,17 @@ def _deposit(
         state.particles[w, k, axis] = F(0.0)
 
 
-@wp.kernel
-def land(
+@wp.func
+def settle(
     state: Flight,
     height: wp.array3d(dtype=float),
     dx: F,
     kg_per_m: F,
     compaction: wp.array3d(dtype=float),
     bed_change: wp.array(dtype=wp.float64),
+    w: int,
 ):
-    w = wp.tid()
+    """Land what reached the ground in this step, in slot order."""
     count = state.count[w]
     state.count[w] = 0
     if state.error[w] != 0:
@@ -333,6 +333,18 @@ def land(
     state.launch[w].spill_end = 0
     if state.live[w] == 0:
         state.airborne[w] = F(0.0)
+
+
+@wp.kernel
+def land(
+    state: Flight,
+    height: wp.array3d(dtype=float),
+    dx: F,
+    kg_per_m: F,
+    compaction: wp.array3d(dtype=float),
+    bed_change: wp.array(dtype=wp.float64),
+):
+    settle(state, height, dx, kg_per_m, compaction, bed_change, wp.tid())
 
 
 @wp.kernel

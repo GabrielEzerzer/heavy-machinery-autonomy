@@ -244,7 +244,8 @@ class Fused:
         if other == ():
             return
         block = block_dim or 256
-        if name in self.apart or not same or (tiled and not other and block > WARP):
+        wide = tiled and not other and (block > WARP or len(dim) > 1)
+        if name in self.apart or not same or wide:
             self._run()
             self._saved[tiled](kernel, dim=dim, inputs=inputs, outputs=outputs, block_dim=block)
             return

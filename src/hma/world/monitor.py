@@ -15,7 +15,6 @@ from hma.world.gpu_hydraulic import (
     EFFICIENCY,
     FLOW,
     INLET,
-    LANES,
     LIMIT,
     LIMITED,
     LOSS,
@@ -35,7 +34,7 @@ from hma.world.gpu_hydraulic import (
     F,
     Sample,
 )
-from hma.world.lanes import any_lane
+from hma.world.lanes import LANES, any_lane, summed
 
 wp.set_module_options({"enable_backward": False})
 
@@ -44,6 +43,8 @@ _ENERGY = 1 << 27
 _WORK = 1 << 26
 _BLOCK = 32
 _GROUP = 8
+_PART = 1024
+_Soil = wp.types.vector(length=2 * _GROUP, dtype=float)
 _CLEAR = 1.0e-3
 
 
@@ -287,13 +288,22 @@ class Monitor:
 
 @wp.kernel
 def _mass(h: wp.array3d[float], c: wp.array3d[float], total: wp.array[F]):
-    w, lane = wp.tid()
-    n = h.shape[1]
+    """Add up part of a bed in the lanes of a warp, so that few additions meet at the total."""
+    w, part, lane = wp.tid()
+    n, lanes = h.shape[1], wp.block_dim()
     value = F(0.0)
-    for k in range(lane, n * n, 2048):
-        i, j = k // n, k % n
-        value += F(h[w, i, j]) + F(c[w, i, j])
-    wp.atomic_add(total, w, value)
+    for start in range(part * _PART + lane, wp.min((part + 1) * _PART, n * n), lanes * _GROUP):
+        soil = _Soil()
+        for k in range(_GROUP):
+            cell = start + k * lanes
+            if cell < n * n:
+                soil[2 * k] = h[w, cell // n, cell % n]
+                soil[2 * k + 1] = c[w, cell // n, cell % n]
+        for k in range(_GROUP):
+            value += F(soil[2 * k]) + F(soil[2 * k + 1])
+    value = summed(value)
+    if lane == 0:
+        wp.atomic_add(total, w, value)
 
 
 @wp.func
@@ -405,7 +415,9 @@ class Audit:
         """Weigh the whole bed and correct the sum that the steps carry on from."""
         t = self.terrain
         self.ground.zero_()
-        wp.launch(_mass, (t.count, 2048), [t.height, t.compaction, self.ground], device=t.device)
+        parts = -(-(t.height.shape[1] ** 2) // _PART)
+        shape = {"dim": (t.count, parts), "block_dim": LANES, "device": t.device}
+        wp.launch_tiled(_mass, inputs=[t.height, t.compaction, self.ground], **shape)
         soil = [t.tool.inventory, t.tool.airborne, self.ground, self.initial, self.change]
         wp.launch(_weigh, t.count, [t.tool._kg_per_m, *soil, flags], device=t.device)
 

@@ -6,6 +6,7 @@ import warp as wp
 
 from hma.machine import cylinders as pins
 from hma.world import articulation, drive, hydraulic, pumps, transmission
+from hma.world.lanes import LANES as LANES
 from hma.world.lanes import any_lane, keep, kept, rounded, wait
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
@@ -83,7 +84,6 @@ class Sample:
 
 PRESSURE, COMMAND, REQUEST, FLOW, BYPASS, RETURN, RELIEVED, MAKEUP = range(0, 96, 12)
 RAIL, SHAFT, LIMITED, STORED, LOSS, WORK, RESIDUAL, VOLUME = range(96, 104)
-LANES = 32
 
 
 def exact_rate(dt):
