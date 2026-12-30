@@ -243,7 +243,7 @@ def test_partial_support_weights_pressure_and_damping_before_averaging(grid):
     bed.shell.points.zero_()
     bed.shell.areas.zero_()
     bed.shell.spans.zero_()
-    bed.shell.probes.numpy()[:, :, :3] = 0
+    bed.shell.probes.zero_()
     bed.shell.areas.numpy()[0] = [0, 0, -1]
     bed.pose.numpy()[:, 1] = [0, 0, -0.02, 0, 0, 0, 1]
     h = bed.h.numpy()
@@ -262,7 +262,7 @@ def test_drag_caps_each_column_before_averaging(grid):
     bed.shell.points.zero_()
     bed.shell.areas.zero_()
     bed.shell.spans.zero_()
-    bed.shell.probes.numpy()[:, :, :3] = 0
+    bed.shell.probes.zero_()
     bed.shell.areas.numpy()[0] = [0, 1, 0]
     bed.pose.numpy()[:, 1] = [0, -bed.shell.dt, 0, 0, 0, 0, 1]
     bed.v.numpy()[:, 1, 4] = 1
@@ -285,7 +285,8 @@ def test_relief_stops_at_yield_on_a_half_buried_patch(grid):
     bed.shell.points.zero_()
     bed.shell.areas.zero_()
     bed.shell.spans.zero_()
-    bed.shell.probes.numpy()[:, :, :3] = 0
+    bed.shell.probes.zero_()
+    bed.shell.probes.numpy()[0, 0] = [0, 0, 0, 1]
     bed.shell.areas.numpy()[0] = [0, 0, -1]
     bed.pose.numpy()[0, 1] = [0, dx / 2 - bed.shell.dt, 0, 0, 0, 0, 1]
     bed.v.numpy()[0, 1, 4] = 1
