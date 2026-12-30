@@ -1,10 +1,10 @@
-"""Compiled loops of the camera path, imported on first use so that runs without one skip numba."""
+"""Compiled loops of the camera path, imported on first use so that runs without one skip numba.
+
+Constants come in as arguments because numba's cache misses a change made in another file.
+"""
 
 import numpy as np
 from numba import njit
-
-from hma.world.depth import PATCH
-from hma.world.surface import HIGH, LOW
 
 
 @njit(cache=True, nogil=True, fastmath={"nnan", "nsz"})
@@ -16,20 +16,20 @@ def _highest(row):
 
 
 @njit(cache=True, nogil=True)
-def store(height, out):
+def store(height, low, high, out):
     """Write heights above the bed floor over their range, swapping axes. Zero if not finite."""
     n = len(height)
-    top, finite = HIGH, True
+    top, finite = high, True
     for i in range(n):
         for h in height[i]:
             finite &= h - h == 0
         top = max(top, _highest(height[i]))
     if not finite:
         return 0.0
-    size, row = top - LOW, np.empty(n, np.float32)
+    size, row = top - low, np.empty(n, np.float32)
     for i in range(n):
         for j in range(n):
-            row[j] = (max(np.float64(height[i, j]), LOW) - LOW) / size
+            row[j] = (max(np.float64(height[i, j]), low) - low) / size
         for j in range(n):
             out[j * n + i] = row[j]
     return size
@@ -41,7 +41,7 @@ def measure(z, focal, scale, pixel, patch, holes, gaps, limits, out):
 
     Pixels beside an occlusion edge, or on a surface seen at a shallow angle, give no return.
     """
-    pixel_noise, pixel_loss, patch_loss, step, jump, near, far = limits
+    pixel_noise, pixel_loss, patch_loss, step, jump, near, far, side = limits
     rows, columns = z.shape
     coarse, seen = np.empty(columns), np.empty(columns)
     blank, edge = np.empty(columns, np.bool_), np.zeros(columns + 1, np.bool_)
@@ -51,10 +51,10 @@ def measure(z, focal, scale, pixel, patch, holes, gaps, limits, out):
             a, b = z[i, j], z[i + 1, j]
             broken[i + 1, j] = np.abs(b - a) > jump * (a if a < b else b)
     for i in range(rows):
-        if i % PATCH == 0:
+        if i % side == 0:
             for j in range(columns):
-                coarse[j] = patch[i // PATCH, j // PATCH]
-                blank[j] = gaps[i // PATCH, j // PATCH] < patch_loss
+                coarse[j] = patch[i // side, j // side]
+                blank[j] = gaps[i // side, j // side] < patch_loss
         for j in range(columns):
             blur = focal / (z[i, j] * scale) + pixel_noise * pixel[i, j] + coarse[j]
             seen[j] = np.rint(blur / step) * step

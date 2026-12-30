@@ -139,13 +139,14 @@ class _DepthView:
     def start(self):
         """Send the current state to be drawn and return at once, with what finish needs."""
         world, packets = self.world, self.world.particles
-        slot = self.free.pop() if self.free else len(self.raster.slots)
+        slot = self.free[-1] if self.free else len(self.raster.slots)
         _aim(world, self.eye)
         eye = mj.mjv_averageCamera(self.eye, self.eye)
         radius = _projected_radius(packets[:, 3:], world.soil.density)
         grains = np.concatenate([packets[:, :3], radius], 1)
         with self.gl.as_current():
             self.raster.draw(slot, eye, world.model, world.data, grains, _heap(world))
+        self.free = self.free[:-1]
         return slot
 
     def finish(self, slot):
@@ -249,8 +250,8 @@ class Camera:
     def _develop(self):
         if self._pending is not None:
             (frame, drawn, numbers), self._pending = self._pending, None
-            image = self._range.finish(drawn)
             numbers.result()
+            image = self._range.finish(drawn)
             frame.update(self._depth.expose(image, frame["camera_time_s"]))
 
     def close(self):

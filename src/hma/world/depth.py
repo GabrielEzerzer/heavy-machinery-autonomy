@@ -74,7 +74,7 @@ class DepthSensor:
             lost = lost and self._held is not None
             millimetres = np.empty(z.shape, np.uint16)
             focal = self._matrix[0, 0] * MATCH_WIDTH / z.shape[1] * BASELINE_M
-            limits = PIXEL_NOISE, PIXEL_LOSS, PATCH_LOSS, DISPARITY_STEP, EDGE, *RANGE_M
+            limits = PIXEL_NOISE, PIXEL_LOSS, PATCH_LOSS, DISPARITY_STEP, EDGE, *RANGE_M, PATCH
             measure(z, focal, self._scale, *numbers, limits, millimetres)
         if not lost:
             self._held = {"depth_mm": millimetres, "depth_time_s": time_s}

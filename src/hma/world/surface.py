@@ -88,7 +88,7 @@ def update_surface(model: mj.MjModel, height) -> None:
     i, n, span = _span(model)
     height = np.asarray(height)
     height = np.ascontiguousarray(height, None if height.dtype == np.float32 else float)
-    size = store(height, model.hfield_data[span]) if height.shape == (n, n) else 0
+    size = store(height, LOW, HIGH, model.hfield_data[span]) if height.shape == (n, n) else 0
     if not size:
         raise ValueError(f"Expected finite heights in metres shaped ({n}, {n})")
     model.hfield_size[i, 2] = size
