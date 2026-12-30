@@ -224,7 +224,14 @@ class Batch:
         }
         replace = Newton(self.m, self.d).table()
         return Fused(
-            self.count, _NO_CONTACT, constants, _WARPS, replace, whole=True, times=self._steps
+            self.count,
+            _NO_CONTACT,
+            constants,
+            _WARPS,
+            replace,
+            whole=True,
+            local=False,
+            times=self._steps,
         )
 
     def _capture(self, commands):
