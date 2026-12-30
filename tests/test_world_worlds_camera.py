@@ -183,7 +183,7 @@ def test_a_camera_needs_something_to_deliver(view):
 @pytest.mark.cuda
 @pytest.mark.parametrize("colour", [True, False])
 def test_cuda_worlds_draw_the_images_of_single_trials(colour):
-    jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 83)]
+    jobs = [Scenario(s, sensor_seed=s) for s in (7, 19, 25)]
     plans = [np.concatenate([(r := job.commands())[:235:6], r[235:345:2]]) for job in jobs]
     last = len(plans[0])
     view = dict(dx=0.1, camera=True, depth=True, colour=colour)

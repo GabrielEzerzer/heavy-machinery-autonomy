@@ -95,12 +95,12 @@ def _braking(device):
     return env, commands
 
 
-def test_hard_braking_is_not_an_energy_fault(device):
+def test_hard_braking_leaves_little_energy_unbalanced(device):
     env, commands = _braking(device)
     for row in commands:
         env.step(row)
     summary = env._engine.monitor.read()
-    assert summary["max_step_residual_fraction"][0] > 0.04
+    assert 0 < summary["max_step_residual_fraction"][0] < 0.02
     assert abs(summary["residual_j"][0]) < 1e-3 * summary["shaft_j"][0]
 
 

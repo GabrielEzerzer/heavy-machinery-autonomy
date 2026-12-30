@@ -99,6 +99,7 @@ class Circuit:
         self.position = transmission.volume(data.qpos)
         self.lag = np.zeros(1)
         self._previous = None
+        self._speed = None
         self.compensation = np.zeros(4)
         self.brake = np.zeros(2)
 
@@ -114,7 +115,7 @@ class Circuit:
             mj.mj_mulM(model, data, inertia, acceleration)
             nominal = inertia[6:10] + data.qfrc_bias[6:10] + speed * _VISCOUS_DAMPING
             residual = np.clip(0.5 * (old_torque + torque) - nominal, -LOAD_LIMIT, LOAD_LIMIT)
-            self.compensation += self.dt / (LOAD_FILTER + self.dt) * (residual - self.compensation)
+            self.compensation -= np.expm1(-self.dt / LOAD_FILTER) * (residual - self.compensation)
         self._previous = speed.copy(), torque
 
     def request(self, model, data, target, left, right, *, observe=True):
@@ -138,6 +139,7 @@ class Circuit:
         return effort
 
     def apply(self, data, effort=None, *, command=None):
+        """Meter oil for the speed expected once the step ends, so a moving cylinder stays full."""
         jac = transmission.lever(data.qpos)
         if command is None:
             command = transmission.targets(jac, effort)
@@ -148,8 +150,11 @@ class Circuit:
             self.brake.fill(0)
         if command.shape != (6, 2) or not ((command >= 0) & (command <= transmission.LIMIT)).all():
             raise ValueError("Expected twelve valve pressure requests within port limits")
-        self.before = data.qpos.copy(), data.qvel.copy()
-        rate = jac * transmission.rates(data.qvel)[:, None]
+        self.before = data.qpos.copy()
+        speed = transmission.rates(data.qvel)
+        last = speed if self._speed is None else self._speed
+        self._speed = speed
+        self.rate = rate = jac * (2 * speed - last)[:, None]
         self.open_return = command == 0
         s = self.sample
         old = s["pressure"]
@@ -189,14 +194,12 @@ class Circuit:
     def settle(self, data):
         """Settle the oil from the strokes that really happened.
 
-        The machine was pushed at the pressure expected from its speed. lag is the energy in J
-        by which that push exceeds the work of the settled oil over the same swept volume. It is
-        worked out afresh from the state before the step, so a push at a wrong pressure shows.
+        The machine was pushed at the pressure expected from its predicted speed. lag is the energy
+        in J by which that push exceeds the work of the settled oil over the same swept volume. It
+        is worked out afresh, so a push at a wrong pressure shows.
         """
         s = self.sample
-        qpos, qvel = self.before
-        rate = transmission.lever(qpos) * transmission.rates(qvel)[:, None]
-        expected = self._sweep(rate * self.dt)[0].mean
+        expected = self._sweep(self.rate * self.dt)[0].mean
         position = transmission.volume(data.qpos)
         swept = position - self.position
         self.position = position
@@ -221,5 +224,5 @@ class Circuit:
         s["pressure"] = result.pressure
         previous = float(s["stored"])
         s["stored"] = chambers.energy(result.pressure, COMPLIANCE)
-        s["work"] = data.ctrl @ (data.qpos[7:] - qpos[7:])
+        s["work"] = data.ctrl @ (data.qpos[7:] - self.before[7:])
         s["residual"] = (s["shaft"] - s["loss"]) * self.dt - s["work"] - (s["stored"] - previous)
