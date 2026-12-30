@@ -4,6 +4,7 @@
     python contact_peak.py replayed REPLAY.json
     python contact_peak.py steps OUT.npz RECORDING.npz FIRST LAST
     python contact_peak.py read OUT.json RECORDING.npz|STEPS.npz [FIRST LAST]
+    python contact_peak.py trigger STEPS.npz
 
 same checks a full recording against an older archive of commands: settings, job, commands, claims, soil and every
 result field. replayed checks that a rerun on the card compared the whole trace and found no difference.
@@ -17,6 +18,9 @@ for runners, shell and cheeks, each reported apart. A recording holds the end of
 way, so it can miss the live peak. Steps can't. The live screen's own coarser samples are measured too, to reconcile
 with its number. "Net unchanged" compares heights only: a cut and a deposit can cancel. OUT.svg draws the deepest
 runner over the columns, up to 36 states around the peak. OUT.html plays them at a quarter of real speed.
+
+trigger takes the live screen's own deepest runner sample, not the denser one, and follows that sample and the column
+it stands on through the steps around it.
 """
 
 import json
@@ -358,5 +362,31 @@ def read(out, path, first="1", last="0"):
         )
 
 
+def trigger(path):
+    model, _ = geometry()
+    source = states(path, 0, 0)
+    dx, start, hz, _ = next(source)
+    points = screened(model, dx)[0]
+    kept = []
+    for tick, step, turn, origin, height, _, live, force, _ in source:
+        world = points @ turn.T + origin
+        cell, nearest, _ = depths(height, dx, world)
+        kept.append((tick, step, world, cell, 1e3 * nearest, height, 1e3 * live[0], force))
+    top = max(range(len(kept)), key=lambda s: kept[s][4].max())
+    k = int(kept[top][4].argmax())
+    c = tuple(kept[top][3][k].tolist())
+    over = [f"{t}.{s} {(d > 50).sum()} samples" for t, s, _, _, d, *_ in kept if d.max() > 50]
+    print(f"{hz} Hz, over 50 mm: {over}. Deepest at {kept[top][0]}.{kept[top][1]}: sample {k} at {points[k].round(4).tolist()}")
+    print(f"in the bucket's frame, on column {c}, which began at {1e3 * start[c]:.3f} mm")
+    for s in range(top - 4, min(top + 5, len(kept))):
+        tick, step, world, cell, deep, height, live, force = kept[s]
+        moved, sunk = 1e3 * (world[k] - kept[s - 1][2][k]), 1e3 * (height[c] - kept[s - 1][5][c])
+        print(
+            f"{tick}.{step} sample {deep[k]:.3f} mm on column {tuple(cell[k].tolist())}, live peak so far {live:.3f}; column {c} "
+            f"at {1e3 * height[c]:.3f}, changed {sunk:+.3f}; sample moved {np.hypot(*moved[:2]):.2f} level {moved[2]:+.2f} up mm; "
+            f"all bucket steel {np.linalg.norm(force) / 1e3:.2f} kN"
+        )
+
+
 if __name__ == "__main__":
-    dict(same=same, replayed=replayed, steps=steps, read=read)[sys.argv[1]](*sys.argv[2:])
+    dict(same=same, replayed=replayed, steps=steps, read=read, trigger=trigger)[sys.argv[1]](*sys.argv[2:])
