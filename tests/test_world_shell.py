@@ -426,7 +426,7 @@ def _listed(bed):
 @pytest.mark.parametrize(
     "device, rows",
     [("cpu", 0)]
-    + [pytest.param("cuda:0", rows, marks=pytest.mark.cuda) for rows in (None, 300, 0)],
+    + [pytest.param("cuda:0", rows, marks=pytest.mark.cuda) for rows in (None, 40000, 0)],
 )
 def test_contact_worked_out_side_by_side_never_changes_the_result(grid, monkeypatch, device, rows):
     from hma.world import shell
