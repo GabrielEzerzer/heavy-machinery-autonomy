@@ -102,7 +102,7 @@ def collect(policy, jobs, decisions, count=32):
 
 `finish(world, claimed=...)` scores one attempt, `stop(*worlds, reason=...)` ends attempts without a score and `save_inputs(world, path)` writes the same archive as a single trial. Read `terrain.height` or `state()` for a reward before the next `step` or `reset` replaces them. To keep the device busy, split `step` into `send`, `receive` and `packets`, and let two `Worlds` take turns: while the device works on one, read the other and send its next decision. A single `Worlds` can also `send` between `receive` and `packets` when a decision does not depend on the last readings. Ask for soil with `send(actions, soil=("height",))` and find it in `soil` after `receive`. `Worlds` stores no per-step trace. Replay an archive in `Trials` with `record=True` to inspect that dig. `Trials` with one site is the reference that a world in a batch has to match.
 
-Add `camera=True, depth=True, colour=False` for [depth](vision.md#what-the-camera-delivers) in every packet. Each world has its own exposure clock, delay, noise and mount error, seeded by its job. The worlds draw one after another into a shared OpenGL buffer, so drawing time grows with the number of worlds that expose in a decision. A map or driver that reads the images runs on the CPU for each world.
+Add `camera=True, depth=True, colour=False` for [depth](vision.md#what-the-camera-delivers) in every packet. Each world has its own exposure clock, delay, noise and mount error, seeded by its job. The worlds share one OpenGL context and start their depth images one after another, so drawing time grows with the number of worlds that expose in a decision. A map or driver that reads the images runs on the CPU for each world.
 
 ## What the controller sees
 

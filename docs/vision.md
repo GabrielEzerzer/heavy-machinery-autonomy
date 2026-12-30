@@ -6,7 +6,7 @@ The map measures ground. It drives nothing, and the scripted dig it watches igno
 
 ## Run the comparison
 
-Install the [world](world.md) and use a machine with OpenGL. Give the command an unused path outside the checkout.
+Install the [world](world.md) and use a machine with OpenGL 4.5. Give the command an unused path outside the checkout.
 
 ```sh
 python -m hma.world.survey ../survey --seed 19 --dx 0.1
@@ -25,7 +25,7 @@ The first command records three cases on a training site with the same timing an
 
 ## What the camera delivers
 
-Pass `camera=True, depth=True` to `Trials`, or to [`Worlds`](trials.md#run-many-sites-at-once) for several sites. Each packet gains `depth_mm`, `depth_time_s`, `camera_matrix` and `camera_pose`. Depth is a 320 × 180 unsigned 16-bit image in millimetres along the optical axis, aligned with RGB, and 0 means no return. It comes from the same exposure as the colour image and arrives two ticks later. A lost frame repeats the previous depth image with its original `depth_time_s` while colour continues. Depth noise has its own random stream, so instruments and colour stay identical with it on or off. Add `colour=False` to skip drawing the colour image. The other fields keep the same values, and `camera_time_s` stays the exposure clock.
+Pass `camera=True, depth=True` to `Trials`, or to [`Worlds`](trials.md#run-many-sites-at-once) for several sites. Each packet gains `depth_mm`, `depth_time_s`, `camera_matrix` and `camera_pose`. Depth is a 320 × 180 unsigned 16-bit image in millimetres along the optical axis, aligned with RGB, and 0 means no return. It comes from the same exposure as the colour image and arrives two ticks later. [raster.py](../src/hma/world/raster.py) draws it with the bits of MuJoCo's own renderer, checked on an Intel UHD 630. A lost frame repeats the previous depth image with its original `depth_time_s` while colour continues. Depth noise has its own random stream, so instruments and colour stay identical with it on or off. Add `colour=False` to skip drawing the colour image. The other fields keep the same values, and `camera_time_s` stays the exposure clock.
 
 | Assumption in [depth.py](../src/hma/world/depth.py) | Value |
 | --- | --- |

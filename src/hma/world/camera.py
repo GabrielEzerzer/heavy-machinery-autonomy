@@ -157,6 +157,7 @@ class _DepthView:
         return self.finish(self.start())
 
     def close(self):
+        self.raster = None
         self.gl.free()
 
 
