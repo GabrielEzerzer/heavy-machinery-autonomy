@@ -648,3 +648,48 @@ def test_contact_missed_by_the_recorded_summary(trace):
     errors = []
     assert _events(world, errors)["inspect_wall"]
     assert "Unreported contact in replay" in errors
+
+
+def test_recorded_range_matches_sequential_steps(trace, monkeypatch, capsys):
+    import sys
+
+    import glfw
+
+    from hma.world.__main__ import main
+    from hma.world.playback import Playback
+    from hma.world.viewer import _Dig
+
+    sequential = Dig(replay=trace)
+    saved = Playback(trace, tick=4, until=8)
+    view = _Dig(saved)
+    for _ in range(4):
+        sequential.step()
+    expected = saved.sample()
+    assert expected["tick"] == 4 and expected["time_s"] == 4 / FPS
+    view.command(glfw.KEY_SPACE)
+    view.advance(0)
+    view.advance(0.1)
+    view.advance(0.2)
+    assert not view.playing and saved.index == 8
+    for _ in range(4):
+        view.command(glfw.KEY_LEFT)
+    assert saved.sample() == expected
+    for name in ("height", "compaction", "particles", "inventory", "oil", "loads", "wrench"):
+        np.testing.assert_array_equal(getattr(saved, name), getattr(sequential, name))
+    np.testing.assert_array_equal(saved.data.qpos, sequential.data.qpos)
+    np.testing.assert_array_equal(saved.model.hfield_data, sequential.model.hfield_data)
+    view.command(glfw.KEY_RIGHT)
+    assert saved.index == 5
+    view.command(glfw.KEY_R)
+    assert saved.sample() == expected
+    with pytest.raises(ValueError, match="tick"):
+        Playback(trace, tick=11)
+    with pytest.raises(ValueError, match="lane"):
+        Playback(trace, lane=1)
+    args = ["hma.world", "--scene", "dig", "--replay", str(trace), "--json", "--tick", "4"]
+    monkeypatch.setattr(sys, "argv", [*args, "--until", "6"])
+    capsys.readouterr()
+    main()
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rows[0] == expected
+    assert [row["tick"] for row in rows] == [4, 5, 6]
