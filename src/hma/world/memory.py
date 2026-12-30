@@ -17,7 +17,7 @@ from hma.world.depth import (
     SCALE,
     range_noise,
 )
-from hma.world.onboard import rays
+from hma.world.onboard import Exposure, Tool, rays
 
 CELL, HALF, LAYERS = 0.05, 10.0, 4
 GAP, GATE_M = 0.12, (0.05, 0.15)
@@ -32,10 +32,7 @@ UNKNOWN, CURRENT, DISTURBED = 0, 1, 2
 
 
 def _kernels():
-    """The compiled loops, loaded with the first map. Most load again on their first call.
-
-    withdraw first runs when the bucket meets the ground, so a new map loads it beforehand.
-    """
+    """The compiled loops, imported with the first map and not by code that wants a constant."""
     from hma.world import mapping
 
     return mapping
@@ -53,9 +50,17 @@ class Memory:
         self._span = np.array([np.inf, -np.inf])
         self._laden = self._poured = False
         self._room = None
-        self.time_s = None
         self.lift_m = 0.0
-        _kernels().withdraw(np.empty(0, np.int64), 0, n, self._cells, self._held)
+        self._load()
+
+    def _load(self):
+        """Run every compiled loop on nothing, so that none has to load in the middle of a dig."""
+        self.touch(Tool(0.0, np.full((1, 3), 2 * HALF), 0.0))
+        _kernels().withdraw(np.empty(0, np.int64), 0, self._n, self._cells, self._held)
+        nothing = np.full((1, 1), np.nan), np.zeros((1, 1), bool)
+        self.fuse(Exposure(0.0, *nothing, np.eye(3), np.eye(3, 4)))
+        self.sample((np.zeros(1, int), np.zeros(1, int)))
+        self._room = self.time_s = None
 
     _z = property(lambda self: self._cells["z"].T)
     _var = property(lambda self: self._cells["var"].T)

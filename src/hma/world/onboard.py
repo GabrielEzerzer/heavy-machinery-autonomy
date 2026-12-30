@@ -94,6 +94,8 @@ class Onboard:
         self.start_s = None
         self.now_s = 0.0
         self.refused = Counter()
+        depth, *tiles = self._metres(np.zeros((1, 1), np.uint16))
+        self._masked(depth, *tiles, np.eye(3), np.eye(3), np.zeros(3), np.zeros(4))
 
     def geometry(self, joint):
         """Posed model and data, mask geom IDs and bucket points in the bucket frame.
@@ -188,6 +190,15 @@ class Onboard:
             machine[valid] = mask
         return machine
 
+    def _metres(self, image):
+        """Depth in metres, NaN without a return, and the nearest and farthest of each tile."""
+        from hma.world.mapping import TILE, metres
+
+        depth = np.empty(image.shape)
+        near, far = np.empty((2, *(-(-n // TILE) for n in image.shape)))
+        metres(image, depth, near, far)
+        return depth, near, far
+
     def _exposure(self, packet):
         time_s = packet["depth_time_s"]
         if time_s <= self._last_image:
@@ -211,11 +222,7 @@ class Onboard:
         if moved:
             self.refused["moved"] += 1
             return None
-        from hma.world.mapping import TILE, metres
-
-        depth = np.empty(packet["depth_mm"].shape)
-        near, far = np.empty((2, *(-(-n // TILE) for n in depth.shape)))
-        metres(packet["depth_mm"], depth, near, far)
+        depth, near, far = self._metres(packet["depth_mm"])
         c, s = np.cos(joint[0]), np.sin(joint[0])
         swing = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
         mount = packet["camera_pose"]
