@@ -78,7 +78,7 @@ def _bench() -> wp.uint64:
 
 def _native(n, body):
     head = f"    constexpr int N = {n};\n    static_assert(N < 32);\n"
-    head += "    float (*U)[32] = (float (*)[32])bench;\n"
+    head += "    typedef float Row[32];\n    Row* U = (Row*)bench;\n"
     return "#if defined(__CUDA_ARCH__)\n" + head + body + "\n#endif\n"
 
 

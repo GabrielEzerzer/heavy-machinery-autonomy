@@ -8,6 +8,7 @@ import warp as wp
 
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_HEIGHT, TUMBLER
 from hma.world.faults import MachineFault
+from hma.world.lanes import product
 from hma.world.material import SAND
 from hma.world.surface import CELL_SIZES
 
@@ -45,7 +46,7 @@ def _guard_pose(
     pose[w, 2 + k] = wp.transform(x[w, i], wp.quat(r[1], r[2], r[3], r[0]))
 
 
-@wp.kernel(module="unique", module_options={"fuse_fp": False})
+@wp.kernel
 def _resistance(
     wrench: wp.array2d[wp.spatial_vector],
     inventory: wp.array2d[wp.float64],
@@ -54,8 +55,8 @@ def _resistance(
     """Round the weight as in cutting before adding it back to the vertical force."""
     w = wp.tid()
     force = wp.spatial_bottom(wrench[w, 1])
-    force[2] += 9.81 * float(inventory[w, 1])
-    resistance[w] = wp.length(force)
+    x, y, z = force[0], force[1], force[2] + product(9.81, float(inventory[w, 1]))
+    resistance[w] = wp.sqrt(product(x, x) + product(y, y) + product(z, z))
 
 
 @wp.kernel

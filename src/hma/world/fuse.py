@@ -37,6 +37,38 @@ __syncthreads();
 def _wait(): ...
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+float c;
+asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(c) : "f"(a), "f"(b));
+return c;
+#else
+return a / b;
+#endif
+""")
+def _over(a: float, b: float) -> float: ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+float b;
+asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(b) : "f"(a));
+return b;
+#else
+return sqrtf(a);
+#endif
+""")
+def _root(a: float) -> float: ...
+
+
+class _Divide(ast.NodeTransformer):
+    def visit_BinOp(self, node):
+        node = self.generic_visit(node)
+        if isinstance(node.op, ast.Div):
+            return ast.Call(ast.Name("_over", ast.Load()), [node.left, node.right], [])
+        return node
+
+
 def _tree(owner):
     """The syntax tree of a kernel or function, parsed once."""
     source = owner.adj.source
@@ -470,12 +502,15 @@ class Fused:
             kernel = kernel.add_overload(kernel.infer_argument_types(args))
         merged = {**kernel.module.options, **kernel.options}
         options = {k: merged[k] for k in _OPTIONS if merged.get(k) is not None}
+        quick = self.whole and options.pop("fast_math", False)
+        if self.whole:
+            options["fast_math"] = False
         if self._options not in (None, options):
             self._run()
         self._options = options
         written = _written(kernel, kernel.func)
         size = self.warps * WARP if wide else WARP if tiled else _size(dim[1:])
-        stage = _Stage(name, size, "call", (kernel, dim[1:], args, tiled))
+        stage = _Stage(name, size, "call", (kernel, dim[1:], args, tiled, quick))
         world = _world(_tree(kernel))
         for (label, _), value in zip(kernel.adj.arg_types.items(), args, strict=True):
             if isinstance(value, wp.array) and value.ptr:
@@ -663,7 +698,7 @@ class Fused:
 
     def _emit(self):
         module = wp.Module("fused", None)
-        names, values, kinds, functions, tables = {}, [], [], {}, {}
+        names, values, kinds, functions, tables, faster = {}, [], [], {}, {}, {}
         places, used = self._local() if self.local else ({}, 0)
         lines, views, wrappers, used_by = [], {}, {}, {}
 
@@ -685,7 +720,39 @@ class Fused:
                 kinds.append(kind)
             return names[key]
 
-        def function(kernel, args):
+        def quicken(tree, scope):
+            """Divide and take roots the fast way of a kernel compiled with fast maths."""
+            scope |= {"_over": _over, "_root": _root}
+            for node in [n for n in ast.walk(tree) if isinstance(n, ast.Call)]:
+                try:
+                    callee = eval(compile(ast.Expression(node.func), "<call>", "eval"), scope)
+                except (NameError, AttributeError):
+                    continue
+                if not isinstance(callee, wp.Function) or callee.native_snippet:
+                    continue
+                if callee.is_builtin():
+                    if callee.key == "sqrt":
+                        node.func = ast.Name("_root", ast.Load())
+                    continue
+                if callee.key not in faster:
+                    own = next(iter(callee.user_overloads.values()), callee)
+                    inner = ast.parse(textwrap.dedent(own.adj.source)).body[0]
+                    inner.decorator_list, inner.name = [], f"quick_{len(faster)}_{inner.name}"
+                    around = _scope(own.func)
+                    faster[callee.key] = None
+                    inner = quicken(inner, around)
+                    source = ast.unparse(ast.fix_missing_locations(inner))
+                    exec(compile(source, "<fused>", "exec"), around)
+                    made = wp.Function(
+                        around[inner.name], inner.name, "", module=module, source=source
+                    )
+                    faster[callee.key] = made
+                made = faster[callee.key]
+                scope[made.key] = made
+                node.func = ast.Name(made.key, ast.Load())
+            return _Divide().visit(tree)
+
+        def function(kernel, args, quick):
             fixed = {}
             for (label, _), value in zip(kernel.adj.arg_types.items(), args, strict=True):
                 if isinstance(value, wp.array) and value.ptr in self.constants and value.size:
@@ -697,11 +764,13 @@ class Fused:
             tree = ast.parse(textwrap.dedent(kernel.adj.source)).body[0]
             tree.decorator_list, tree.returns, tree.args.args, tree.args.defaults = [], None, [], []
             tree.body = [body.visit(node) for node in tree.body]
+            scope = _scope(kernel.func)
+            if quick:
+                tree = quicken(tree, scope)
             used = {n.id for node in tree.body for n in ast.walk(node) if isinstance(n, ast.Name)}
             known = {k: t for k, t in kernel.adj.arg_types.items() if k in used}
             tree.args.args = [ast.arg(name) for name in (*body.tids, *known)]
             source = ast.unparse(ast.fix_missing_locations(tree))
-            scope = _scope(kernel.func)
             for label, array in fixed.items():
                 if f"{label}_at" in used:
                     where = array.ptr, array.shape
@@ -780,8 +849,8 @@ class Fused:
                         lines += ["    " + line for line in play(inside)]
                         continue
                     if stage.kind == "call":
-                        kernel, dim, args, tiled = stage.parts
-                        made, tids, known = function(kernel, args)
+                        kernel, dim, args, tiled, quick = stage.parts
+                        made, tids, known = function(kernel, args, quick)
                         given = dict(zip(kernel.adj.arg_types, args, strict=True))
                         bound = [bind(given[label], kernel.adj.arg_types[label]) for label in known]
                         label = made.key

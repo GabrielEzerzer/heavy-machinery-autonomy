@@ -236,9 +236,9 @@ def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie
     return F(taper * side), wp.min(taper, side) > tie
 
 
-@wp.func
+@wp.func_native("tile.data(i) = value;")
 def _put(tile: Any, i: int, value: Any):
-    tile[i] = value
+    """Write to block memory without the barrier that comes with an assignment in Warp."""
 
 
 @wp.func
