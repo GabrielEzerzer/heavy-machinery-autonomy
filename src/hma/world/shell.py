@@ -299,7 +299,7 @@ def _clear_of(bed: _Bed, m: _Motion, at: wp.vec3, w: int):
 
 
 @wp.func
-def _react(bed: _Bed, m: _Motion, w: int, k: int):
+def _react(bed: _Bed, m: _Motion, w: int, k: int, width: float, size: int):
     out = _Reaction()
     bucket, twist, start = m.bucket, m.twist, m.start
     origin = wp.transform_get_translation(bucket)
@@ -317,8 +317,8 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     x = wp.clamp(at[0], 0.0, float(n - 1))
     y = wp.clamp(at[1], 0.0, float(n - 1))
     floor = wp.max(-_DEPTH, at[2])
-    left = int(wp.floor(x - 0.5 * (m.width - 1.0)))
-    back = int(wp.floor(y - 0.5 * (m.width - 1.0)))
+    left = int(wp.floor(x - 0.5 * (width - 1.0)))
+    back = int(wp.floor(y - 0.5 * (width - 1.0)))
     horizontal = wp.vec3(speed[0], speed[1], 0.0)
     tooth = bed.points[k][2] >= BUCKET_LENGTH - _TOOTH
     drawing = wp.dot(horizontal, m.forward) * wp.dot(m.mouth, m.forward) > 0.0
@@ -329,20 +329,20 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     drag_limit = _DAMPING * wp.length(sliding)
     patch = wp.vec4()
     low = bed.height[w, int(x + 0.5), int(y + 0.5)]
-    for dc in range(m.size):
+    for dc in range(size):
         col = back + dc
-        wy = _cover(col, y, m.width)
+        wy = _cover(col, y, width)
         if wy <= 0.0 or col < 0 or col >= n:
             continue
-        for dr in range(m.size):
+        for dr in range(size):
             row = left + dr
-            wx = _cover(row, x, m.width)
+            wx = _cover(row, x, width)
             if wx <= 0.0 or row < 0 or row >= n:
                 continue
             z = bed.height[w, row, col]
             low = wp.min(low, z)
             patch += (wx * wy) * _patch(z, floor, bed.stiffness, drag_limit)
-    patch = patch / (m.width * m.width)
+    patch = patch / (width * width)
     if patch[1] <= 0.0:
         return out
     depth = patch[0] / patch[1]
@@ -376,21 +376,21 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     relief = not tooth and patch[0] > _YIELD_DEPTH and wp.length(scrape) > 0.0
     if outer and (relief or sweep > 0.0):
         out.moved = 1
-        rate = 4.0 * bed.dt * wp.length(scrape) / (m.width * bed.dx)
+        rate = 4.0 * bed.dt * wp.length(scrape) / (width * bed.dx)
         if relief and patch[2] > 0.0:
             rate = wp.min(rate, (patch[0] - _YIELD_DEPTH) / patch[2])
         travel = wp.normalize(push)
-        volume = sweep * bed.dt / (m.width * m.width * patch[1])
+        volume = sweep * bed.dt / (width * width * patch[1])
         flux = travel * (volume / (bed.dx * bed.dx) * _FLUX)
-        for dc in range(m.size):
+        for dc in range(size):
             col = back + dc
-            wy = _cover(col, y, m.width)
+            wy = _cover(col, y, width)
             if wy <= 0.0 or col < 0 or col >= n:
                 continue
             v = col - start[1]
-            for dr in range(m.size):
+            for dr in range(size):
                 row = left + dr
-                wx = _cover(row, x, m.width)
+                wx = _cover(row, x, width)
                 if wx <= 0.0 or row < 0 or row >= n:
                     continue
                 contact = bed.height[w, row, col] - floor
@@ -580,7 +580,12 @@ def _press(
             row, i = item // _GROUP, item % _GROUP
             at, bit = bed.rows[w, g, first + row], wp.uint32(1) << wp.uint32(i)
             if (wp.uint32(at[1]) & bit) != wp.uint32(0):
-                out = _react(bed, m, w, at[0] * _CHUNK + g * _GROUP + i)
+                k = at[0] * _CHUNK + g * _GROUP + i
+                out = _Reaction()
+                if m.size == 2:
+                    out = _react(bed, m, w, k, 1.0, 2)
+                else:
+                    out = _react(bed, m, w, k, m.width, m.size)
                 moved |= out.moved
                 kept |= out.stored
                 for axis in range(6):
