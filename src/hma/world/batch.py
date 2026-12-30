@@ -294,6 +294,7 @@ class Batch:
             )
             if self.monitor is not None:
                 self.monitor.observe()
+        self._memory = getattr(joined, "memory", None)
         return capture.graph
 
     def _gather(self):

@@ -243,7 +243,6 @@ def descend(n, quadratic, after):
     const float* kept = L.data + w * (L.strides[0] / sizeof(float));
     const float* rows = J.data + w * (J.strides[0] / sizeof(float));
     const int wide = J.strides[1] / sizeof(float);
-    
     float g = 0.0f;
     if (lane < N) {
         g = gradient.data[w * (gradient.strides[0] / sizeof(float)) + lane];

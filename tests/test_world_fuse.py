@@ -88,3 +88,25 @@ def test_a_tiled_kernel_with_parts_keeps_every_part():
     with wp.ScopedDevice("cuda:0"), Fused(2, warps=4):
         wp.launch_tiled(parts, dim=(2, 3), inputs=[out], block_dim=32)
     assert (out.numpy() == 32 * 300 + 3 * 496).all()
+
+
+def test_a_kernel_used_twice_keeps_both_sets_of_arrays():
+    import warp as wp
+
+    from hma.world.fuse import Fused
+
+    @wp.kernel
+    def double(source: wp.array2d[float], out: wp.array2d[float]):
+        w, i = wp.tid()
+        out[w, i] = 2.0 * source[w, i]
+
+    first, second = (np.arange(6, dtype=np.float32).reshape(2, 3) + 10 * k for k in range(1, 3))
+    a, b = (wp.array(x, dtype=float, device="cuda:0") for x in (first, second))
+    c, d = wp.empty_like(a), wp.empty_like(b)
+    with wp.ScopedDevice("cuda:0"), Fused(2, warps=4):
+        wp.launch(double, (2, 3), [a, c])
+        wp.launch(double, (2, 3), [b, d])
+        wp.launch(double, (2, 3), [c, a])
+    np.testing.assert_array_equal(c.numpy(), 2 * first)
+    np.testing.assert_array_equal(d.numpy(), 2 * second)
+    np.testing.assert_array_equal(a.numpy(), 4 * first)
