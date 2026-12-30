@@ -88,11 +88,11 @@ def steps(out, recording, first, last):
         live = wp.zeros((many, 2), dtype=float)
 
     @wp.kernel
-    def keep_bed(height: wp.array3d[float], short: wp.array3d[float], count: wp.array[int], out: wp.array3d[wp.vec2]):
+    def keep_bed(height: wp.array3d[float], packed: wp.array3d[float], count: wp.array[int], out: wp.array3d[wp.vec2]):
         i, j = wp.tid()
         s = count[0] - start
         if s >= 0 and s < many:
-            out[s, i, j] = wp.vec2(height[0, i, j], short[0, i, j])
+            out[s, i, j] = wp.vec2(height[0, i, j], packed[0, i, j])
 
     @wp.kernel
     def keep_pose(
