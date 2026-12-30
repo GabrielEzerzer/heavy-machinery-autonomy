@@ -10,7 +10,8 @@ card's constant memory.
 
 Given a second stream, what neither feeds the launches kept apart nor waits for them runs on that
 stream beside them. What each launch reads and writes decides this, so every one still sees the
-memory it would have seen in a row.
+memory it would have seen in a row. Several steps recorded together are cut after every solve, so
+that the end of one step can also run beside the soil of the next.
 """
 
 import ast
@@ -24,7 +25,7 @@ import warp as wp
 
 WARP = 32
 _OPTIONS = "fuse_fp", "fast_math"
-_trees = {}
+_trees, _stores = {}, {}
 _recording = threading.RLock()
 
 
@@ -56,6 +57,8 @@ def _written(owner, func, seen=()):
     """The parameters a body stores into, itself or through the functions it calls."""
     if owner in seen or not getattr(owner, "adj", None):
         return set()
+    if not seen and owner in _stores:
+        return _stores[owner]
     tree, scope = _tree(owner), _scope(func)
     names = [a.arg for a in tree.args.args]
     alias = {name: name for name in names}
@@ -97,6 +100,8 @@ def _written(owner, func, seen=()):
                 continue
             elif not isinstance(callee, wp.Function) or callee.key.startswith(("atomic", "tile_s")):
                 found.update(base(value) for value in node.args)
+    if not seen:
+        _stores[owner] = found - {None}
     return found - {None}
 
 
@@ -208,7 +213,7 @@ class Fused:
         self.count, self.skip, self.warps = count, frozenset(skip), warps
         self.constants, self.replace, self.apart = constants, replace or {}, frozenset(apart)
         self.beside = beside
-        self._nodes, self._kept, self._plain = [], [], False
+        self._nodes, self._kept, self._plain, self._made = [], [], False, {}
 
     def __enter__(self):
         _recording.acquire()
@@ -228,7 +233,8 @@ class Fused:
             wp.launch, wp.launch_tiled, wp.copy, wp.capture_while, wp.capture_if = self._saved
             wp.array.zero_, wp.array.fill_ = self._memory
             if kind is None:
-                self._play(self._nodes, self._aside(self._nodes))
+                for nodes in self._spans():
+                    self._play(nodes, self._aside(nodes))
         finally:
             self._nodes, self._kept = [], []
             _recording.release()
@@ -333,15 +339,22 @@ class Fused:
         body = self._body(while_body, False, **arguments)
         self._inside("loop", self._saved[3], condition, {"while_body": body})
 
+    def _spans(self):
+        """Cut what is recorded after every solve, as each one waits for all that came before."""
+        if self.beside is None:
+            return [self._nodes]
+        cuts = [k + 1 for k, node in enumerate(self._nodes) if node.name == "loop"]
+        edges = zip([0, *cuts], [*cuts, len(self._nodes)], strict=True)
+        return [self._nodes[a:b] for a, b in edges if a < b]
+
     def _aside(self, nodes):
         """The stages that neither feed the launches kept apart nor wait for them."""
-        if self.beside is None:
-            return []
         own = [node.kind == "own" for node in nodes]
-        feeds = [
-            a and node.name not in ("fill", "loop") for a, node in zip(own, nodes, strict=True)
-        ]
-        waits = list(feeds)
+        if self.beside is None or not any(own):
+            return []
+        kinds = [node.name if a else None for a, node in zip(own, nodes, strict=True)]
+        feeds = [kind not in (None, "loop") for kind in kinds]
+        waits = [kind not in (None, "loop", "fill") for kind in kinds]
         for k, node in enumerate(nodes):
             waits[k] |= any(waits[j] and node.after(nodes[j]) for j in range(k))
         for k in reversed(range(len(nodes))):
@@ -451,7 +464,7 @@ class Fused:
             elif isinstance(value, (int, float, bool)):
                 key = str(kind), type(value), repr(value)
             else:
-                key = id(value)
+                key = id(value), str(kind)
             if key not in names:
                 names[key] = f"a{len(names)}"
                 values.append(value)
@@ -547,19 +560,29 @@ class Fused:
             lines.append("_wait()")
         body = textwrap.indent("\n".join(lines), "    ")
         source = f"def fused({', '.join(names.values())}):\n{body}"
+        key = source, tuple(functions), str(options)
+        if key not in self._made:
+            self._made[key] = self._build(module, source, functions, names, kinds, options)
+        wp.launch_tiled(
+            self._made[key],
+            dim=self.count,
+            inputs=values,
+            block_dim=self.warps * WARP,
+            stream=stream,
+        )
+
+    @staticmethod
+    def _build(module, source, functions, names, kinds, options):
         scope = {"wp": wp, "_wait": _wait, **{f.key: f for f, _, _ in functions.values()}}
         exec(source, scope)
         scope["fused"].__annotations__ = dict(zip(names.values(), kinds, strict=True))
         module.options.update(options or {}, enable_backward=False, max_unroll=1)
-        kernel = wp.Kernel(
+        return wp.Kernel(
             scope["fused"],
             key="fused",
             module=module,
             source=source,
             options={"enable_backward": False, "grid_stride": False},
-        )
-        wp.launch_tiled(
-            kernel, dim=self.count, inputs=values, block_dim=self.warps * WARP, stream=stream
         )
 
 

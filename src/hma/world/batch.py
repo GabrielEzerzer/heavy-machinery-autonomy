@@ -27,6 +27,7 @@ _NO_CONTACT = (
     "_update_gradient_JTCJ_dense",
 )
 _APART = "_overlap", "_relax_cuda", "_press"
+_BLOCK = 8
 
 
 @wp.struct
@@ -138,7 +139,8 @@ class Batch:
             self.oil = self._samples.view(packed).view(wp.float64)
             self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
             self._report = wp.empty(count, dtype=Report)
-            self._commands = self._end = self._copied = None
+            self._commands = self._end = self._copied = self._fused = None
+            self._graphs = {}
             self._host, self._wanted, self.soil = {}, (), {}
             self._running = False
             self._velocity_sum = None
@@ -196,7 +198,7 @@ class Batch:
     def record_steps(self, enabled):
         """Keep what every physics step cuts and the sum of the solver's velocities."""
         if enabled != (self._velocity_sum is not None):
-            self._graph = self._commands = None
+            self._commands = None
             self.terrain.tool.record_cuts(enabled)
             with wp.ScopedStream(self._stream):
                 shape = self.count, _NV
@@ -216,94 +218,102 @@ class Batch:
         """
         if self._collides:
             return nullcontext()
+        if self._fused is not None:
+            return self._fused
         constants = {
             a.ptr: a.numpy()
             for a in vars(self.m).values()
             if isinstance(a, wp.array) and a.size and wp.types.type_is_int(a.dtype)
         }
         solvers = Newton(self.m, self.d).table()
-        return Fused(self.count, _NO_CONTACT, constants, 4, solvers, _APART, self._beside)
+        work = _NO_CONTACT, constants, 4, solvers, _APART, self._beside
+        self._fused = Fused(self.count, *work)
+        return self._fused
 
-    def _capture(self, commands):
+    def _capture(self, commands, steps):
+        """Record steps in a row, so that the card starts them all at once."""
+        with wp.ScopedCapture() as capture, self._joined():
+            for _ in range(steps):
+                self._step(commands)
+        return capture.graph
+
+    def _step(self, commands):
         d = self.d
         observe = self.terrain is not None and commands.shape[2] == 6
-        joined = self._joined()
-        with wp.ScopedCapture() as capture, joined:
-            mjw.step1(self.m, d)
-            self._clearance(d)
-            if self.terrain is not None:
-                d.qfrc_applied.zero_()
-                d.xfrc_applied.zero_()
-                self.terrain.apply(d)
-            if observe:
-                wp.launch(
-                    gpu.rate_change,
-                    (self.count, 4),
-                    [self.dt, d.qvel, self._history, self._acc],
-                )
-                mjw.mul_m(self.m, d, self._measured_inertia, self._acc)
-            if commands.shape[2] == 6:
-                wp.launch(
-                    gpu.acceleration,
-                    (self.count, 4),
-                    [self._cursor, commands, d.qpos, d.qvel, self._acc],
-                )
-                mjw.mul_m(self.m, d, self._inertia, self._acc)
-            wp.launch_tiled(
-                gpu.apply,
-                dim=self.count,
-                inputs=[
-                    self.dt,
-                    gpu.exact_rate(self.dt),
-                    self._power,
-                    self._priority,
-                    self._cursor,
-                    commands,
-                    d.qpos,
-                    d.qvel,
-                    self._speed,
-                    d.qfrc_bias,
-                    observe,
-                    self._history,
-                    self._measured_inertia,
-                    self._inertia,
-                    self.oil,
-                    self._known,
-                    self._position,
-                    self._predicted,
-                    d.ctrl,
-                ],
-                block_dim=gpu.LANES,
+        mjw.step1(self.m, d)
+        self._clearance(d)
+        if self.terrain is not None:
+            d.qfrc_applied.zero_()
+            d.xfrc_applied.zero_()
+            self.terrain.apply(d)
+        if observe:
+            wp.launch(
+                gpu.rate_change,
+                (self.count, 4),
+                [self.dt, d.qvel, self._history, self._acc],
             )
-            wp.copy(self._before, d.qpos)
-            wp.copy(self._speed, d.qvel)
-            if self.monitor is not None:
-                self.monitor.begin()
-            mjw.step2(self.m, d)
-            if self._velocity_sum is not None:
-                wp.launch(_add_velocity, self._velocity_sum.shape, [d.qvel, self._velocity_sum])
-            wp.launch_tiled(
-                gpu.settle,
-                dim=self.count,
-                inputs=[
-                    self.dt,
-                    gpu.exact_rate(self.dt),
-                    self._position,
-                    self._predicted,
-                    self._known,
-                    self._before,
-                    d.qpos,
-                    d.qvel,
-                    d.ctrl,
-                    self.oil,
-                    self._lag,
-                    d.overflow,
-                ],
-                block_dim=gpu.LANES,
+            mjw.mul_m(self.m, d, self._measured_inertia, self._acc)
+        if commands.shape[2] == 6:
+            wp.launch(
+                gpu.acceleration,
+                (self.count, 4),
+                [self._cursor, commands, d.qpos, d.qvel, self._acc],
             )
-            if self.monitor is not None:
-                self.monitor.observe()
-        return capture.graph
+            mjw.mul_m(self.m, d, self._inertia, self._acc)
+        wp.launch_tiled(
+            gpu.apply,
+            dim=self.count,
+            inputs=[
+                self.dt,
+                gpu.exact_rate(self.dt),
+                self._power,
+                self._priority,
+                self._cursor,
+                commands,
+                d.qpos,
+                d.qvel,
+                self._speed,
+                d.qfrc_bias,
+                observe,
+                self._history,
+                self._measured_inertia,
+                self._inertia,
+                self.oil,
+                self._known,
+                self._position,
+                self._predicted,
+                d.ctrl,
+            ],
+            block_dim=gpu.LANES,
+        )
+        wp.copy(self._before, d.qpos)
+        wp.copy(self._speed, d.qvel)
+        if self.monitor is not None:
+            self.monitor.begin()
+        mjw.step2(self.m, d)
+        if self._velocity_sum is not None:
+            wp.launch(_add_velocity, self._velocity_sum.shape, [d.qvel, self._velocity_sum])
+        wp.launch_tiled(
+            gpu.settle,
+            dim=self.count,
+            inputs=[
+                self.dt,
+                gpu.exact_rate(self.dt),
+                self._position,
+                self._predicted,
+                self._known,
+                self._before,
+                d.qpos,
+                d.qvel,
+                d.ctrl,
+                self.oil,
+                self._lag,
+                d.overflow,
+            ],
+            block_dim=gpu.LANES,
+        )
+        if self.monitor is not None:
+            self.monitor.observe()
 
     def _gather(self):
         """Pack what every world reports after a step, so the host needs one transfer."""
@@ -317,7 +327,7 @@ class Batch:
 
     def _capture_end(self):
         """Check the pose and weigh the bed after the last step before gathering the reports."""
-        with wp.ScopedCapture() as capture:
+        with wp.ScopedCapture() as capture, self._joined():
             mjw.kinematics(self.m, self.d)
             self._clearance(self.d)
             if self.monitor is not None:
@@ -365,7 +375,7 @@ class Batch:
             buffer = self._commands
             if buffer is None or buffer.shape[2] != data.shape[2] or buffer.shape[0] < len(data):
                 buffer = wp.empty(data.shape, dtype=wp.float64)
-                self._graph = self._capture(buffer)
+                self._graphs.clear()
                 self._commands = buffer
             self._running = True
             try:
@@ -378,8 +388,11 @@ class Batch:
         """Hand the device one block and the copies of what it reports."""
         self._commands[: len(data)].assign(data)
         self._cursor.zero_()
-        for _ in range(len(data)):
-            wp.capture_launch(self._graph)
+        blocks, rest = divmod(len(data), _BLOCK)
+        for steps in [_BLOCK] * blocks + [1] * rest:
+            if steps not in self._graphs:
+                self._graphs[steps] = self._capture(self._commands, steps)
+            wp.capture_launch(self._graphs[steps])
         if self._end is None:
             self._end = self._capture_end()
         wp.capture_launch(self._end)
