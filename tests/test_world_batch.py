@@ -67,7 +67,9 @@ def test_fixed_valves_priority_and_actual_work(hz):
     valves[:, 0, 4:, 1] = 12e6
     for cmd in valves:
         w.drive(None, None, None, valves=cmd[0])
-    batch.run(valves[:-1], valves=True)
+    batch.run(valves[:-2], valves=True)
+    last = batch.snapshot()[1]
+    batch.run(valves[-2:-1], valves=True)
     before, velocity, _, start = batch.snapshot()
     batch.run(valves[-1:], valves=True)
     q, v, ctrl, oil = batch.snapshot()
@@ -82,6 +84,7 @@ def test_fixed_valves_priority_and_actual_work(hz):
     w.data.qvel[:] = velocity[0]
     circuit = hydraulic.Circuit(w.model, w.data, power=w.power, priority=priority)
     circuit.sample[...] = start[0]
+    circuit._speed = transmission.rates(last[0])
     circuit.apply(w.data, command=valves[-1, 0])
     np.testing.assert_allclose(ctrl[0], w.data.ctrl, atol=0.01)
     w.data.ctrl[:] = ctrl[0]
