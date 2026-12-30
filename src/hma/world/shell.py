@@ -28,7 +28,13 @@ _LANES = 256
 _WARP = 32
 _WARPS = _LANES // _WARP
 STEEL_BLOCK = 16
+_GROUP = 8
+_NINE = 9
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
+_Eight = wp.types.vector(length=_GROUP, dtype=float)
+_Marks = wp.types.vector(length=_GROUP, dtype=int)
+_Nine = wp.types.vector(length=_NINE, dtype=float)
+_Cells = wp.types.vector(length=_NINE, dtype=int)
 _Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
 
@@ -319,26 +325,74 @@ def _off(bed: _Bed, at: wp.vec3):
 
 
 @wp.func
-def _touches(bed: _Bed, m: _Motion, w: int, k: int):
-    """Whether a panel may be in soil or has energy to give back."""
-    if bed.stored[w, k] != 0.0:
-        return True
+def _onto(bed: _Bed, at: wp.vec3):
+    """The nearest place on the bed."""
+    edge = float(bed.height.shape[1] - 1)
+    return wp.vec3(wp.clamp(at[0], 0.0, edge), wp.clamp(at[1], 0.0, edge), at[2])
+
+
+@wp.struct
+class _Window:
+    """Up to nine of the cells around a point, all read at the same time."""
+
+    row: _Cells
+    col: _Cells
+    weight: _Nine
+    height: _Nine
+
+
+@wp.func
+def _window(bed: _Bed, m: _Motion, w: int, at: wp.vec3, start: int):
+    """The share of a point's square that is on each cell, none for a cell off the bed."""
+    out = _Window()
+    n, width, size = bed.height.shape[1], m.width, m.size
+    left = int(wp.floor(at[0] - 0.5 * (width - 1.0)))
+    back = int(wp.floor(at[1] - 0.5 * (width - 1.0)))
+    a, b = start % size, start // size
+    for q in range(_NINE):
+        row, col = left + a, back + b
+        weight = _cover(row, at[0], width) * _cover(col, at[1], width)
+        inside = b < size and row >= 0 and row < n and col >= 0 and col < n
+        out.weight[q] = wp.where(inside, weight, 0.0)
+        out.height[q] = bed.height[w, wp.clamp(row, 0, n - 1), wp.clamp(col, 0, n - 1)]
+        out.row[q] = row
+        out.col[q] = col
+        b = wp.where(a + 1 == size, b + 1, b)
+        a = wp.where(a + 1 == size, 0, a + 1)
+    return out
+
+
+@wp.func
+def _touching(bed: _Bed, m: _Motion, w: int, first: int, step: int):
+    """Which of eight panels may be in soil or have energy to give back, read side by side."""
+    n, last = bed.height.shape[1], bed.points.shape[0] - 1
     up = m.turn[2]
-    under = wp.transform_get_translation(m.bucket)[2] + wp.dot(up, bed.points[k])
-    under -= _half(up, bed.spans[k])
-    if under >= m.upper:
-        return False
-    r = m.turn @ bed.points[k]
-    at = _place(bed, m, r, wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r))
-    n = bed.height.shape[1]
-    left = int(wp.floor(at[0] - 0.5 * (m.width - 1.0)))
-    back = int(wp.floor(at[1] - 0.5 * (m.width - 1.0)))
-    top = wp.float32(-_DEPTH)
-    for c in range(m.size * m.size):
-        row, col = left + c % m.size, back + c // m.size
-        if row >= 0 and row < n and col >= 0 and col < n:
-            top = wp.max(top, bed.height[w, row, col])
-    return under < top
+    energy, under, top = _Eight(), _Eight(), _Eight()
+    left, back, marks = _Marks(), _Marks(), _Marks()
+    for q in range(_GROUP):
+        k = wp.min(first + q * step, last)
+        point = bed.points[k]
+        energy[q] = bed.stored[w, k]
+        lowest = wp.transform_get_translation(m.bucket)[2] + wp.dot(up, point)
+        lowest -= _half(up, bed.spans[k])
+        r = m.turn @ point
+        speed = wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r)
+        at = _place(bed, m, r, speed)
+        under[q] = lowest
+        left[q] = int(wp.floor(at[0] - 0.5 * (m.width - 1.0)))
+        back[q] = int(wp.floor(at[1] - 0.5 * (m.width - 1.0)))
+        top[q] = -_DEPTH
+    if wp.min(under) < m.upper:
+        for c in range(m.size * m.size):
+            for q in range(_GROUP):
+                row, col = left[q] + c % m.size, back[q] + c // m.size
+                h = bed.height[w, wp.clamp(row, 0, n - 1), wp.clamp(col, 0, n - 1)]
+                inside = row >= 0 and row < n and col >= 0 and col < n
+                top[q] = wp.where(inside, wp.max(top[q], h), top[q])
+    for q in range(_GROUP):
+        near = energy[q] != 0.0 or (under[q] < m.upper and under[q] < top[q])
+        marks[q] = wp.where(first + q * step <= last and near, 1, 0)
+    return marks
 
 
 @wp.func
@@ -368,10 +422,14 @@ def _bites(bed: _Bed, m: _Motion, w: int, k: int):
     back = int(wp.floor(wp.clamp(low[1], 0.0, edge) - reach))
     right = int(wp.floor(wp.clamp(high[0], 0.0, edge) - reach)) + m.size
     front = int(wp.floor(wp.clamp(high[1], 0.0, edge) - reach)) + m.size
+    left, back = wp.max(left, 0), wp.max(back, 0)
+    rows, cols = wp.min(right, last + 1) - left, wp.min(front, last + 1) - back
     top = wp.float32(-_DEPTH)
-    for row in range(wp.max(left, 0), wp.min(right, last + 1)):
-        for col in range(wp.max(back, 0), wp.min(front, last + 1)):
-            top = wp.max(top, bed.height[w, row, col])
+    if rows > 0 and cols > 0:
+        for start in range(0, rows * cols, _GROUP):
+            for q in range(_GROUP):
+                c = wp.min(start + q, rows * cols - 1)
+                top = wp.max(top, bed.height[w, left + c // cols, back + c % cols])
     return top - wp.max(-_DEPTH, low[2]) > 0.999 * _YIELD_DEPTH
 
 
@@ -384,26 +442,22 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     at = _place(bed, m, r, speed)
     if _off(bed, at):
         return wp.spatial_vector()
-    n, width, size = bed.height.shape[1], m.width, m.size
-    x = wp.clamp(at[0], 0.0, float(n - 1))
-    y = wp.clamp(at[1], 0.0, float(n - 1))
-    floor = wp.max(-_DEPTH, at[2])
-    left = int(wp.floor(x - 0.5 * (width - 1.0)))
-    back = int(wp.floor(y - 0.5 * (width - 1.0)))
-    low = bed.height[w, int(x + 0.5), int(y + 0.5)]
-    if low <= -_DEPTH:
-        return wp.spatial_vector()
+    width, floor = m.width, wp.max(-_DEPTH, at[2])
+    at = _onto(bed, at)
+    low = bed.height[w, int(at[0] + 0.5), int(at[1] + 0.5)]
+    ground = low
     under = wp.vec3()
-    for c in range(size * size):
-        row, col = left + c % size, back + c // size
-        weight = _cover(row, x, width) * _cover(col, y, width)
-        if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            low = wp.min(low, bed.height[w, row, col])
-            contact = bed.height[w, row, col] - floor
-            if contact > 0.0:
-                under += weight * wp.vec3(contact, wp.max(0.0, contact - _YIELD_DEPTH), 1.0)
+    for start in range(0, m.size * m.size, _NINE):
+        soil = _window(bed, m, w, at, start)
+        for q in range(_NINE):
+            if soil.weight[q] > 0.0:
+                low = wp.min(low, soil.height[q])
+                contact = soil.height[q] - floor
+                if contact > 0.0:
+                    deep = wp.max(0.0, contact - _YIELD_DEPTH)
+                    under += soil.weight[q] * wp.vec3(contact, deep, 1.0)
     under = under / (width * width)
-    if under[0] <= _YIELD_DEPTH:
+    if ground <= -_DEPTH or under[0] <= _YIELD_DEPTH:
         return wp.spatial_vector()
     behind = m.lip - wp.transform_get_translation(m.bucket) - r
     scrape = wp.vec3(speed[0], speed[1], 0.0)
@@ -414,16 +468,15 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     if pace == 0.0:
         return wp.spatial_vector()
     rate = wp.min(4.0 * bed.dt * pace / (width * bed.dx), (under[0] - _YIELD_DEPTH) / under[1])
-    for c in range(size * size):
-        row, col = left + c % size, back + c // size
-        weight = _cover(row, x, width) * _cover(col, y, width)
-        if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            contact = bed.height[w, row, col] - floor
-            u, v = row - m.start[0], col - m.start[1]
-            if contact > _YIELD_DEPTH:
-                exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
+    for start in range(0, m.size * m.size, _NINE):
+        soil = _window(bed, m, w, at, start)
+        for q in range(_NINE):
+            contact = soil.height[q] - floor
+            if soil.weight[q] > 0.0 and contact > _YIELD_DEPTH:
+                exposure = wp.min(1.0, soil.weight[q] * contact / _YIELD_DEPTH)
                 amount = wp.min(1.0, rate * exposure) * (contact - _YIELD_DEPTH)
-                if amount > bed.relief[w, u, v]:
+                if amount > 0.0:
+                    u, v = soil.row[q] - m.start[0], soil.col[q] - m.start[1]
                     _raise(bed.relief, w, u, v, amount)
     face = (probe[3] * under[2] / wp.max(0.01, pace)) * scrape
     return wp.spatial_vector(wp.cross(r, face), face)
@@ -434,64 +487,63 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     """What a panel feels and does to the soil."""
     out = _Reaction()
     bucket, twist = m.bucket, m.twist
-    width, size = m.width, m.size
+    width = m.width
     origin = wp.transform_get_translation(bucket)
-    n = bed.height.shape[1]
     energy = bed.stored[w, k]
+    point = bed.points[k]
+    normal = bed.areas[k]
+    span = bed.spans[k]
     if energy != 0.0:
         bed.stored[w, k] = 0.0
-    e = _half(m.turn[2], bed.spans[k])
-    if origin[2] + wp.dot(m.turn[2], bed.points[k]) - e >= m.upper:
+    e = _half(m.turn[2], span)
+    if origin[2] + wp.dot(m.turn[2], point) - e >= m.upper:
         return out
-    r = m.turn @ bed.points[k]
+    r = m.turn @ point
     speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
     at = _place(bed, m, r, speed)
     if _off(bed, at):
         return out
-    x = wp.clamp(at[0], 0.0, float(n - 1))
-    y = wp.clamp(at[1], 0.0, float(n - 1))
     floor = wp.max(-_DEPTH, at[2])
-    left = int(wp.floor(x - 0.5 * (width - 1.0)))
-    back = int(wp.floor(y - 0.5 * (width - 1.0)))
     horizontal = wp.vec3(speed[0], speed[1], 0.0)
-    tooth = bed.points[k][2] >= BUCKET_LENGTH - _TOOTH
+    tooth = point[2] >= BUCKET_LENGTH - _TOOTH
     drawing = wp.dot(horizontal, m.forward) * wp.dot(m.mouth, m.forward) > 0.0
-    push = _heading(m, bed.points[k], at[2], horizontal)
+    push = _heading(m, point, at[2], horizontal)
     sliding = push if tooth and drawing else horizontal
     drag_limit = _DAMPING * wp.length(sliding)
     patch = wp.vec3()
-    if bed.height[w, int(x + 0.5), int(y + 0.5)] <= -_DEPTH:
-        return out
-    for c in range(size * size):
-        row, col = left + c % size, back + c // size
-        weight = _cover(row, x, width) * _cover(col, y, width)
-        if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            patch += weight * _patch(bed.height[w, row, col], floor, e, bed.stiffness, drag_limit)
+    at = _onto(bed, at)
+    ground = bed.height[w, int(at[0] + 0.5), int(at[1] + 0.5)]
+    for start in range(0, m.size * m.size, _NINE):
+        soil = _window(bed, m, w, at, start)
+        for q in range(_NINE):
+            if soil.weight[q] > 0.0:
+                part = _patch(soil.height[q], floor, e, bed.stiffness, drag_limit)
+                patch += soil.weight[q] * part
     patch = patch / (width * width)
-    if patch[1] <= 0.0:
+    if ground <= -_DEPTH or patch[1] <= 0.0:
         return out
     depth = patch[0] / patch[1]
-    steel = m.turn @ bed.areas[k]
+    steel = m.turn @ normal
     area = steel * patch[1]
     sweep = wp.dot(area, push)
-    outer = wp.dot(bed.areas[k], bed.points[k] - _CENTRE) > 0.0
+    outer = wp.dot(normal, point - _CENTRE) > 0.0
     face = wp.vec3()
     if outer and sweep > 0.0:
         out.moved = 1
         travel = wp.normalize(push)
         volume = sweep * bed.dt / (width * width * patch[1])
         flux = travel * (volume / (bed.dx * bed.dx) * _FLUX)
-        for c in range(size * size):
-            row, col = left + c % size, back + c // size
-            weight = _cover(row, x, width) * _cover(col, y, width)
-            if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-                middle = bed.height[w, row, col] - floor
-                moved = flux * (weight * _wet(middle, e))
+        for start in range(0, m.size * m.size, _NINE):
+            soil = _window(bed, m, w, at, start)
+            for q in range(_NINE):
+                middle = soil.height[q] - floor
+                moved = flux * (soil.weight[q] * _wet(middle, e))
                 cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
-                u, v = row - m.start[0], col - m.start[1]
-                if cell[0] != wp.int64(0) or cell[1] != wp.int64(0):
+                u, v = soil.row[q] - m.start[0], soil.col[q] - m.start[1]
+                pushed = cell[0] != wp.int64(0) or cell[1] != wp.int64(0)
+                if soil.weight[q] > 0.0 and pushed:
                     wp.atomic_add(bed.flow, w, u, v, cell)
-                if middle > -e and middle + e > bed.depth[w, u, v]:
+                if soil.weight[q] > 0.0 and middle > -e:
                     _raise(bed.depth, w, u, v, middle + e)
         face += (sweep / wp.max(0.01, wp.length(push))) * travel
     if wp.abs(face[0]) + wp.abs(face[1]) > 0.0:
@@ -677,11 +729,19 @@ def _press(
     if not near and bed.has_stored[w] == 0:
         return
     m = _motion(bed, pose, velocity, w, peak)
-    for k in range(lane, bed.points.shape[0], lanes):
-        if not near:
+    if not near:
+        for k in range(lane, bed.points.shape[0], lanes):
             bed.stored[w, k] = 0.0
-        elif _touches(bed, m, w, k):
-            bed.listed[w, wp.atomic_add(bed.count, w, 1)] = k
+    else:
+        for k in range(lane, bed.points.shape[0], lanes * _GROUP):
+            marks = _touching(bed, m, w, k, lanes)
+            found = wp.dot(marks, marks)
+            if found > 0:
+                item = wp.atomic_add(bed.count, w, found)
+                for q in range(_GROUP):
+                    if marks[q] != 0:
+                        bed.listed[w, item] = k + q * lanes
+                        item += 1
     _wait()
     felt = _Sum()
     for item in range(lane, bed.count[w], lanes):
