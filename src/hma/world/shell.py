@@ -169,7 +169,7 @@ def _panels(points, areas, size):
     along /= np.linalg.norm(along, axis=1)[:, None]
     axes = np.stack([along, np.cross(facing, along)], axis=1)
     out = (axes[which] * apart[:, None]).sum(axis=2)
-    corners = np.empty((count, 4, 3))
+    corners = np.repeat(centre[:, None], 5, axis=1)
     for k in range(4):
         order = np.lexsort(((out * (2 * k % 4 - 1, k // 2 * 2 - 1)).sum(axis=1).round(9), which))
         corners[:, k] = points[order[np.bincount(which).cumsum() - 1]]
@@ -407,8 +407,8 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     outer = wp.dot(bed.areas[k], bed.points[k] - _CENTRE) > 0.0
     face = wp.vec3()
     if outer and not tooth:
-        for corner in range(4):
-            face += 0.25 * wp.length(steel) * _yield(bed, m, w, bed.corners[k, corner])
+        for corner in range(5):
+            face += 0.2 * wp.length(steel) * _yield(bed, m, w, bed.corners[k, corner])
     if outer and sweep > 0.0:
         out.moved = 1
         travel = wp.normalize(push)
