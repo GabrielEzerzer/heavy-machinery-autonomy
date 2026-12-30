@@ -399,13 +399,22 @@ class Fused:
     """Record the launches this thread makes inside the context and run them as one."""
 
     def __init__(
-        self, count, skip=(), constants=(), warps=1, replace=None, apart=(), whole=False, local=True
+        self,
+        count,
+        skip=(),
+        constants=(),
+        warps=1,
+        replace=None,
+        apart=(),
+        whole=False,
+        local=True,
+        times=None,
     ):
         self.count, self.skip, self.warps = count, frozenset(skip), warps
         self.constants, self.replace, self.apart = constants, replace or {}, frozenset(apart)
         self.whole = whole
         self._stages, self._kept, self._options, self._inner = [], [], None, False
-        self.memory, self.local = [], local
+        self.memory, self.local, self.times, self._parts = [], local, times, 0
 
     def __enter__(self):
         _recording.acquire()
@@ -806,6 +815,12 @@ class Fused:
             return lines
 
         lines = play(self._stages)
+        self._parts += 1
+        if self.times is not None:
+            if self._parts > 1:
+                raise ValueError("Expected all of a repeated step in one launch")
+            each = f"for _ in range({bind(self.times, wp.array(dtype=int))}[0]):"
+            lines = [each, *("    " + line for line in lines)]
         scope = {"wp": wp, "_wait": _wait, **wrappers}
         scope |= {} if self.local else {f.key: f for f, _, _ in functions.values()}
         head = ["w, lane = wp.tid()", "base = wp.uint64(0)"]

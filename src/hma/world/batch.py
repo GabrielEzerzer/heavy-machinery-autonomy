@@ -138,6 +138,7 @@ class Batch:
             self.oil = self._samples.view(packed).view(wp.float64)
             self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
             self._report = wp.empty(count, dtype=Report)
+            self._steps = wp.zeros(1, dtype=int)
             self._commands = self._end = self._copied = None
             self._host, self._wanted, self.soil = {}, (), {}
             self._running = False
@@ -222,7 +223,9 @@ class Batch:
             if isinstance(a, wp.array) and a.size and wp.types.type_is_int(a.dtype)
         }
         replace = Newton(self.m, self.d).table()
-        return Fused(self.count, _NO_CONTACT, constants, _WARPS, replace, whole=True)
+        return Fused(
+            self.count, _NO_CONTACT, constants, _WARPS, replace, whole=True, times=self._steps
+        )
 
     def _capture(self, commands):
         d = self.d
@@ -378,7 +381,8 @@ class Batch:
         """Hand the device one block and the copies of what it reports."""
         self._commands[: len(data)].assign(data)
         self._cursor.zero_()
-        for _ in range(len(data)):
+        self._steps.fill_(len(data))
+        for _ in range(len(data) if self._collides else 1):
             wp.capture_launch(self._graph)
         if self._end is None:
             self._end = self._capture_end()
