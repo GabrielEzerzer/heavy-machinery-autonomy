@@ -215,9 +215,9 @@ class Worlds:
             return {}
         from hma.world.camera import pose
 
-        t, r = self.terrain, self._batch.report
+        r = self._batch.report
         if any(self._worlds[i]._camera.exposing for i in live):
-            soil = [a.numpy() for a in (t.height, t.tool.inventory, t.tool.particles)]
+            soil = self._views.soil(self.terrain)
         images = {}
         for i in live:
             world = self._worlds[i]

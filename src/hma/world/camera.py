@@ -167,7 +167,7 @@ class Views:
     """Drawing buffers for one camera, or for the cameras of several worlds in turn."""
 
     def __init__(self, world, *, colour=True, depth=False):
-        self.colour = self.depth = None
+        self.colour = self.depth = self._soil = None
         self.helper = ThreadPoolExecutor(1)
         try:
             self.colour = _CabView(world) if colour else None
@@ -175,6 +175,19 @@ class Views:
         except Exception:
             self.close()
             raise
+
+    def soil(self, terrain):
+        """Bed, load and falling soil of every world of one terrain, until the next call."""
+        import warp as wp
+
+        tool, card = terrain.tool, terrain.device.is_cuda
+        sources = terrain.height, tool.inventory, tool.particles
+        if self._soil is None:
+            self._soil = [wp.empty_like(a, device="cpu", pinned=card) for a in sources]
+        for copy, source in zip(self._soil, sources, strict=True):
+            wp.copy(copy, source)
+        wp.synchronize_device(terrain.device)
+        return [copy.numpy() for copy in self._soil]
 
     def close(self):
         self.helper.shutdown()
@@ -200,8 +213,8 @@ class Camera:
         self._owned = (
             Views(world, colour=colour, depth=depth_rng is not None) if views is None else None
         )
-        shown = views or self._owned
-        self._view, self._range, self._helper = shown.colour, shown.depth, shown.helper
+        self.views = views or self._owned
+        self._view, self._range = self.views.colour, self.views.depth
         self._rng = rng
         self._ideal = ideal
         self._frames = deque(maxlen=1 if ideal else 2)
@@ -235,7 +248,7 @@ class Camera:
                 frame["rgb"] = rgb
             if self._depth is not None:
                 drawn = self._range.start()
-                numbers = self._helper.submit(self._depth.draw, (HEIGHT, WIDTH))
+                numbers = self.views.helper.submit(self._depth.draw, (HEIGHT, WIDTH))
                 self._pending = frame, drawn, numbers
             self._frames.append(frame)
             if self._frames[0] is frame:

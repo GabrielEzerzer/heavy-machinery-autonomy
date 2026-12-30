@@ -384,9 +384,8 @@ class Trials:
         if self._camera is not None and self._camera.exposing:
             from hma.world.camera import pose
 
-            t = self._terrain
-            soil = (a.numpy()[0] for a in (t.height, t.tool.inventory, t.tool.particles))
-            pose(self, q[0], v[0], *soil)
+            soil = self._camera.views.soil(self._terrain)
+            pose(self, q[0], v[0], *(a[0] for a in soil))
         if self._camera is not None:
             packets[0].update(self._camera.observe(self.tick))
         if self._traces:
