@@ -324,10 +324,15 @@ def _support(
 
 
 @wp.kernel
-def _reset(mask: wp.array(dtype=wp.bool), history: wp.array3d(dtype=wp.vec4)):
+def _reset(
+    mask: wp.array(dtype=wp.bool),
+    history: wp.array3d(dtype=wp.vec4),
+    used: wp.array3d(dtype=wp.int8),
+):
     w, i, j = wp.tid()
     if mask[w]:
         history[w, i, j] = wp.vec4()
+        used[w, i, j] = wp.int8(1)
 
 
 class Footprint:
@@ -337,7 +342,7 @@ class Footprint:
         self.dx, self.dt = dx, dt
         self.soil = soil
         self.history = wp.zeros((count, span, span), dtype=wp.vec4, device=device)
-        self.used = wp.zeros((count, span, span), dtype=wp.int8, device=device)
+        self.used = wp.ones((count, span, span), dtype=wp.int8, device=device)
         strips = math.ceil(span / _WIDTH)
         self.near = wp.empty((count, span, strips), dtype=wp.uint8, device=device)
         self.cells = wp.empty((count, span, strips * _WIDTH), dtype=_Cell, device=device)
@@ -349,13 +354,15 @@ class Footprint:
     def reset(self, mask=None):
         if mask is None:
             self.history.zero_()
+            self.used.fill_(1)
         else:
             mask = np.asarray(mask)
             if mask.shape != (self.history.shape[0],) or mask.dtype != np.bool_:
                 raise ValueError("Expected one boolean per world")
             device = self.history.device
             selected = wp.array(mask, dtype=wp.bool, device=device)
-            wp.launch(_reset, self.history.shape, [selected, self.history], device=device)
+            inputs = [selected, self.history, self.used]
+            wp.launch(_reset, self.history.shape, inputs, device=device)
 
     def apply(self, height, compaction, pose, velocity, v, forces):
         soil = self.soil

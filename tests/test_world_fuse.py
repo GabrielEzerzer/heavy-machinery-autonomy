@@ -55,3 +55,19 @@ def test_only_the_recording_thread_is_joined():
         other.submit(theirs.fill_, 2.0).result()
         assert (theirs.numpy() == 2).all() and (ours.numpy() == 0).all()
     assert (ours.numpy() == 1).all()
+
+
+def test_a_tiled_kernel_wider_than_a_warp_keeps_its_own_block():
+    import warp as wp
+
+    from hma.world.fuse import Fused
+
+    @wp.kernel
+    def lanes(out: wp.array[int]):
+        w, lane = wp.tid()
+        wp.atomic_add(out, w, 1000 * wp.block_dim() + lane)
+
+    out = wp.zeros(2, dtype=int, device="cuda:0")
+    with wp.ScopedDevice("cuda:0"), Fused(2, warps=4):
+        wp.launch_tiled(lanes, dim=2, inputs=[out], block_dim=64)
+    assert (out.numpy() == 64 * 64_000 + 63 * 32).all()
