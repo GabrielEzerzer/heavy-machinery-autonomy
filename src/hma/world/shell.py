@@ -673,7 +673,7 @@ def _reset(
 class Shell:
     def __init__(self, model, count, dx, dt, device, soil=SAND):
         dense = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
-        points, areas, spans = _panels(*dense, max(dx / 2, _YIELD_DEPTH))
+        points, areas, spans = _panels(*dense, dx / 2)
         steel = np.unique(_samples(model, dx / 2)[0].round(6), axis=0)
         steel = steel[_halves(steel)]
         self.steel = wp.array(steel, dtype=wp.vec3, device=device)
