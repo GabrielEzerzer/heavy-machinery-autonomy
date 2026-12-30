@@ -6,10 +6,12 @@ assumptions.
 """
 
 import math
+from typing import Any
 
 import warp as wp
 
 from hma.machine.mass import FRONT
+from hma.world.lanes import wait_block
 
 wp.set_module_options({"enable_backward": False})
 
@@ -19,6 +21,9 @@ _TIE = 2e-6
 _PUSH = wp.constant(F(0.02 * 0.5 * FRONT["bucket"]))
 _REACH = wp.constant(F(0.015))
 STREAMS = 10
+_AHEAD = 10
+WINDOW = 26 * 26
+_Masses = wp.types.vector(length=_AHEAD, dtype=F)
 
 
 @wp.struct
@@ -32,6 +37,17 @@ class Launch:
     cutter: wp.vec3d
     side: wp.vec3d
     speed: wp.vec3d
+
+
+@wp.struct
+class Release:
+    """What a site lets go of in a step, gathered before it is stored."""
+
+    launch: Launch
+    airborne: F
+    phase: F
+    cursor: int
+    live: int
 
 
 @wp.struct
@@ -69,35 +85,47 @@ def allocate(count, dt, device):
 
 
 @wp.func
+def held(state: Flight, w: int):
+    """What the slots of the next packets hold. They are free unless the buffer has run over."""
+    out = _Masses()
+    first = state.cursor[w]
+    for lane in range(STREAMS):
+        out[lane] = state.particles[w, first + lane, 3]
+    return out
+
+
+@wp.func
 def emit(
     state: Flight,
     w: int,
     lane: int,
+    old: F,
+    release: Release,
     point: wp.vec3d,
     speed: wp.vec3d,
     mass: F,
     outward: wp.vec3,
 ):
-    k = state.cursor[w] + lane
-    if state.particles[w, k, 3] != F(0.0):
+    out = release
+    if old != F(0.0):
         state.error[w] = 2
-        return
+        return out
+    k = release.cursor + lane
     for axis in range(3):
         state.particles[w, k, axis] = point[axis]
     state.particles[w, k, 3] = mass
     state.velocity[w, k] = speed
     state.outward[w, k] = wp.vec2(outward[0], outward[1])
-    state.airborne[w] += mass
-    state.live[w] += 1
-    launch = state.launch[w]
+    out.airborne += mass
+    out.live += 1
     if lane >= 2:
-        launch.dumped += mass
+        out.launch.dumped += mass
     else:
-        launch.spill_end = state.cursor[w] + 2
+        out.launch.spill_end = release.cursor + 2
     momentum = mass * speed
-    launch.momentum += momentum
-    launch.angular += wp.cross(point, momentum)
-    state.launch[w] = launch
+    out.launch.momentum += momentum
+    out.launch.angular += wp.cross(point, momentum)
+    return out
 
 
 @wp.func
@@ -169,13 +197,27 @@ def fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k:
         state.hits[w, index] = k
 
 
+@wp.func
+def fly_all(
+    state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, lane: int, lanes: int
+):
+    """Move a lane's share of the packets. It asks for several masses before it waits for one."""
+    slots = state.particles.shape[1]
+    for first in range(lane, slots, _AHEAD * lanes):
+        masses = _Masses()
+        for j in range(_AHEAD):
+            masses[j] = state.particles[w, wp.min(first + j * lanes, slots - 1), 3]
+        for j in range(_AHEAD):
+            if masses[j] != F(0.0) and first + j * lanes < slots:
+                fly(state, height, dx, dt, w, first + j * lanes)
+
+
 @wp.kernel
 def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, lanes: int):
     w, lane = wp.tid()
     if state.live[w] == 0:
         return
-    for k in range(lane, state.particles.shape[1], lanes):
-        fly(state, height, dx, dt, w, k)
+    fly_all(state, height, dx, dt, w, lane, lanes)
 
 
 @wp.func
@@ -195,10 +237,19 @@ def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie
 
 
 @wp.func
+def _put(tile: Any, i: int, value: Any):
+    tile[i] = value
+
+
+@wp.func
 def _deposit(
     state: Flight,
     w: int,
     k: int,
+    lane: int,
+    lanes: int,
+    tops: Any,
+    packed: Any,
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
     dx: F,
@@ -214,6 +265,14 @@ def _deposit(
     r = wp.max(1.0, 0.30 / float(dx))
     i0, i1 = wp.max(0, int(x - r)), wp.min(n, int(x + r) + 1)
     j0, j1 = wp.max(0, int(y - r)), wp.min(n, int(y + r) + 1)
+    wide = j1 - j0
+    for item in range(lane, wp.max(0, i1 - i0) * wide, lanes):
+        i, j = i0 + item // wide, j0 + item % wide
+        _put(tops, item, height[w, i, j])
+        _put(packed, item, compaction[w, i, j])
+    wait_block()
+    if lane > 0:
+        return
     weight = F(0.0)
     moment = F(0.0)
     squared = F(0.0)
@@ -223,7 +282,8 @@ def _deposit(
             offset = wp.vec2(float(i) - x, float(j) - y)
             local, interior = _weight(offset, outward, r, margin, tie)
             if local > F(0.0):
-                h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j])
+                item = (i - i0) * wide + j - j0
+                h = F(tops[item]) + F(0.5) * F(packed[item])
                 if not wp.isfinite(h):
                     state.error[w] = 1
                     return
@@ -251,7 +311,8 @@ def _deposit(
             highest = F(0.0)
             for i in range(i0, i1):
                 for j in range(j0, j1):
-                    h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
+                    item = (i - i0) * wide + j - j0
+                    h = F(tops[item]) + F(0.5) * F(packed[item]) - bottom
                     offset = wp.vec2(float(i) - x, float(j) - y)
                     _, interior = _weight(offset, outward, r, margin, tie)
                     if h < level and interior:
@@ -287,14 +348,16 @@ def _deposit(
             offset = wp.vec2(float(i) - x, float(j) - y)
             local, interior = _weight(offset, outward, r, margin, tie)
             if local > F(0.0):
+                item = (i - i0) * wide + j - j0
                 depth = spread * scale * local
                 if spread < F(1.0) and interior:
-                    h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
+                    h = F(tops[item]) + F(0.5) * F(packed[item]) - bottom
                     depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
-                before = F(height[w, i, j])
-                height[w, i, j] += float(depth)
+                before = tops[item]
+                after = before + float(depth)
+                height[w, i, j] = after
                 if bed_change:
-                    bed_change[w] += F(height[w, i, j]) - before
+                    bed_change[w] += F(after) - F(before)
     state.airborne[w] -= mass
     state.live[w] -= 1
     for axis in range(4):
@@ -310,29 +373,57 @@ def settle(
     compaction: wp.array3d(dtype=float),
     bed_change: wp.array(dtype=wp.float64),
     w: int,
+    lane: int,
+    lanes: int,
+    tops: Any,
+    packed: Any,
 ):
-    """Land what reached the ground in this step, in slot order."""
+    """Land what reached the ground in this step, in slot order.
+
+    The first lane lands it. The others only fetch the columns around each packet for it.
+    """
     count = state.count[w]
-    state.count[w] = 0
-    if state.error[w] != 0:
+    failed = state.error[w] != 0
+    wait_block()
+    if lane == 0:
+        state.count[w] = 0
+    if failed:
         return
-    for i in range(1, count):
-        k = state.hits[w, i]
-        j = i
-        while j > 0:
-            previous = state.hits[w, j - 1]
-            if previous < k:
-                break
-            state.hits[w, j] = previous
-            j -= 1
-        state.hits[w, j] = k
+    if lane == 0:
+        for i in range(1, count):
+            k = state.hits[w, i]
+            j = i
+            while j > 0:
+                previous = state.hits[w, j - 1]
+                if previous < k:
+                    break
+                state.hits[w, j] = previous
+                j -= 1
+            state.hits[w, j] = k
     for i in range(count):
-        _deposit(state, w, state.hits[w, i], height, compaction, dx, kg_per_m, bed_change)
+        wait_block()
+        k = state.hits[w, i]
+        _deposit(
+            state,
+            w,
+            k,
+            lane,
+            lanes,
+            tops,
+            packed,
+            height,
+            compaction,
+            dx,
+            kg_per_m,
+            bed_change,
+        )
+        wait_block()
         if state.error[w] != 0:
             return
-    state.launch[w].spill_end = 0
-    if state.live[w] == 0:
-        state.airborne[w] = F(0.0)
+    if lane == 0:
+        state.launch[w].spill_end = 0
+        if state.live[w] == 0:
+            state.airborne[w] = F(0.0)
 
 
 @wp.kernel
@@ -344,7 +435,10 @@ def land(
     compaction: wp.array3d(dtype=float),
     bed_change: wp.array(dtype=wp.float64),
 ):
-    settle(state, height, dx, kg_per_m, compaction, bed_change, wp.tid())
+    tops = wp.tile_empty(shape=WINDOW, dtype=float, storage="shared")
+    packed = wp.tile_empty(shape=WINDOW, dtype=float, storage="shared")
+    w = wp.tid()
+    settle(state, height, dx, kg_per_m, compaction, bed_change, w, 0, 1, tops, packed)
 
 
 @wp.kernel
