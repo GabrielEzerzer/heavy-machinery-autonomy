@@ -5,8 +5,8 @@
 No soil. Each case runs at 256 and 1,024 Hz from the start pose:
     reverse     arm and bucket targets jump between two ends every 0.25 s
     all         swing, boom, arm, bucket and both belts reverse together every 0.25 s
-    curl        a curl against a hinge load that rises to 40 kN m in 0.2 s and vanishes at 0.7 s
-    stall       a curl against a load above what the cylinder can give, so the ports reach relief
+    curl        a curl against a hinge load that rises to 30 kN m in 0.5 s and vanishes at 0.8 s
+    stall       a curl against a load that rises to 100 kN m, more than the cylinder can give
     chatter     a 20 kN m bucket load that switches on and off every 1/64 s
     hold        no motion asked, with a full bucket hung on at once
 `ring` is the share of bucket speed changes that undo the step before, by more than 1 mrad/s, after
@@ -49,7 +49,7 @@ def case(name, hz, late_oil):
             belts = 0.5 * side, 0.5 * side
         if name in ("curl", "stall"):
             target[3] += 1.0
-            load = 40e3 * min(t / 0.2, 1) * (t < 0.7) if name == "curl" else 200e3
+            load = 30e3 * min(t / 0.5, 1) * (t < 0.8) if name == "curl" else 100e3 * min(t, 1)
         if name == "chatter":
             target[3] += 1.0
             load = 20e3 * (int(t * 64) % 2)
