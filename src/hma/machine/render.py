@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 import zlib
 from pathlib import Path
@@ -41,12 +42,18 @@ def pin_positions(model: mujoco.MjModel, data: mujoco.MjData, prefix: str) -> di
 
 
 def _frame(axis: np.ndarray, pin_axis: np.ndarray, along_z: bool) -> np.ndarray:
-    axis = axis / np.linalg.norm(axis)
-    y = pin_axis - (pin_axis @ axis) * axis
-    y /= np.linalg.norm(y)
-    if along_z:
-        return np.column_stack([np.cross(y, axis), y, axis])
-    return np.column_stack([axis, y, np.cross(axis, y)])
+    """Columns x, y, z of a frame on an axis, with y as close to the pin axis as it can be."""
+    a, p = axis.tolist(), pin_axis.tolist()
+    size = math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    a = [v / size for v in a]
+    along = p[0] * a[0] + p[1] * a[1] + p[2] * a[2]
+    y = [v - along * w for v, w in zip(p, a, strict=True)]
+    size = math.sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2])
+    y = [v / size for v in y]
+    u, v = (y, a) if along_z else (a, y)
+    side = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    columns = (side, y, a) if along_z else (a, y, side)
+    return np.array(list(zip(*columns, strict=True)))
 
 
 def write_png(path: Path, rgb: np.ndarray) -> None:

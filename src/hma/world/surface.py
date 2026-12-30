@@ -83,13 +83,15 @@ def _span(model):
 
 def update_surface(model: mj.MjModel, height) -> None:
     """Keep the bed floor fixed and expand the rendering range for tall spoil piles."""
+    from hma.world.loops import store
+
     i, n, span = _span(model)
-    height = np.asarray(height, float)
-    if height.shape != (n, n) or not np.isfinite(height).all():
+    height = np.asarray(height)
+    height = np.ascontiguousarray(height, None if height.dtype == np.float32 else float)
+    size = store(height, LOW, HIGH, model.hfield_data[span]) if height.shape == (n, n) else 0
+    if not size:
         raise ValueError(f"Expected finite heights in metres shaped ({n}, {n})")
-    size = max(HIGH, float(height.max())) - LOW
     model.hfield_size[i, 2] = size
-    model.hfield_data[span] = (np.maximum(height.T, LOW) - LOW).ravel() / size
 
 
 def heights(model: mj.MjModel) -> np.ndarray:
