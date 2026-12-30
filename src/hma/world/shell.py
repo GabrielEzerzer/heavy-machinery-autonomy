@@ -701,3 +701,5 @@ class Shell:
             selected = wp.array(mask, dtype=wp.bool, device=device)
             args = [selected, self.stored, bed.has_stored]
             wp.launch(_reset, self.stored.shape, args, device=device)
+        for array in (bed.flow, bed.depth, bed.relief, bed.out, bed.gain):
+            array.zero_()
