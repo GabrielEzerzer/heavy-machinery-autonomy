@@ -32,7 +32,7 @@ def run(src, name):
     from hma.world.shell import Shell
     for dx in CELLS:
         model = articulated_model(tracks=True, soil_dx=dx); shell = Shell(model, COUNT, dx, 1 / 256, "cpu")
-        steel = np.unique(shell.steel.numpy() if hasattr(shell, "steel") else shell.points.numpy(), axis=0)
+        whole = shell.steel if hasattr(shell, "steel") else shell.points; steel = np.unique((whole.points if hasattr(whole, "points") else whole).numpy(), axis=0)
         ground, pose, twist = scenes(dx)
         for w in range(COUNT):
             x, y, z, s = pose[w, 1, 3:]
