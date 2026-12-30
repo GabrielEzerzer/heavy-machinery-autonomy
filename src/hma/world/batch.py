@@ -112,7 +112,7 @@ class Batch:
             raise ValueError("Terrain must match the model, timestep, device and world count")
         if terrain is None and model.nhfield:
             raise ValueError("The digging model requires terrain")
-        self._stream = wp.Stream(self.device)
+        self._stream, self._beside = wp.Stream(self.device), wp.Stream(self.device)
         with wp.ScopedStream(self._stream):
             self._clearance = Clearance(model).cuda()
             self.m = mjw.put_model(model)
@@ -221,7 +221,8 @@ class Batch:
             for a in vars(self.m).values()
             if isinstance(a, wp.array) and a.size and wp.types.type_is_int(a.dtype)
         }
-        return Fused(self.count, _NO_CONTACT, constants, 4, Newton(self.m, self.d).table(), _APART)
+        solvers = Newton(self.m, self.d).table()
+        return Fused(self.count, _NO_CONTACT, constants, 4, solvers, _APART, self._beside)
 
     def _capture(self, commands):
         d = self.d

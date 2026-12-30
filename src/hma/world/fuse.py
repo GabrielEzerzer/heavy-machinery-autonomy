@@ -7,6 +7,10 @@ are the original ones and still pass everything through memory, so every operati
 within a thread and its rounding stay as they were. A tiled kernel wider than a warp waits for
 its whole block, so it keeps its own launch. Arrays named as constant are read from the
 card's constant memory.
+
+Given a second stream, what neither feeds the launches kept apart nor waits for them runs on that
+stream beside them. What each launch reads and writes decides this, so every one still sees the
+memory it would have seen in a row.
 """
 
 import ast
@@ -66,7 +70,7 @@ def _written(owner, func, seen=()):
         if isinstance(node, (ast.Assign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
-                if isinstance(target, ast.Subscript):
+                if isinstance(target, (ast.Subscript, ast.Attribute)):
                     found.add(base(target))
                 elif isinstance(target, ast.Name) and isinstance(node, ast.Assign):
                     whole = base(node.value) if isinstance(node.value, ast.Subscript) else None
@@ -89,6 +93,8 @@ def _written(owner, func, seen=()):
                 ]:
                     if name in inner:
                         found.add(base(value))
+            elif isinstance(callee, type):
+                continue
             elif not isinstance(callee, wp.Function) or callee.key.startswith(("atomic", "tile_s")):
                 found.update(base(value) for value in node.args)
     return found - {None}
@@ -146,9 +152,7 @@ return reinterpret_cast<const {kind}*>(words)[{flat}];
     exec(source, scope)
     source = "@wp.func_native('')\n" + source
     scope[key].__annotations__ = {**dict.fromkeys(names, int), "return": array.dtype}
-    return wp.Function(
-        scope[key], key, "", module=module, native_snippet=snippet, source=source
-    )
+    return wp.Function(scope[key], key, "", module=module, native_snippet=snippet, source=source)
 
 
 @dataclass
@@ -159,6 +163,7 @@ class _Stage:
     parts: tuple
     reads: list = field(default_factory=list)
     writes: list = field(default_factory=list)
+    options: dict = None
 
     def __post_init__(self):
         self.warps = -(-self.size // WARP)
@@ -197,30 +202,18 @@ def _here(mine, other):
 
 
 class Fused:
-    """Record the launches this thread makes inside the context and run them as one."""
+    """Record the launches this thread makes inside the context and run them as few."""
 
-    def __init__(self, count, skip=(), constants=(), warps=1, replace=None, apart=()):
+    def __init__(self, count, skip=(), constants=(), warps=1, replace=None, apart=(), beside=None):
         self.count, self.skip, self.warps = count, frozenset(skip), warps
         self.constants, self.replace, self.apart = constants, replace or {}, frozenset(apart)
-        self._stages, self._kept, self._options = [], [], None
+        self.beside = beside
+        self._nodes, self._kept, self._plain = [], [], False
 
     def __enter__(self):
         _recording.acquire()
         self._saved = wp.launch, wp.launch_tiled, wp.copy, wp.capture_while, wp.capture_if
         self._memory = wp.array.zero_, wp.array.fill_
-        self._record()
-        return self
-
-    def __exit__(self, kind, *_):
-        try:
-            self._restore()
-            if kind is None and self._stages:
-                self._emit()
-        finally:
-            self._stages, self._kept = [], []
-            _recording.release()
-
-    def _record(self):
         mine = self._launch, self._launch_tiled, self._copy, self._while, self._if
         wp.launch, wp.launch_tiled, wp.copy, wp.capture_while, wp.capture_if = (
             _here(*pair) for pair in zip(mine, self._saved, strict=True)
@@ -228,45 +221,55 @@ class Fused:
         zero, fill = self._memory
         wp.array.zero_ = _here(lambda array: self._fill(array, None), zero)
         wp.array.fill_ = _here(lambda array, value: self._fill(array, value), fill)
+        return self
 
-    def _restore(self):
-        wp.launch, wp.launch_tiled, wp.copy, wp.capture_while, wp.capture_if = self._saved
-        wp.array.zero_, wp.array.fill_ = self._memory
+    def __exit__(self, kind, *_):
+        try:
+            wp.launch, wp.launch_tiled, wp.copy, wp.capture_while, wp.capture_if = self._saved
+            wp.array.zero_, wp.array.fill_ = self._memory
+            if kind is None:
+                self._play(self._nodes, self._aside(self._nodes))
+        finally:
+            self._nodes, self._kept = [], []
+            _recording.release()
+
+    def _own(self, name, run, reads=(), writes=()):
+        """Record something that keeps its own launch."""
+        self._nodes.append(_Stage(name, 1, "own", (run,), [*reads, *writes], list(writes)))
 
     def _launch(self, kernel, dim, inputs=(), outputs=(), block_dim=None, tiled=False, **_):
         name = kernel.func.__qualname__.split(".")[0]
         dim = tuple(dim) if hasattr(dim, "__len__") else (dim,)
-        if name in self.skip or 0 in dim:
+        if 0 in dim or (name in self.skip and not self._plain):
             return
         args = [*inputs, *outputs]
         same = dim[0] == self.count
-        other = self.replace.get(name, lambda _: None)(args) if same else None
+        change = self.replace.get(name) if same and not self._plain else None
+        other = change(args) if change else None
         if other == ():
             return
         block = block_dim or 256
         wide = tiled and not other and (block > WARP or len(dim) > 1)
-        if name in self.apart or not same or wide:
-            self._run()
-            self._saved[tiled](kernel, dim=dim, inputs=inputs, outputs=outputs, block_dim=block)
-            return
+        apart = self._plain or name in self.apart or not same or wide
         if other:
             (kernel, args), dim, tiled = other, (self.count,), True
         self._kept.append(args)
         if kernel.is_generic:
             kernel = kernel.add_overload(kernel.infer_argument_types(args))
-        merged = {**kernel.module.options, **kernel.options}
-        options = {k: merged[k] for k in _OPTIONS if merged.get(k) is not None}
-        if self._options not in (None, options):
-            self._run()
-        self._options = options
         written = _written(kernel, kernel.func)
-        size = WARP if tiled else _size(dim[1:])
-        stage = _Stage(name, size, "call", (kernel, dim[1:], args, tiled))
+        reads, writes = [], []
         for (label, _), value in zip(kernel.adj.arg_types.items(), args, strict=True):
             spans = [_span(array) for array in _arrays(value)]
-            (stage.writes if label in written else stage.reads).extend(spans)
-        stage.reads += stage.writes
-        self._stages.append(stage)
+            (writes if label in written else reads).extend(spans)
+        if apart:
+            run = partial(self._saved[tiled], kernel, dim=dim, inputs=args, block_dim=block)
+            self._own(name, run, reads, writes)
+            return
+        merged = {**kernel.module.options, **kernel.options}
+        options = {k: merged[k] for k in _OPTIONS if merged.get(k) is not None}
+        size = WARP if tiled else _size(dim[1:])
+        parts = kernel, dim[1:], args, tiled
+        self._nodes.append(_Stage(name, size, "call", parts, [*reads, *writes], writes, options))
 
     def _launch_tiled(self, kernel, dim, inputs=(), outputs=(), block_dim=None, **_):
         self._launch(kernel, dim, inputs, outputs, block_dim, tiled=True)
@@ -278,65 +281,139 @@ class Fused:
         return array.reshape((self.count, array.size // self.count))
 
     def _copy(self, dest, src, **_):
-        if src.size:
+        if src.size and self._plain:
+            self._own("copy", partial(self._saved[2], dest, src), [_span(src)], [_span(dest)])
+        elif src.size:
             a, b = self._flat(dest), self._flat(src)
-            self._stages.append(_Stage("copy", a.shape[1], "copy", (a, b), [_span(b)], [_span(a)]))
+            self._nodes.append(_Stage("copy", a.shape[1], "copy", (a, b), [_span(b)], [_span(a)]))
 
     def _fill(self, array, value):
-        if array.size and array.shape[0] != self.count:
-            stage = _Stage("fill", 1, "fill", (), [], [_span(array)])
-            if any(stage.after(other) for other in self._stages):
-                self._run()
-            self._memory[0](array) if value is None else self._memory[1](array, value)
+        if array.size and (self._plain or array.shape[0] != self.count):
+            memory = self._memory[value is not None]
+            run = partial(memory, array, *(() if value is None else (value,)))
+            self._own("fill", run, (), [_span(array)])
         elif array.size:
             flat = self._flat(array)
-            self._stages.append(
+            self._nodes.append(
                 _Stage("fill", flat.shape[1], "fill", (flat, value), [], [_span(flat)])
             )
         return array
 
-    def _if(self, condition, **branches):
-        """Leave a condition and what depends on it as they are."""
-        self._run()
-        self._restore()
+    def _body(self, body, plain, **arguments):
+        """Record what a body launches without running it."""
+        outer = self._nodes, self._plain
+        self._nodes, self._plain = [], self._plain or plain
         try:
-            wp.capture_if(condition, **branches)
+            body(**arguments)
+            return self._nodes
         finally:
-            self._record()
+            self._nodes, self._plain = outer
+
+    def _inside(self, name, call, condition, bodies):
+        """Record a condition and its bodies as one."""
+        nodes = [node for body in bodies.values() for node in body]
+        reads = [_span(condition), *(span for node in nodes for span in node.reads)]
+        writes = [span for node in nodes for span in node.writes]
+        play = {key: partial(self._play, body) for key, body in bodies.items()}
+        self._own(name, partial(call, condition, **play), reads, writes)
+
+    def _if(self, condition, on_true=None, on_false=None, **arguments):
+        """Leave a condition and what depends on it as they are."""
+        branches = {"on_true": on_true, "on_false": on_false}
+        bodies = {k: self._body(v, True, **arguments) for k, v in branches.items() if v}
+        self._inside("branch", self._saved[4], condition, bodies)
 
     def _while(self, condition, while_body, **arguments):
         """Run the first pass with the rest, then leave the number of further ones to the card.
 
         The engine starts every solve with all sites unsolved, so the first pass always runs.
         """
-        while_body(**arguments)
-        self._run()
-        self._restore()
-        try:
-            wp.capture_while(condition, partial(self._within, while_body), **arguments)
-        finally:
-            self._record()
+        if not self._plain:
+            while_body(**arguments)
+        body = self._body(while_body, False, **arguments)
+        self._inside("loop", self._saved[3], condition, {"while_body": body})
 
-    def _within(self, body, **arguments):
-        """Join the launches of a body that runs inside a condition."""
-        shared = self.count, self.skip, self.constants, self.warps, self.replace, self.apart
-        with Fused(*shared):
-            body(**arguments)
+    def _aside(self, nodes):
+        """The stages that neither feed the launches kept apart nor wait for them."""
+        if self.beside is None:
+            return []
+        own = [node.kind == "own" for node in nodes]
+        feeds = [
+            a and node.name not in ("fill", "loop") for a, node in zip(own, nodes, strict=True)
+        ]
+        waits = list(feeds)
+        for k, node in enumerate(nodes):
+            waits[k] |= any(waits[j] and node.after(nodes[j]) for j in range(k))
+        for k in reversed(range(len(nodes))):
+            later = range(k + 1, len(nodes))
+            feeds[k] |= any(feeds[j] and nodes[j].after(nodes[k]) for j in later)
+        chosen = [not (a or b or c) for a, b, c in zip(feeds, waits, own, strict=True)]
+        return [node for node, aside in zip(nodes, chosen, strict=True) if aside]
 
-    def _run(self):
-        """Launch what is recorded so far as one kernel."""
-        if not self._stages:
-            return
-        self._restore()
-        try:
-            self._emit()
-        finally:
-            self._record()
-        self._stages, self._options = [], None
+    def _play(self, nodes, aside=()):
+        """Launch what is recorded in order, joined where it can be, with some on the side."""
+        side = {id(node) for node in aside}
+        late, early = set(side), []
+        for k, node in enumerate(nodes):
+            if id(node) not in side and any(
+                id(other) in late and node.after(other) for other in nodes[:k]
+            ):
+                late.add(id(node))
+        for k, node in enumerate(nodes):
+            if id(node) in side:
+                early += [o for o in nodes[:k] if id(o) not in side and node.after(o)]
+        early = {id(node) for node in early}
+        if early & late:
+            return self._play(nodes)
+        main, pending = wp.get_stream(), []
+        held, apart = list(aside), bool(aside)
 
-    def _groups(self):
+        def emit(stages):
+            self._emit(stages)
+            early.difference_update(id(stage) for stage in stages)
+
+        def branch():
+            if held and not early:
+                self.beside.wait_event(main.record_event())
+                self._emit(held, self.beside)
+                held.clear()
+
+        def meet():
+            nonlocal apart
+            branch()
+            if apart:
+                main.wait_event(self.beside.record_event())
+            apart = False
+
+        def run():
+            stages = list(pending)
+            pending.clear()
+            if apart and any(id(stage) in late for stage in stages):
+                if early:
+                    emit([stage for stage in stages if id(stage) not in late])
+                    stages = [stage for stage in stages if id(stage) in late]
+                meet()
+            emit(stages)
+            branch()
+
+        for node in nodes:
+            if id(node) in side:
+                continue
+            if node.kind != "own":
+                pending.append(node)
+                continue
+            if node.name != "fill" or any(node.after(other) for other in pending):
+                run()
+            if apart and id(node) in late:
+                meet()
+            node.parts[0]()
+            early.discard(id(node))
+        run()
+        meet()
+
+    def _groups(self, stages):
         """Split the stages into groups with no order inside, each within the warps of a block."""
-        left = list(self._stages)
+        left = list(stages)
         while left:
             group, later, free = [], [], self.warps
             for stage in left:
@@ -350,7 +427,20 @@ class Fused:
             yield group
             left = later
 
-    def _emit(self):
+    def _emit(self, stages, stream=None):
+        """Launch stages that no launch of its own parts as one kernel for each set of options."""
+        batch, options = [], None
+        for stage in stages:
+            if stage.options is not None:
+                if options not in (None, stage.options):
+                    self._join(batch, options, stream)
+                    batch = []
+                options = stage.options
+            batch.append(stage)
+        if batch:
+            self._join(batch, options, stream)
+
+    def _join(self, stages, options, stream):
         module = wp.Module("fused", None)
         names, values, kinds, functions, tables = {}, [], [], {}, {}
         lines = ["w, lane = wp.tid()"]
@@ -425,7 +515,7 @@ class Fused:
             low, high = first * WARP, (first + warps) * WARP
             return [f"if lane >= {low} and lane < {high}:", *("    " + line for line in inside)]
 
-        for group in self._groups():
+        for group in self._groups(stages):
             for stage, first, warps in group:
                 if stage.kind == "call":
                     kernel, dim, args, tiled = stage.parts
@@ -460,7 +550,7 @@ class Fused:
         scope = {"wp": wp, "_wait": _wait, **{f.key: f for f, _, _ in functions.values()}}
         exec(source, scope)
         scope["fused"].__annotations__ = dict(zip(names.values(), kinds, strict=True))
-        module.options.update(self._options or {}, enable_backward=False, max_unroll=1)
+        module.options.update(options or {}, enable_backward=False, max_unroll=1)
         kernel = wp.Kernel(
             scope["fused"],
             key="fused",
@@ -468,7 +558,9 @@ class Fused:
             source=source,
             options={"enable_backward": False, "grid_stride": False},
         )
-        wp.launch_tiled(kernel, dim=self.count, inputs=values, block_dim=self.warps * WARP)
+        wp.launch_tiled(
+            kernel, dim=self.count, inputs=values, block_dim=self.warps * WARP, stream=stream
+        )
 
 
 def _size(dim):
