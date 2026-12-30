@@ -1,6 +1,7 @@
 """Open the V2 world, inspect the excavator or run a physics check."""
 
 import argparse
+import json
 
 from hma.world.material import SOILS
 
@@ -44,7 +45,19 @@ def main() -> None:
     parser.add_argument(
         "--material", choices=SOILS, help="uniform soil for a new dig (default sand)"
     )
+    frames = parser.add_argument_group("recorded dig inspection")
+    frames.add_argument("--lane", type=int, help="trial machine, starting at zero")
+    frames.add_argument("--tick", type=int, help="start paused at this 32 Hz tick (default 0)")
+    frames.add_argument("--until", type=int, help="last tick to show, inclusive")
+    frames.add_argument(
+        "--json",
+        action="store_true",
+        help="print the starting sample or one per tick through --until, without a window",
+    )
     args = parser.parse_args()
+    if args.json or any(n is not None for n in (args.tick, args.until, args.lane)):
+        if args.scene != "dig" or not args.replay:
+            parser.error("Frame inspection requires --scene dig --replay FILE")
     cycle = args.scene in ("cycle", "hydraulic")
     if args.material and (args.scene != "dig" or args.replay):
         parser.error("--material requires a new dig")
@@ -60,13 +73,24 @@ def main() -> None:
         parser.error("--side-reach requires --scene support")
 
     from hma.world.physics import World
-    from hma.world.viewer import run
 
     try:
-        if args.scene == "dig":
+        if args.scene == "dig" and args.replay:
+            from hma.world.playback import Playback
+
+            tick = args.tick or 0
+            until = tick if args.json and args.until is None else args.until
+            world = Playback(args.replay, lane=args.lane or 0, tick=tick, until=until)
+            if args.json:
+                while True:
+                    print(json.dumps(world.sample(), allow_nan=False))
+                    if world.finished:
+                        return
+                    world.step()
+        elif args.scene == "dig":
             from hma.world.dig import Dig
 
-            world = Dig(device=args.device or "cuda:0", replay=args.replay, material=args.material)
+            world = Dig(device=args.device or "cuda:0", material=args.material)
         elif cycle:
             from hma.world.cycle import Cycle
 
@@ -88,6 +112,8 @@ def main() -> None:
         if args.record:
             world.record(args.record)
             return
+        from hma.world.viewer import run
+
         run(world)
     except (RuntimeError, ValueError, OSError, KeyError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
