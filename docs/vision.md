@@ -93,7 +93,7 @@ def ground():
     return view["height"], view["state"] == CURRENT, onboard.now_s - view["seen_s"]
 ```
 
-Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old height for reference, so check the state before using it. Nothing is mapped until the gyro and accelerometer have held still for half a second. Hold the arm still until `onboard.start_s` is set, or the map levels itself on a moving machine. Heights are relative to the machine at that moment, about 24 mm below the site datum after it settles. No sensor reports that offset, so a driver needs a surveyed start to compare the map with its assignment. Rebuilding took about 30 ms per packet on a desktop CPU and reading `terrain()` about as long again. A control tick is 31 ms.
+Arrays are indexed `[ix, iy]` over ±10 m. A disturbed column keeps its old height for reference, so check the state before using it. Nothing is mapped until the gyro and accelerometer have held still for half a second. Hold the arm still until `onboard.start_s` is set, or the map levels itself on a moving machine. Heights are relative to the machine at that moment, about 24 mm below the site datum after it settles. No sensor reports that offset, so a driver needs a surveyed start to compare the map with its assignment. On one desktop CPU core a packet with a new image takes about 2 ms and reading `terrain()` about as long again. A control tick is 31 ms. The loops in `mapping.py` are compiled the first time they run on a machine, which takes about ten seconds once.
 
 ## Why a small map
 
