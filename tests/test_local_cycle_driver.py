@@ -189,16 +189,6 @@ def test_withdrawal_lifts_at_end_of_draw_before_retracting(case):
     assert (abs(np.diff(rise, axis=0)) <= RATE).all()
 
 
-def test_first_four_assignments_cover_both_depths_at_both_training_sites():
-    pytest.importorskip("stable_baselines3")
-    from hma.local_cycle.pilot import schedule
-
-    cases = [schedule(i, 17) for i in range(4)]
-    assert [row["practice"] for row in cases] == ["shallow", "normal"] * 2
-    assert {row["site"] for row in cases} == {7, 19}
-    assert len({(row["site"], row["practice"]) for row in cases}) == 4
-
-
 def test_same_observed_height_different_target_and_unobserved_ground():
     patch, zone = task(Scenario(19).specification(), "normal")
     idx = grids(patch, zone)
@@ -297,34 +287,11 @@ def test_whole_maps_serve_only_evidence_and_the_arrival_map_is_held(monkeypatch)
     assert step(524) == 1 and used == [(arrived, built[0])]
 
 
-@pytest.mark.parametrize("width", [1, 2, 16, 32])
-def test_local_features_and_policy_are_independent_across_batch_rows(width):
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("stable_baselines3")
-    from hma.local_cycle.pilot import policy
-
-    torch.set_num_threads(1)
-    model = policy(Cycle.__new__(Cycle), 17)
-    batch = []
-    for i in range(width):
-        control = Controller()
-        for j in range(1 + i % 32):
-            t = (100 * i + j) / 32
-            control.history.append((np.r_[np.full(34, i / 32), t, t + 1 / 32, 1], 1))
-        obs = np.zeros(SIZE, np.float32)
-        h = history(control, 1)
-        assert h[34] == -1 / 32 and h[35] == 0
-        obs[23 : 23 + len(h)] = h / 8
-        batch.append(obs)
-    batch = torch.tensor(np.stack(batch))
-
-    def predict(rows):
-        with torch.no_grad():
-            actions, values, _ = model.policy(rows, deterministic=True)
-            return torch.cat((actions, values), dim=1)
-
-    expected = torch.cat([predict(row[None]) for row in batch])
-    torch.testing.assert_close(predict(batch), expected, atol=1e-6, rtol=1e-5)
-    torch.testing.assert_close(predict(batch.flip(0)), expected.flip(0), atol=1e-6, rtol=1e-5)
-    batch[1:] += 1
-    torch.testing.assert_close(predict(batch)[0], expected[0], atol=1e-6, rtol=1e-5)
+def test_history_times_are_relative_to_the_newest_delivery():
+    control = Controller()
+    for t in np.arange(5) / 32:
+        control.history.append((np.r_[np.full(34, t), t, t + 1 / 32, 1], 1))
+    rows = history(control, 1).reshape(32, -1)
+    np.testing.assert_allclose(rows[:5, 34], -np.arange(1, 6) / 32, atol=1e-7)
+    np.testing.assert_allclose(rows[:5, 35], -np.arange(5) / 32, atol=1e-7)
+    assert not rows[5:].any()

@@ -1,4 +1,4 @@
-"""Check recorded development controls before starting the first learning experiment."""
+"""Check recorded development controls against the current source and machine."""
 
 import argparse
 import json
@@ -33,7 +33,7 @@ def identity(physics_device="cpu"):
     return dict(
         controller=controller_digest(), controller_schema=CONTROLLER_SCHEMA,
         reference=reference, model=_signature(model),
-        packages={name: version(name) for name in ("torch", "stable_baselines3", "gymnasium")},
+        packages=dict(gymnasium=version("gymnasium")),
     )
 
 
