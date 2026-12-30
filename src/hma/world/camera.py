@@ -3,6 +3,8 @@ Mount, optics and sensor errors are assumed.
 """
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 
 import mujoco as mj
 import numpy as np
@@ -166,6 +168,7 @@ class Views:
 
     def __init__(self, world, *, colour=True, depth=False):
         self.colour = self.depth = None
+        self.helper = ThreadPoolExecutor(1)
         try:
             self.colour = _CabView(world) if colour else None
             self.depth = _DepthView(world) if depth else None
@@ -174,6 +177,7 @@ class Views:
             raise
 
     def close(self):
+        self.helper.shutdown()
         for view in (self.colour, self.depth):
             if view is not None:
                 view.close()
@@ -197,12 +201,12 @@ class Camera:
             Views(world, colour=colour, depth=depth_rng is not None) if views is None else None
         )
         shown = views or self._owned
-        self._view, self._range = shown.colour, shown.depth
+        self._view, self._range, self._helper = shown.colour, shown.depth, shown.helper
         self._rng = rng
         self._ideal = ideal
         self._frames = deque(maxlen=1 if ideal else 2)
         self._tick = 0
-        self._depth = self._begun = None
+        self._depth = self._pending = None
         if depth_rng is not None:
             self._depth = DepthSensor(depth_rng, intrinsics(), mount(), ideal=ideal)
 
@@ -210,50 +214,51 @@ class Camera:
     def exposing(self):
         return self._ideal or self._tick % 2 == 0
 
-    def expose(self):
-        """Start the exposure that the next observation finishes.
-
-        The world can then take another pose, for the next camera, while this one is drawn.
-        """
-        if self._closed:
-            raise RuntimeError("Camera is closed")
-        if self._begun is not None or not self.exposing:
-            raise RuntimeError("Observe before the next exposure")
-        drawn = None if self._depth is None else self._range.start()
-        rgb = None if self._view is None else self._view.frame()
-        if self._depth is not None:
-            self._depth.draw((HEIGHT, WIDTH))
-        self._begun = rgb, drawn
-
     def observe(self, tick):
-        """Return the last delivered exposure, holding the reset image during startup."""
+        """Return the last delivered exposure, holding the reset image during startup.
+
+        The depth of an exposure is finished when it is due, or when the next one starts. Until
+        then the card draws it and a helper takes its random numbers while the world moves on.
+        """
         if self._closed:
             raise RuntimeError("Camera is closed")
         if type(tick) is not int or tick != self._tick:
             raise ValueError(f"Expected camera tick {self._tick}")
         if self.exposing:
-            if self._begun is None:
-                self.expose()
-            (rgb, drawn), self._begun = self._begun, None
+            self._develop()
             frame = {"camera_time_s": tick / FPS}
-            if rgb is not None:
+            if self._view is not None:
+                rgb = self._view.frame()
                 if not self._ideal:
                     noise = self._rng.normal(0, 2, rgb.shape)
                     rgb = np.clip(np.rint(rgb + noise), 0, 255).astype(np.uint8)
                 frame["rgb"] = rgb
             if self._depth is not None:
-                frame.update(self._depth.expose(self._range.finish(drawn), tick / FPS))
+                drawn = self._range.start()
+                numbers = self._helper.submit(self._depth.draw, (HEIGHT, WIDTH))
+                self._pending = frame, drawn, numbers
             self._frames.append(frame)
+            if self._frames[0] is frame:
+                self._develop()
         self._tick += 1
         return {
             key: value.copy() if isinstance(value, np.ndarray) else value
             for key, value in self._frames[0].items()
         }
 
+    def _develop(self):
+        if self._pending is not None:
+            (frame, drawn, numbers), self._pending = self._pending, None
+            image = self._range.finish(drawn)
+            numbers.result()
+            frame.update(self._depth.expose(image, frame["camera_time_s"]))
+
     def close(self):
         if self._closed:
             return
         self._closed = True
+        with suppress(Exception):
+            self._develop()
         if self._owned is not None:
             self._owned.close()
         self._frames.clear()

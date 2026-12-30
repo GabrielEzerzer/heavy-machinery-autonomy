@@ -218,22 +218,15 @@ class Worlds:
         t, r = self.terrain, self._batch.report
         if any(self._worlds[i]._camera.exposing for i in live):
             soil = [a.numpy() for a in (t.height, t.tool.inventory, t.tool.particles)]
-        for i in live:
-            world = self._worlds[i]
-            if world._camera.exposing:
-                try:
-                    pose(self._stage, r["q"][i], r["v"][i], *(a[i] for a in soil))
-                    world._camera.expose()
-                except ValueError as error:
-                    faults[i] = world.fail(error)
         images = {}
         for i in live:
             world = self._worlds[i]
-            if i not in faults:
-                try:
-                    images[i] = world._camera.observe(world.tick)
-                except ValueError as error:
-                    faults[i] = world.fail(error)
+            try:
+                if world._camera.exposing:
+                    pose(self._stage, r["q"][i], r["v"][i], *(a[i] for a in soil))
+                images[i] = world._camera.observe(world.tick)
+            except ValueError as error:
+                faults[i] = world.fail(error)
         return images
 
     def _sample(self, live, faults):
