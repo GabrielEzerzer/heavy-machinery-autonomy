@@ -3,6 +3,8 @@ Mount, optics and sensor errors are assumed.
 """
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 
 import mujoco as mj
 import numpy as np
@@ -10,8 +12,9 @@ import numpy as np
 from hma.world.articulation import sync
 from hma.world.depth import DepthSensor
 from hma.world.dig import FPS
+from hma.world.raster import Raster, metres
 from hma.world.surface import _GROUND, update_surface
-from hma.world.viewer import _material, _scene
+from hma.world.viewer import _heap, _material, _projected_radius, _scene
 
 WIDTH, HEIGHT = 320, 180
 FOV_Y_DEG = 60.0
@@ -31,16 +34,20 @@ def pose(world, q, v, height, inventory, particles):
     world.particles = particles[particles[:, 3] > 0]
 
 
-def _update_scene(world, scene):
+def _aim(world, eye):
     upper = world.data.body("upper")
     rotation = upper.xmat.reshape(3, 3)
+    eye.pos[:] = upper.xpos + rotation @ MOUNT_M
+    eye.forward[:] = rotation @ _FORWARD
+    eye.up[:] = rotation @ _UP
+    eye.frustum_near, eye.frustum_far = 0.03, 100
+    eye.frustum_top = eye.frustum_near * np.tan(np.radians(FOV_Y_DEG / 2))
+    eye.frustum_bottom = -eye.frustum_top
+
+
+def _machine(world, scene):
     for eye in scene.camera:
-        eye.pos[:] = upper.xpos + rotation @ MOUNT_M
-        eye.forward[:] = rotation @ _FORWARD
-        eye.up[:] = rotation @ _UP
-        eye.frustum_near, eye.frustum_far = 0.03, 100
-        eye.frustum_top = eye.frustum_near * np.tan(np.radians(FOV_Y_DEG / 2))
-        eye.frustum_bottom = -eye.frustum_top
+        _aim(world, eye)
     camera = mj.MjvCamera()
     camera.type = mj.mjtCamera.mjCAMERA_USER
     options = mj.MjvOption()
@@ -48,6 +55,10 @@ def _update_scene(world, scene):
     mj.mjv_updateScene(
         world.model, world.data, options, None, camera, mj.mjtCatBit.mjCAT_ALL, scene
     )
+
+
+def _update_scene(world, scene):
+    _machine(world, scene)
     for geom in scene.geoms[: scene.ngeom]:
         if geom.objtype == mj.mjtObj.mjOBJ_GEOM and world.model.geom_bodyid[geom.objid] == 0:
             geom.castshadow = 0
@@ -110,25 +121,47 @@ class _CabView:
         self.gl.free()
 
 
-class _DepthView(_CabView):
-    """A separate buffer with one central sample per pixel.
-
-    The colour buffer averages several samples and its resolved depth comes from one off centre.
-    Sharing its OpenGL state would change the colour image.
-    """
+class _DepthView:
+    """Depth at pixel centres, drawn apart from the colour image, which it must not change."""
 
     def __init__(self, world):
-        super().__init__(world, samples=0)
-        self.context.readDepthMap = mj.mjtDepthMap.mjDEPTH_ZEROFAR
-        self.scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 0
+        self.world, self.eye, self.free = world, mj.MjvGLCamera(), []
+        scene = _scene(world)
+        _machine(world, scene)
+        self.gl = mj.GLContext(WIDTH, HEIGHT)
+        try:
+            with self.gl.as_current():
+                self.raster = Raster(world.model, scene, WIDTH, HEIGHT)
+        except Exception:
+            self.close()
+            raise
+
+    def start(self):
+        """Send the current state to be drawn and return at once, with what finish needs."""
+        world, packets = self.world, self.world.particles
+        slot = self.free[-1] if self.free else len(self.raster.slots)
+        _aim(world, self.eye)
+        eye = mj.mjv_averageCamera(self.eye, self.eye)
+        radius = _projected_radius(packets[:, 3:], world.soil.density)
+        grains = np.concatenate([packets[:, :3], radius], 1)
+        with self.gl.as_current():
+            self.raster.draw(slot, eye, world.model, world.data, grains, _heap(world))
+        self.free = self.free[:-1]
+        return slot
+
+    def finish(self, slot):
+        """Metres along the optical axis at pixel centres of the exposure that was started."""
+        with self.gl.as_current():
+            depth = self.raster.read(slot)
+        self.free.append(slot)
+        return metres(depth, float(self.eye.frustum_near), float(self.eye.frustum_far))
 
     def range(self):
-        """Metres along the optical axis at pixel centres."""
-        buffer = np.empty((HEIGHT, WIDTH), np.float32)
-        self._render(None, buffer)
-        eye = self.scene.camera[0]
-        near, far = float(eye.frustum_near), float(eye.frustum_far)
-        return near * far / (near + buffer[::-1].astype(float) * (far - near))
+        return self.finish(self.start())
+
+    def close(self):
+        self.raster = None
+        self.gl.free()
 
 
 class Views:
@@ -136,6 +169,7 @@ class Views:
 
     def __init__(self, world, *, colour=True, depth=False):
         self.colour = self.depth = None
+        self.helper = ThreadPoolExecutor(1)
         try:
             self.colour = _CabView(world) if colour else None
             self.depth = _DepthView(world) if depth else None
@@ -144,6 +178,7 @@ class Views:
             raise
 
     def close(self):
+        self.helper.shutdown()
         for view in (self.colour, self.depth):
             if view is not None:
                 view.close()
@@ -167,12 +202,12 @@ class Camera:
             Views(world, colour=colour, depth=depth_rng is not None) if views is None else None
         )
         shown = views or self._owned
-        self._view, self._range = shown.colour, shown.depth
+        self._view, self._range, self._helper = shown.colour, shown.depth, shown.helper
         self._rng = rng
         self._ideal = ideal
         self._frames = deque(maxlen=1 if ideal else 2)
         self._tick = 0
-        self._depth = None
+        self._depth = self._pending = None
         if depth_rng is not None:
             self._depth = DepthSensor(depth_rng, intrinsics(), mount(), ideal=ideal)
 
@@ -181,12 +216,17 @@ class Camera:
         return self._ideal or self._tick % 2 == 0
 
     def observe(self, tick):
-        """Return the last delivered exposure, holding the reset image during startup."""
+        """Return the last delivered exposure, holding the reset image during startup.
+
+        The depth of an exposure is finished when it is due, or when the next one starts. Until
+        then the card draws it and a helper takes its random numbers while the world moves on.
+        """
         if self._closed:
             raise RuntimeError("Camera is closed")
         if type(tick) is not int or tick != self._tick:
             raise ValueError(f"Expected camera tick {self._tick}")
         if self.exposing:
+            self._develop()
             frame = {"camera_time_s": tick / FPS}
             if self._view is not None:
                 rgb = self._view.frame()
@@ -195,18 +235,31 @@ class Camera:
                     rgb = np.clip(np.rint(rgb + noise), 0, 255).astype(np.uint8)
                 frame["rgb"] = rgb
             if self._depth is not None:
-                frame.update(self._depth.expose(self._range.range(), tick / FPS))
+                drawn = self._range.start()
+                numbers = self._helper.submit(self._depth.draw, (HEIGHT, WIDTH))
+                self._pending = frame, drawn, numbers
             self._frames.append(frame)
+            if self._frames[0] is frame:
+                self._develop()
         self._tick += 1
         return {
             key: value.copy() if isinstance(value, np.ndarray) else value
             for key, value in self._frames[0].items()
         }
 
+    def _develop(self):
+        if self._pending is not None:
+            (frame, drawn, numbers), self._pending = self._pending, None
+            numbers.result()
+            image = self._range.finish(drawn)
+            frame.update(self._depth.expose(image, frame["camera_time_s"]))
+
     def close(self):
         if self._closed:
             return
         self._closed = True
+        with suppress(Exception):
+            self._develop()
         if self._owned is not None:
             self._owned.close()
         self._frames.clear()

@@ -231,6 +231,18 @@ def _projected_radius(mass, density):
     return np.sqrt(mass / (density * 0.06 * np.pi))
 
 
+def _heap(world):
+    """Half axes, centre and rotation of the carried soil, if there is any."""
+    carried = float(world.inventory[1])
+    if carried <= 0:
+        return None
+    size = min(1.15, np.cbrt(carried / world.soil.density / _HEAP)) * _MOUND
+    bucket = world.data.body("bucket")
+    rotation = bucket.xmat.reshape(3, 3)
+    centre = bucket.xpos + rotation @ (_MOUND_BACK + size[0], 0, _MOUND_HEIGHT)
+    return size, centre, rotation.ravel()
+
+
 def _material(world, scene):
     if world.particles.size:
         identity = np.eye(3).ravel()
@@ -249,21 +261,12 @@ def _material(world, scene):
             grain.category, grain.castshadow = mj.mjtCatBit.mjCAT_DECOR, 0
             grain.specular, grain.shininess = 0.0, 0.0
             scene.ngeom += 1
-    carried = float(world.inventory[1])
-    if carried <= 0 or scene.ngeom >= scene.maxgeom:
+    heap = _heap(world)
+    if heap is None or scene.ngeom >= scene.maxgeom:
         return
-    size = min(1.15, np.cbrt(carried / world.soil.density / _HEAP)) * _MOUND
-    bucket = world.data.body("bucket")
-    rotation = bucket.xmat.reshape(3, 3)
     load = scene.geoms[scene.ngeom]
-    mj.mjv_initGeom(
-        load,
-        mj.mjtGeom.mjGEOM_ELLIPSOID,
-        size,
-        bucket.xpos + rotation @ (_MOUND_BACK + size[0], 0, _MOUND_HEIGHT),
-        rotation.ravel(),
-        np.array(_LOAD_RGBA, np.float32),
-    )
+    colour = np.array(_LOAD_RGBA, np.float32)
+    mj.mjv_initGeom(load, mj.mjtGeom.mjGEOM_ELLIPSOID, *heap, colour)
     load.category, load.specular, load.shininess = mj.mjtCatBit.mjCAT_DECOR, 0.05, 0.1
     scene.ngeom += 1
 
