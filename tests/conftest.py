@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-TRAIN_EXTRA = all(importlib.util.find_spec(name) for name in ("gymnasium", "stable_baselines3"))
+TRAIN_EXTRA = importlib.util.find_spec("gymnasium") is not None
 SKIPS = {
     "train_extra": (TRAIN_EXTRA, 'needs the training extra: pip install -e ".[train]"'),
     "cuda": (os.environ.get("HMA_TEST_CUDA") == "1", "set HMA_TEST_CUDA=1"),

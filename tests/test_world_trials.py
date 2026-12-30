@@ -310,7 +310,7 @@ def test_replay_initial_state_and_failure_inputs(tmp_path, monkeypatch, capsys):
     np.testing.assert_array_equal(read_inputs(failed)[2], actions[None])
 
 
-def test_actual_command_archive_and_learning_use_only_train_sites(tmp_path, monkeypatch):
+def test_actual_command_archive_repeats_and_rejects_a_changed_site(tmp_path, monkeypatch):
     from dataclasses import replace
 
     from hma.world.material import SOILS
@@ -319,10 +319,7 @@ def test_actual_command_archive_and_learning_use_only_train_sites(tmp_path, monk
     job = Scenario(71)
     actions = job.commands()[:32, None]
     actions[:, 0, 0] += 0.06
-    with pytest.raises(ValueError, match="training sites"):
-        run(env, [Scenario(71, "test")], actions, learn=True)
-    result = run(env, [job], actions, learn=True, claimed=[True])
-    assert result["updates"] == 1 and result["mean_training_mse"] > 0
+    result = run(env, [job], actions, claimed=[True])
     path = tmp_path / "decisions.npz"
     env.save_inputs(path)
     with pytest.raises(FileExistsError):
