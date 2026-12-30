@@ -16,9 +16,6 @@ from hma.world.shell import _start
 wp.set_module_options({"enable_backward": False})
 
 CLEARANCE = 0.01
-_GROUP = 8
-_Columns = wp.types.vector(length=_GROUP, dtype=float)
-_Corners = wp.types.matrix(shape=(_GROUP, 3), dtype=float)
 _LIP = np.array([[0.0, 0.0, 0.0], [-0.134, 0.0, -0.124]]) + np.array(_TIP)
 
 
@@ -45,42 +42,23 @@ def _highest(
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
     pose: wp.array2d(dtype=wp.transform),
-    corners: wp.array(dtype=wp.vec3),
     dx: float,
     side: int,
     ground: wp.array(dtype=float),
-    lowest: wp.array(dtype=float),
 ):
-    """Share the columns and the corners of a site between lanes that read eight of them at once."""
     w, u = wp.tid()
     n = height.shape[1]
-    bucket = pose[w, 1]
-    count = corners.shape[0]
-    low = wp.float32(wp.inf)
-    for first in range(u, count, _GROUP * side):
-        group = _Corners()
-        for j in range(_GROUP):
-            group[j] = corners[wp.min(first + j * side, count - 1)]
-        for j in range(_GROUP):
-            low = wp.min(low, wp.transform_point(bucket, group[j])[2])
-    if low < wp.inf:
-        wp.atomic_min(lowest, w, low)
-    start = _start(bucket, dx, n, side)
+    start = _start(pose[w, 1], dx, n, side)
     i = start[0] + u
     if i < 0 or i >= n:
         return
     top = wp.float32(-2.0)
-    last = wp.min(n, start[1] + side)
-    for first in range(wp.max(0, start[1]), last, _GROUP):
-        heights, packed = _Columns(), _Columns()
-        for k in range(_GROUP):
-            j = wp.min(first + k, last - 1)
-            heights[k] = height[w, i, j]
-            packed[k] = compaction[w, i, j]
-        for k in range(_GROUP):
-            h, c = heights[k], packed[k]
-            sound = wp.isfinite(h) and wp.isfinite(c) and c >= 0.0
-            top = wp.max(top, wp.where(sound, h, wp.inf))
+    for j in range(wp.max(0, start[1]), wp.min(n, start[1] + side)):
+        h = height[w, i, j]
+        c = compaction[w, i, j]
+        if not (wp.isfinite(h) and wp.isfinite(c) and c >= 0.0):
+            h = wp.inf
+        top = wp.max(top, h)
     if top > ground[w]:
         wp.atomic_max(ground, w, top)
 
@@ -90,7 +68,7 @@ def _judge(
     clearance: float,
     pose: wp.array2d(dtype=wp.transform),
     velocity: wp.array2d(dtype=wp.spatial_vector),
-    corner: wp.array(dtype=float),
+    corners: wp.array(dtype=wp.vec3),
     ground: wp.array(dtype=float),
     uneven: wp.array(dtype=float),
     placed: wp.array(dtype=wp.transform),
@@ -112,7 +90,9 @@ def _judge(
     settled = prior.work == 0.0 and wp.length_sq(prior.direction) == 0.0
     settled = settled and stored[w] == 0 and ceiling[w] == 0
     settled = settled and state.live[w] == 0 and state.error[w] == 0
-    lowest = corner[w]
+    lowest = wp.float32(wp.inf)
+    for k in range(corners.shape[0]):
+        lowest = wp.min(lowest, wp.transform_point(bucket, corners[k])[2])
     near = wp.bool(True)
     if wp.length_sq(wp.transform_get_rotation(before)) > 0.0:
         span = wp.transform_vector(bucket, wp.vec3(0.0, 1.0, 0.0))
@@ -139,14 +119,12 @@ class Idle:
         self.busy = wp.ones(t.count, dtype=int, device=device)
         self.any = wp.ones(1, dtype=int, device=device)
         self.ground = wp.empty(t.count, dtype=float, device=device)
-        self.lowest = wp.empty(t.count, dtype=float, device=device)
         self.clearance = CLEARANCE
         corners = wp.array(outline(t.shell.steel.points.numpy()), dtype=wp.vec3, device=device)
         side = bed.flow.shape[1]
         self._shape = t.count, side
-        self._soil = [t.height, t.compaction, t.pose, corners, t.dx, side, self.ground]
-        self._soil += [self.lowest]
-        self._machine = [t.pose, t.velocity, self.lowest, self.ground, tool.uneven, tool._previous]
+        self._soil = [t.height, t.compaction, t.pose, t.dx, side, self.ground]
+        self._machine = [t.pose, t.velocity, corners, self.ground, tool.uneven, tool._previous]
         self._machine += [tool._advance, tool.inventory, tool._flight, bed.has_stored]
         self._machine += [t.slopes._dirty_ceiling, t.dx, self.busy, self.any, t.resistance]
 
@@ -154,7 +132,6 @@ class Idle:
         """Mark the busy sites for this step from the soil and poses it starts with."""
         device = self.busy.device
         self.ground.fill_(-2.0)
-        self.lowest.fill_(wp.inf)
         self.any.zero_()
         wp.launch(_highest, self._shape, self._soil, device=device)
         wp.launch(_judge, len(self.busy), [self.clearance, *self._machine], device=device)
