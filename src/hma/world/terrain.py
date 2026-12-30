@@ -120,14 +120,25 @@ def _bounds(
         ):
             invalid[w] = True
             return
-    for j in range(9):
-        belly = wp.transform_point(
-            base, wp.vec3(float(j % 3 - 1) * 0.75, float(j // 3 - 1) * 0.55, 0.42)
-        )
-        i = wp.clamp(int((belly[0] + 10.0) / dx), 0, height.shape[1] - 1)
-        j = wp.clamp(int((belly[1] + 10.0) / dx), 0, height.shape[2] - 1)
-        if height[w, i, j] > belly[2]:
-            invalid[w] = True
+
+
+@wp.kernel
+def _belly(
+    pose: wp.array2d[wp.transform],
+    height: wp.array3d[float],
+    dx: float,
+    step: wp.vec2,
+    middle: wp.vec2i,
+    invalid: wp.array[wp.bool],
+):
+    """Look between the tracks closely enough to find soil in every column under the belly."""
+    w, i, j = wp.tid()
+    x, y = float(i - middle[0]) * step[0], float(j - middle[1]) * step[1]
+    belly = wp.transform_point(pose[w, 0], wp.vec3(x, y, 0.42))
+    row = wp.clamp(int((belly[0] + 10.0) / dx), 0, height.shape[1] - 1)
+    column = wp.clamp(int((belly[1] + 10.0) / dx), 0, height.shape[2] - 1)
+    if height[w, row, column] > belly[2]:
+        invalid[w] = True
 
 
 @wp.kernel
@@ -157,6 +168,14 @@ def _clear(
 
 
 SOIL = "height", "compaction", "inventory", "airborne"
+
+
+def _belly_grid(dx):
+    """Samples no further apart than a column's width over root two, so none can be missed."""
+    apart = dx / np.sqrt(2)
+    rows, columns = (int(np.ceil(a / apart)) for a in (0.75, 0.55))
+    step = 0.75 / rows, 0.55 / columns
+    return wp.vec2(*step), wp.vec2i(rows, int((GAUGE - SHOE_WIDTH) / 2 / step[1]))
 
 
 class Terrain:
@@ -198,6 +217,7 @@ class Terrain:
             points = self.shell.points.numpy()
             self.bounds = (wp.vec3(*points.min(axis=0)), wp.vec3(*points.max(axis=0)))
             self.invalid = wp.zeros(count, dtype=wp.bool)
+            self.belly = _belly_grid(dx)
             self.screen = ContactScreen(self)
             self.payload = Payload(count, dt, self.device)
             self.slopes = Avalanche(count, dx, dt, self.device, soil, self.bounds)
@@ -239,6 +259,13 @@ class Terrain:
             _bounds,
             self.count,
             [self.pose, self.height, self.dx, *self.bounds, self.invalid],
+            device=self.device,
+        )
+        rows, columns = self.belly[1]
+        wp.launch(
+            _belly,
+            (self.count, 2 * rows + 1, 2 * columns + 1),
+            [self.pose, self.height, self.dx, *self.belly, self.invalid],
             device=self.device,
         )
         self.screen.observe()

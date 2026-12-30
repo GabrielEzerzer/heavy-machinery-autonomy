@@ -85,3 +85,62 @@ def test_batch_latches_contact_in_one_world_even_after_retraction():
     with pytest.raises(MachineFault, match="clearance"):
         batch.run(np.zeros((1, 2, 6, 2)), valves=True)
     np.testing.assert_array_equal(batch.d.overflow.numpy(), [CLEARANCE_BIT, 0])
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+@pytest.mark.parametrize("yaw, tilt", [(0.0, 0.0), (0.6, 0.15)])
+def test_a_column_into_the_chassis_stops_the_run_wherever_it_stands(device, dx, yaw, tilt):
+    """Rays against the visible chassis, not the guard, say which columns run into it."""
+    pytest.importorskip("warp")
+    from hma.world.articulation import articulated_model
+    from hma.world.terrain import Terrain
+
+    model = articulated_model(tracks=True, soil_dx=dx)
+    data = mj.MjData(model)
+    mj.mj_resetDataKeyframe(model, data, 0)
+    turn, lean = np.zeros((2, 4))
+    mj.mju_axisAngle2Quat(turn, np.array([0.0, 0.0, 1.0]), yaw)
+    mj.mju_axisAngle2Quat(lean, np.array([0.0, 1.0, 0.0]), tilt)
+    data.qpos[:3] = 0.013, -0.021, 0
+    mj.mju_mulQuat(data.qpos[3:7], turn, lean)
+    mj.mj_kinematics(model, data)
+    base, chassis = model.body("base").id, model.geom("chassis").id
+    origin, axes = data.xpos[base], data.xmat[base].reshape(3, 3)
+    n, up = round(20 / dx), np.array([0.0, 0.0, 1.0])
+    centres = (np.arange(n) - (n - 1) / 2) * dx
+    near = np.flatnonzero(np.abs(centres) < 1.8)
+    under, beside = [], []
+    for i, j in np.stack(np.meshgrid(near, near), axis=-1).reshape(-1, 2):
+        foot = np.array([centres[i], centres[j], -1.0])
+        low, high = (foot[2] + (z - axes[:, 2] @ (foot - origin)) / axes[2, 2] for z in (0.35, 0.5))
+        x, y, _ = axes.T @ ([foot[0], foot[1], high] - origin)
+        rise = mj.mj_rayMesh(model, data, chassis, foot, up, None)
+        if abs(y) < 0.7 and abs(x) < 0.74 and 0 <= rise < high - foot[2]:
+            under.append((i, j, low, high))
+        elif abs(y) < 0.7 and abs(x) > 0.93 + dx and rise < 0:
+            beside.append((i, j, high))
+    assert len(under) > 1.5 / dx**2 and len(beside) > 0.5 / dx**2
+
+    terrain = Terrain(model, 1, dx, device)
+    pose = np.zeros((1, 5, 7), np.float32)
+    for k, body in enumerate((base, terrain.bucket, *terrain.guards)):
+        pose[0, k] = [*data.xpos[body], *data.xquat[body, [1, 2, 3, 0]]]
+    terrain.pose.assign(pose)
+    bed = np.full((1, n, n), -1.0, np.float32)
+
+    def stops(i, j, height):
+        bed[0, i, j] = height
+        terrain.height.assign(bed)
+        bed[0, i, j] = -1.0
+        terrain.invalid.zero_()
+        try:
+            terrain._check_pose()
+        except MachineFault:
+            return True
+        return bool(terrain.invalid.numpy()[0])
+
+    pick = np.random.default_rng(0).permutation
+    for k in pick(len(under))[:60]:
+        i, j, low, high = under[k]
+        assert stops(i, j, high) and not stops(i, j, low)
+    assert not any(stops(*beside[k]) for k in pick(len(beside))[:20])
