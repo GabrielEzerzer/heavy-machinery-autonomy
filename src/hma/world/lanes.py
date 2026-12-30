@@ -1,11 +1,11 @@
-"""Let the threads of a block share the work of one world and wait for each other between stages."""
+"""Let the 32 threads of a warp share the work of one world and wait for each other between stages."""
 
 import warp as wp
 
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
-__syncthreads();
+__syncwarp();
 #endif
 """)
 def wait(): ...
@@ -13,7 +13,7 @@ def wait(): ...
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
-return __syncthreads_or(flag) != 0;
+return __any_sync(0xffffffffu, flag) != 0;
 #else
 return flag;
 #endif
