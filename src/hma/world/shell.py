@@ -19,6 +19,7 @@ wp.set_module_options({"enable_backward": False})
 _RUNOUT = 0.3
 _MOBILIZED = 0.5
 _YIELD_DEPTH = 0.025
+_LAYER = 0.01
 _UNITS = 2.0**23
 _FLUX = 2.0**36
 _EXACT = 2.0**24
@@ -155,16 +156,22 @@ def _panels(points, areas, size):
     cell = np.floor(points / size + 0.37)
     _, which = np.unique(np.c_[cell, facing, tooth, outer], axis=0, return_inverse=True)
     which, count = which.ravel(), which.max() + 1
-    size = np.linalg.norm(areas, axis=1)
+    weight = np.linalg.norm(areas, axis=1)
 
     def total(values):
         return np.stack([np.bincount(which, v, count) for v in values.T], axis=1)
 
-    whole = total(size[:, None])
-    centre = total(points * size[:, None]) / whole
+    whole = total(weight[:, None])
+    centre = total(points * weight[:, None]) / whole
+    facing = total(areas) / whole
+    layer = np.rint(((points - centre[which]) * facing[which]).sum(axis=1) / _LAYER)
+    _, which = np.unique(np.c_[which, layer], axis=0, return_inverse=True)
+    which, count = which.ravel(), which.max() + 1
+    whole = total(weight[:, None])
+    centre = total(points * weight[:, None]) / whole
     apart = points - centre[which]
     square = (apart[:, :, None] * apart[:, None, :]).reshape(-1, 9)
-    square = (total(square * size[:, None]) / whole).reshape(-1, 3, 3)
+    square = (total(square * weight[:, None]) / whole).reshape(-1, 3, 3)
     values, axes = np.linalg.eigh(square)
     spans = np.sqrt(3 * values[:, 1:].clip(0))[:, :, None] * axes[:, :, 1:].transpose(0, 2, 1)
     order = _halves(centre)
@@ -253,10 +260,9 @@ def _wet(depth: float, e: float):
 def _patch(h: float, floor: float, e: float, stiffness: float, drag_limit: float):
     middle = h - floor
     depth = _mean(middle, e)
-    return wp.vec4(
+    return wp.vec3(
         depth,
         _wet(middle, e),
-        _mean(middle - _YIELD_DEPTH, e),
         stiffness * (depth - _mean(middle - drag_limit / stiffness, e)),
     )
 
@@ -362,7 +368,8 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
         push = wp.dot(horizontal, m.across) * m.across
     sliding = push if tooth and drawing else horizontal
     drag_limit = _DAMPING * wp.length(sliding)
-    patch = wp.vec4()
+    patch = wp.vec3()
+    under = wp.vec2()
     low = bed.height[w, int(x + 0.5), int(y + 0.5)]
     if low <= -_DEPTH:
         return out
@@ -373,7 +380,10 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
             z = bed.height[w, row, col]
             low = wp.min(low, z)
             patch += weight * _patch(z, floor, e, bed.stiffness, drag_limit)
+            lowest = wp.max(0.0, z - floor + e)
+            under += weight * wp.vec2(lowest, wp.max(0.0, lowest - _YIELD_DEPTH))
     patch = patch / (width * width)
+    under = under / (width * width)
     if patch[1] <= 0.0:
         return out
     depth = patch[0] / patch[1]
@@ -384,12 +394,12 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     behind = wp.dot(m.lip - (origin + r), m.forward) * wp.sign(wp.dot(m.mouth, m.forward))
     wall = behind > _TOOTH and low <= floor + _YIELD_DEPTH
     scrape = horizontal if wall else push
-    relief = not tooth and patch[0] > _YIELD_DEPTH and wp.length(scrape) > 0.0
+    relief = not tooth and under[0] > _YIELD_DEPTH and wp.length(scrape) > 0.0
     if outer and (relief or sweep > 0.0):
         out.moved = 1
         rate = 4.0 * bed.dt * wp.length(scrape) / (width * bed.dx)
-        if relief and patch[2] > 0.0:
-            rate = wp.min(rate, (patch[0] - _YIELD_DEPTH) / patch[2])
+        if relief and under[1] > 0.0:
+            rate = wp.min(rate, (under[0] - _YIELD_DEPTH) / under[1])
         travel = wp.normalize(push)
         volume = sweep * bed.dt / (width * width * patch[1])
         shove = _Shove()
@@ -430,7 +440,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
         load_up -= wp.max(0.0, area[2]) * bed.weight * depth
     shear = (bed.friction * load / wp.max(0.05, wp.length(horizontal))) * horizontal
     direction = sliding / wp.max(0.01, wp.length(sliding))
-    drag = patch[3] * wp.max(0.0, wp.dot(steel, direction))
+    drag = patch[2] * wp.max(0.0, wp.dot(steel, direction))
     force = wp.vec3(0.0, 0.0, load_up) - drag * direction - shear
     out.force = wp.spatial_vector(wp.cross(r, force), force)
     return out
