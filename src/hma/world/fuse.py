@@ -298,7 +298,7 @@ class Fused:
     def _within(self, body, **arguments):
         """Join the launches of a body that runs inside a condition."""
         shared = self.count, self.skip, self.constants, self.warps, self.replace, self.apart
-        with Fused(*shared) as inner:
+        with Fused(*shared):
             body(**arguments)
 
     def _run(self):
