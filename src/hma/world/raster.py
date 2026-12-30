@@ -24,7 +24,7 @@ _CHUNK = 20
 _KEEP_M = 0.01
 _COMMAND = np.dtype([(k, np.uint32) for k in ("count", "instances", "first", "vertex", "base")])
 _STREAM = GL.GL_MAP_WRITE_BIT | GL.GL_MAP_PERSISTENT_BIT | GL.GL_MAP_COHERENT_BIT
-_RETURN = GL.GL_CLIENT_STORAGE_BIT | GL.GL_MAP_READ_BIT | GL.GL_MAP_PERSISTENT_BIT | GL.GL_MAP_COHERENT_BIT
+_RETURN = GL.GL_MAP_READ_BIT | GL.GL_MAP_PERSISTENT_BIT | GL.GL_MAP_COHERENT_BIT
 _F = np.float32
 
 
@@ -276,14 +276,15 @@ def _store(data):
     return name
 
 
-def _mapped(size, flags):
-    """A buffer that both sides can reach while it is drawn from, and its bytes."""
+def _mapped(size, target, flags):
+    """A buffer that both sides reach while it is in use, and its bytes.
+
+    The driver places it by its first target, and reads from the wrong place are 80 times slower.
+    """
     name = GL.glGenBuffers(1)
-    GL.glBindBuffer(GL.GL_COPY_WRITE_BUFFER, name)
-    GL.glBufferStorage(GL.GL_COPY_WRITE_BUFFER, size, None, flags)
-    start = GL.glMapBufferRange(
-        GL.GL_COPY_WRITE_BUFFER, 0, size, flags & ~GL.GL_CLIENT_STORAGE_BIT
-    )
+    GL.glBindBuffer(target, name)
+    GL.glBufferStorage(target, size, None, flags)
+    start = GL.glMapBufferRange(target, 0, size, flags)
     if not start:
         raise RuntimeError("Could not map a depth buffer")
     return name, np.ctypeslib.as_array((ctypes.c_ubyte * size).from_address(start))
@@ -424,7 +425,7 @@ class Raster:
         s = _Slot()
         size, shapes, start = _COMMAND.itemsize, len(self.used), 64 * (len(self.shape) + 2)
         commands = start + 4 * self.heights
-        s.buffer, raw = _mapped(commands + size * (2 * shapes + 2 + len(self.patches)), _STREAM)
+        s.buffer, raw = _mapped(commands + size * (2 * shapes + 2 + len(self.patches)), GL.GL_ARRAY_BUFFER, _STREAM)
         s.place = raw[:start].view(_F).reshape(-1, 4, 4)
         s.up = raw[start:commands].view(_F)
         s.up[self.n**2 :] = self.under
@@ -453,7 +454,7 @@ class Raster:
         GL.glReadBuffer(GL.GL_NONE)
         if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
             raise RuntimeError("Could not make a depth buffer")
-        s.result, raw = _mapped(4 * self.width * self.height, _RETURN)
+        s.result, raw = _mapped(4 * self.width * self.height, GL.GL_PIXEL_PACK_BUFFER, _RETURN)
         s.depth = raw.view(_F).reshape(self.height, self.width)
         s.shown = np.zeros(len(self.patches) - 1, np.uint32)
         self.slots.append(s)
