@@ -7,7 +7,8 @@
 run keeps every term at every physics step, and the soil and contact state before and after each named STEP. from starts
 after STEP on the soil saved there, with whole cells averaged to a larger DX so no mass is lost, the same load and the
 same stored contact energy. What the cutter keeps inside a cell is cleared, so run it at the saved DX too to see what
-that alone does. swap evaluates one step on either surface with either cell size.
+that alone does. swap evaluates one step on either surface with either cell size, and on the fine surface averaged over the
+coarse cells, which separates the averaging from the wider contact patch.
 
 The terms are worked out again for every steel sample from the soil it met. They must add up to what the simulator
 applied, or the run fails. spring is stiffness times the soil displaced under down-facing steel. damping is the rest of
@@ -235,11 +236,13 @@ def swap(out, fine, coarse, step):
         raise SystemExit("the paths or rates differ")
     pose, hz = data[0]["pose"], int(data[0]["hz"])
     twist = paths.twists(pose, hz)[step]
-    for soil in data:
+    soils = [(float(d["dx"]) * 1e3, {k: d[f"met_{step}_{k}"] for k in ("height", "compaction")}) for d in data]
+    few, many = (len(soils[i][1]["height"]) for i in (1, 0))
+    soils.insert(1, (f"{soils[0][0]:g} averaged over the coarse cells", {k: resize(resize(v, few), many) for k, v in soils[0][1].items()}))
+    for name, ground in soils:
         for energy in data:
             for grid in data:
                 split = Split(float(grid["dx"]), hz, "sand")
-                ground = {k: soil[f"met_{step}_{k}"] for k in ("height", "compaction")}
                 split.put(ground | dict(stored=energy[f"met_{step}_stored"]))
                 bed = split.bed
                 bed.pose.assign(np.array([[[0, 0, 9, 0, 0, 0, 1], pose[step]]], dtype=np.float32))
@@ -247,7 +250,7 @@ def swap(out, fine, coarse, step):
                 bed.wrench.zero_()
                 bed.shell.apply(bed.height, bed.compaction, bed.pose, bed.velocity, bed.wrench)
                 t = split.terms.sum(axis=0)
-                row = dict(surface_from_mm=float(soil["dx"]) * 1e3, stored_from_mm=float(energy["dx"]) * 1e3, contact_mm=float(grid["dx"]) * 1e3, up_n=float(split.total[2]))
+                row = dict(surface_from_mm=name, stored_from_mm=float(energy["dx"]) * 1e3, contact_mm=float(grid["dx"]) * 1e3, up_n=float(split.total[2]))
                 result.append(row | {k: float(v) for k, v in zip(TERMS, t, strict=True)})
                 print(json.dumps(result[-1]))
     with open(out, "x", encoding="utf-8") as f:
