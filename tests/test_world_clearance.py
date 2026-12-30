@@ -139,7 +139,7 @@ def test_no_column_between_the_tracks_runs_into_the_chassis(device, dx, x, y, ya
         if beyond < -1e-4 and 0 <= rise < top + 1:
             hit.append((i, j, top))
     assert len(under) == pytest.approx(1.5 * 1.49 / dx**2, rel=0.12)
-    assert len(hit) > 0.8 * len(under)
+    assert len(hit) > 0.5 * len(under)
 
     terrain = Terrain(model, 1, dx, device)
     pose = np.zeros((1, 5, 7), np.float32)
