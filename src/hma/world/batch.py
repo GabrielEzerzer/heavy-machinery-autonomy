@@ -129,7 +129,7 @@ class Batch:
             self._measured_inertia = wp.empty_like(self.d.qvel)
             self._history = wp.empty(count, dtype=gpu.Observer)
             self._position = wp.empty((count, 6), dtype=wp.float64)
-            self._lever = wp.empty_like(self._position)
+            self._predicted = wp.empty_like(self._position)
             self._known = wp.full((count, 4), wp.vec3d(np.nan), dtype=wp.vec3d)
             self._speed = wp.empty_like(self.d.qvel)
             self._lag = wp.zeros(count, dtype=wp.float64)
@@ -162,7 +162,15 @@ class Batch:
             wp.launch(
                 gpu.initialize,
                 self.count,
-                [key, self.d.qpos, self.d.qfrc_bias, self._samples, self._history],
+                [
+                    key,
+                    self.d.qpos,
+                    self.d.qfrc_bias,
+                    self._samples,
+                    self._history,
+                    self.d.qvel,
+                    self._speed,
+                ],
             )
             if self.terrain is not None:
                 self.terrain.reset(mask)
@@ -252,6 +260,7 @@ class Batch:
                     commands,
                     d.qpos,
                     d.qvel,
+                    self._speed,
                     d.qfrc_bias,
                     observe,
                     self._history,
@@ -260,7 +269,7 @@ class Batch:
                     self.oil,
                     self._known,
                     self._position,
-                    self._lever,
+                    self._predicted,
                     d.ctrl,
                 ],
                 block_dim=gpu.LANES,
@@ -279,10 +288,9 @@ class Batch:
                     self.dt,
                     gpu.exact_rate(self.dt),
                     self._position,
-                    self._lever,
+                    self._predicted,
                     self._known,
                     self._before,
-                    self._speed,
                     d.qpos,
                     d.qvel,
                     d.ctrl,
