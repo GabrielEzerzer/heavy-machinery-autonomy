@@ -2,6 +2,8 @@
 
 import warp as wp
 
+LANES = 32
+
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
@@ -29,6 +31,18 @@ return flag;
 #endif
 """)
 def any_lane(flag: wp.bool) -> wp.bool: ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+for (int step = 16; step > 0; step /= 2)
+    value += __shfl_xor_sync(0xffffffffu, value, step);
+#endif
+return value;
+""")
+def summed(value: wp.float64) -> wp.float64:
+    """The sum over the lanes."""
+    ...
 
 
 @wp.func_native("""
