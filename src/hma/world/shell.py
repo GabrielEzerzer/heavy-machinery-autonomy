@@ -21,14 +21,16 @@ _RUNOUT = 0.3
 _MOBILIZED = 0.5
 _YIELD_DEPTH = 0.025
 _UNITS = 2.0**23
-_FLUX = 2.0**36
+_FLUX = 2.0**26
 _FINE = 2.0**24
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _LOWEST = float(os.environ.get("LOWEST", 1))
-_DEEP = float(os.environ.get("DEEP", 1))
 _PANEL = float(os.environ.get("PANEL", 0.5))
 _FACES = float(os.environ.get("FACES", 1))
 _LANES = 256
+_CACHED = 52
+WARP = 32
+_WARPS = _LANES // WARP
 _GROUP = 32
 _CLUSTER = 8
 _Box = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
@@ -52,7 +54,7 @@ class _Bed:
     adhesion: float
     cohesion: float
     elastic: float
-    flow: wp.array3d(dtype=wp.vec2l)
+    flow: wp.array3d(dtype=wp.vec2i)
     depth: wp.array3d(dtype=float)
     relief: wp.array3d(dtype=float)
     out: wp.array3d(dtype=int)
@@ -216,6 +218,50 @@ def _raise(a: wp.array3d(dtype=float), w: int, u: int, v: int, value: float):
     """Atomic maximum of floats that are never negative, which order as integers do."""
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+atomicMax((int*)&tile.data(i), __float_as_int(value));
+#else
+wp::atomic_max((float*)&tile.data(i), value);
+#endif
+""")
+def _lift(tile: Any, i: int, value: float):
+    """The same in block memory."""
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+return __int_as_float(value);
+#else
+return reinterpret_cast<const float&>(value);
+#endif
+""")
+def _float(value: int) -> float: ...
+
+
+@wp.func
+def _read(tile: Any, i: int):
+    return _float(tile[i])
+
+
+@wp.func_native("wp::atomic_add(&tile.data(i), value);")
+def _pile(tile: Any, i: int, value: int): ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+for (int i = 16; i > 0; i /= 2) {
+    const unsigned long long v = (unsigned long long)value;
+    const unsigned lo = __shfl_xor_sync(0xffffffffu, (unsigned)v, i);
+    const unsigned hi = __shfl_xor_sync(0xffffffffu, (unsigned)(v >> 32), i);
+    value += (wp::int64)(((unsigned long long)hi << 32) | lo);
+}
+#endif
+return value;
+""")
+def _warp_sum(value: wp.int64) -> wp.int64: ...
+
+
 @wp.func
 def _lowest(height: float, up: wp.vec3, box: _Box):
     """The lowest point of a box on the bucket, or a little under it."""
@@ -277,10 +323,11 @@ def _off(bed: _Bed, at: wp.vec3):
 
 
 @wp.func
-def _touches(bed: _Bed, m: _Motion, w: int, k: int):
+def _touches(bed: _Bed, m: _Motion, held: wp.bool, w: int, k: int):
     """Whether a panel may be in soil or has energy to give back."""
-    if bed.stored[w, k] != 0.0:
-        return True
+    if held:
+        if bed.stored[w, k] != 0.0:
+            return True
     up = m.turn[2]
     under = wp.transform_get_translation(m.bucket)[2] + wp.dot(up, bed.points[k])
     under -= _half(up, bed.spans[k])
@@ -300,36 +347,54 @@ def _touches(bed: _Bed, m: _Motion, w: int, k: int):
 
 
 @wp.func
-def _shove(bed: _Bed, w: int, u: int, v: int, weight: float, middle: float, e: float, p: _Shove):
+def _shove(
+    bed: _Bed,
+    pile: Any,
+    side: int,
+    w: int,
+    u: int,
+    v: int,
+    weight: float,
+    middle: float,
+    e: float,
+    p: _Shove,
+):
     """Move soil in one cell of a panel's patch, whose surface is so far above its centre."""
     contact = middle + _LOWEST * e
+    c = u * side + v
     if p.relief and contact > _YIELD_DEPTH:
         exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
         fraction = wp.min(1.0, p.rate * exposure)
         amount = fraction * (contact - _YIELD_DEPTH)
-        if amount > bed.relief[w, u, v]:
+        if side > 0:
+            _lift(pile, 3 * side * side + c, amount)
+        else:
             _raise(bed.relief, w, u, v, amount)
     if p.sweeps:
         moved = p.flux * (weight * _wet(middle, e))
-        cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
-        if cell[0] != wp.int64(0) or cell[1] != wp.int64(0):
-            wp.atomic_add(bed.flow, w, u, v, cell)
-        deep = middle + _DEEP * e if _DEEP > 0.0 else _mean(middle, e)
-        if deep > bed.depth[w, u, v]:
-            _raise(bed.depth, w, u, v, deep)
+        row, col = int(wp.round(moved[0])), int(wp.round(moved[1]))
+        if side > 0:
+            _pile(pile, 2 * c, row)
+            _pile(pile, 2 * c + 1, col)
+            _lift(pile, 2 * side * side + c, contact)
+        else:
+            wp.atomic_add(bed.flow, w, u, v, wp.vec2i(row, col))
+            _raise(bed.depth, w, u, v, contact)
 
 
 @wp.func
-def _react(bed: _Bed, m: _Motion, w: int, k: int):
+def _react(bed: _Bed, m: _Motion, pile: Any, side: int, held: wp.bool, w: int, k: int):
     """What a panel feels and does to the soil."""
     out = _Reaction()
     bucket, twist, start = m.bucket, m.twist, m.start
     width, size = m.width, m.size
     origin = wp.transform_get_translation(bucket)
     n = bed.height.shape[1]
-    energy = bed.stored[w, k]
-    if energy != 0.0:
-        bed.stored[w, k] = 0.0
+    energy = wp.float32(0.0)
+    if held:
+        energy = bed.stored[w, k]
+        if energy != 0.0:
+            bed.stored[w, k] = 0.0
     e = _half(m.turn[2], bed.spans[k])
     if origin[2] + wp.dot(m.turn[2], bed.points[k]) - e >= m.upper:
         return out
@@ -392,7 +457,9 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
             if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
                 middle = bed.height[w, row, col] - floor
                 if middle > -e:
-                    _shove(bed, w, row - start[0], col - start[1], weight, middle, e, shove)
+                    _shove(
+                        bed, pile, side, w, row - start[0], col - start[1], weight, middle, e, shove
+                    )
         face = wp.vec3()
         if relief:
             face += (wp.length(area) / wp.max(0.01, wp.length(scrape))) * scrape
@@ -450,30 +517,44 @@ def _motion(
 
 
 @wp.func
-def _push(bed: _Bed, pose: wp.array2d(dtype=wp.transform), w: int, u: int, v: int):
-    flow = bed.flow[w, u, v]
+def _push(
+    bed: _Bed,
+    pose: wp.array2d(dtype=wp.transform),
+    pile: Any,
+    side: int,
+    w: int,
+    u: int,
+    v: int,
+):
+    flow, deep, relief = wp.vec2i(), wp.float32(0.0), wp.float32(0.0)
+    if side > 0:
+        k = u * side + v
+        flow = wp.vec2i(pile[2 * k], pile[2 * k + 1])
+        deep, relief = _read(pile, 2 * side * side + k), _read(pile, 3 * side * side + k)
+    else:
+        flow = wp.vec2i(bed.flow[w, u, v])
+        deep, relief = wp.float32(bed.depth[w, u, v]), wp.float32(bed.relief[w, u, v])
     move = wp.vec2(float(flow[0]), float(flow[1])) / _FLUX
     bed.out[w, u, v] = 0
-    relief = bed.relief[w, u, v]
     if wp.length_sq(move) == 0.0 and relief == 0.0:
         return
     n = bed.height.shape[1]
     start = _start(pose[w, 1], bed.dx, n, bed.flow.shape[1])
     i, j = start[0] + u, start[1] + v
     h, c = bed.height[w, i, j], bed.compaction[w, i, j]
-    depth = wp.min(_MOBILIZED * wp.length(move), bed.depth[w, u, v])
+    depth = wp.min(_MOBILIZED * wp.length(move), deep)
     offset = wp.normalize(move) * (_RUNOUT / bed.dx)
     if relief > depth:
         depth = relief
         bucket = pose[w, 1]
         centre = wp.transform_get_translation(bucket)
         span = wp.transform_vector(bucket, wp.vec3(0.0, 1.0, 0.0))
-        side = wp.normalize(wp.vec2(span[0], span[1]))
+        beside = wp.normalize(wp.vec2(span[0], span[1]))
         mid = 0.5 * float(n - 1)
         r = wp.vec2((float(i) - mid) * bed.dx - centre[0], (float(j) - mid) * bed.dx - centre[1])
-        lateral = wp.dot(side, r)
+        lateral = wp.dot(beside, r)
         runout = _RUNOUT + 0.5 * wp.max(0.0, 0.5 * _WIDTH - wp.abs(lateral))
-        offset = side * (runout / bed.dx if lateral >= 0.0 else -runout / bed.dx)
+        offset = beside * (runout / bed.dx if lateral >= 0.0 else -runout / bed.dx)
     units = int(wp.floor(depth * (1.0 + c / (_DEPTH + h)) * _UNITS))
     a, b = int(wp.floor(offset[0])), int(wp.floor(offset[1]))
     x, y = offset[0] - float(a), offset[1] - float(b)
@@ -495,6 +576,7 @@ def _commit(
     bed: _Bed,
     pose: wp.array2d(dtype=wp.transform),
     bed_change: wp.array(dtype=wp.float64),
+    cached: wp.bool,
     w: int,
     lane: int,
 ):
@@ -506,9 +588,10 @@ def _commit(
         u, v = k // side, k % side
         gain = wp.int32(bed.gain[w, u, v])
         loss = wp.int32(bed.out[w, u, v])
-        bed.flow[w, u, v] = wp.vec2l(wp.int64(0), wp.int64(0))
-        bed.depth[w, u, v] = 0.0
-        bed.relief[w, u, v] = 0.0
+        if not cached:
+            bed.flow[w, u, v] = wp.vec2i()
+            bed.depth[w, u, v] = 0.0
+            bed.relief[w, u, v] = 0.0
         bed.gain[w, u, v] = 0
         bed.out[w, u, v] = 0
         if gain == 0 and loss == 0:
@@ -531,103 +614,115 @@ def _commit(
     return bed.weight * bed.dx * bed.dx * rise
 
 
-@wp.kernel
-def _press(
-    bed: _Bed,
-    pose: wp.array2d(dtype=wp.transform),
-    velocity: wp.array2d(dtype=wp.spatial_vector),
-    lo: wp.vec3,
-    hi: wp.vec3,
-    bed_change: wp.array(dtype=wp.float64),
-    wrench: wp.array2d(dtype=wp.spatial_vector),
-):
-    """Add up what every panel feels, lane after lane, and move the soil it pushes."""
-    w, lane = wp.tid()
-    if bed.busy[w] == 0:
-        if lane == 0:
-            bed.has_stored[w] = 0
-        return
-    lanes, side, n = wp.block_dim(), bed.flow.shape[1], bed.height.shape[1]
-    parts = wp.tile_empty(shape=_LANES, dtype=float, storage="shared")
-    sums = wp.tile_empty(shape=13, dtype=float, storage="shared")
-    exact = wp.tile_empty(shape=(12, _LANES), dtype=wp.int64, storage="shared")
-    words = wp.tile_empty(shape=2, dtype=wp.uint32, storage="shared")
-    start = _start(pose[w, 1], bed.dx, n, side)
-    peak = wp.float32(-_DEPTH)
-    for k in range(lane, side * side, lanes):
-        i, j = start[0] + k // side, start[1] + k % side
-        if i >= 0 and i < n and j >= 0 and j < n:
-            peak = wp.max(peak, bed.height[w, i, j])
-    _put(parts, lane, peak)
-    if lane == 0:
-        bed.count[w] = 0
-    for k in range(lane, 2, lanes):
-        _put(words, k, wp.uint32(0))
-    _wait()
-    if lane < 16:
-        for k in range(lane, lanes, 16):
-            peak = wp.max(peak, parts[k])
-    _wait()
-    if lane < 16:
-        _put(parts, lane, peak)
-    _wait()
-    for k in range(wp.min(16, lanes)):
-        peak = wp.max(peak, parts[k])
-    _wait()
-    near = _box_min_z(pose[w, 1], lo, hi) - 1.0e-5 < peak
-    if not near and bed.has_stored[w] == 0:
-        return
-    m = _motion(bed, pose, velocity, w, peak)
-    for k in range(lane, bed.points.shape[0], lanes):
-        if not near:
-            bed.stored[w, k] = 0.0
-        elif _touches(bed, m, w, k):
-            bed.listed[w, wp.atomic_add(bed.count, w, 1)] = k
-    _wait()
-    felt = _Sum()
-    for item in range(lane, bed.count[w], lanes):
-        out = _react(bed, m, w, bed.listed[w, item])
-        for axis in range(6):
-            felt[axis] += wp.int64(wp.round(out.force[axis] * _FINE))
-            felt[6 + axis] += wp.int64(wp.round(out.sweep[axis] * _FINE))
-        if out.moved != 0:
-            _mark(words, 0, wp.uint32(1))
-        if out.stored != 0:
-            _mark(words, 1, wp.uint32(1))
-    for axis in range(12):
-        _put(exact, axis * _LANES + lane, felt[axis])
-    _wait()
-    moved = words[0] != wp.uint32(0)
-    if lane == 0:
-        bed.has_stored[w] = int(words[1])
-        _put(sums, 12, 0.0)
-    if moved:
+def _pass(cached):
+    """The kernel that gathers pushed soil in block memory, if a window this wide fits there."""
+    cells = max(1, 4 * cached * cached)
+
+    @wp.kernel
+    def _press(
+        bed: _Bed,
+        pose: wp.array2d(dtype=wp.transform),
+        velocity: wp.array2d(dtype=wp.spatial_vector),
+        lo: wp.vec3,
+        hi: wp.vec3,
+        bed_change: wp.array(dtype=wp.float64),
+        wrench: wp.array2d(dtype=wp.spatial_vector),
+    ):
+        """Add up what every panel feels, lane after lane, and move the soil it pushes."""
+        w, lane = wp.tid()
+        if bed.busy[w] == 0:
+            if lane == 0:
+                bed.has_stored[w] = 0
+            return
+        held = bed.has_stored[w] != 0
+        pile = wp.tile_empty(shape=cells, dtype=int, storage="shared")
+        lanes, side, n = wp.block_dim(), bed.flow.shape[1], bed.height.shape[1]
+        parts = wp.tile_empty(shape=_LANES, dtype=float, storage="shared")
+        sums = wp.tile_empty(shape=13, dtype=float, storage="shared")
+        exact = wp.tile_empty(shape=(12, _WARPS), dtype=wp.int64, storage="shared")
+        words = wp.tile_empty(shape=2, dtype=wp.uint32, storage="shared")
+        start = _start(pose[w, 1], bed.dx, n, side)
+        peak = wp.float32(-_DEPTH)
         for k in range(lane, side * side, lanes):
-            _push(bed, pose, w, k // side, k % side)
+            i, j = start[0] + k // side, start[1] + k % side
+            if i >= 0 and i < n and j >= 0 and j < n:
+                peak = wp.max(peak, bed.height[w, i, j])
+        _put(parts, lane, peak)
+        if lane == 0:
+            bed.count[w] = 0
+        for k in range(lane, 2, lanes):
+            _put(words, k, wp.uint32(0))
         _wait()
-        for k in range(lane, _LANES, lanes):
-            _put(parts, k, _commit(bed, pose, bed_change, w, k))
-    _wait()
-    for part in range(lane, 12 if moved else 6, lanes):
-        value = wp.int64(0)
-        for k in range(lanes):
-            value += exact[part, k]
-        _put(sums, part, float(value) / _FINE)
-    if moved and lane == lanes - 1:
-        rise = wp.float32(0.0)
-        for k in range(_LANES):
-            rise += parts[k]
-        _put(sums, 12, rise)
-    _wait()
-    if lane != 0:
-        return
-    total = wp.spatial_vector(sums[0], sums[1], sums[2], sums[3], sums[4], sums[5])
-    if moved:
-        resistance = wp.spatial_vector(sums[6], sums[7], sums[8], sums[9], sums[10], sums[11])
-        volume = bed.dt * wp.dot(resistance, velocity[w, 1])
-        if sums[12] > 0.0 and volume > 0.0:
-            total -= (sums[12] / volume) * resistance
-    wrench[w, 1] += total
+        if lane < 16:
+            for k in range(lane, lanes, 16):
+                peak = wp.max(peak, parts[k])
+        _wait()
+        if lane < 16:
+            _put(parts, lane, peak)
+        _wait()
+        for k in range(wp.min(16, lanes)):
+            peak = wp.max(peak, parts[k])
+        _wait()
+        near = _box_min_z(pose[w, 1], lo, hi) - 1.0e-5 < peak
+        if not near and not held:
+            return
+        m = _motion(bed, pose, velocity, w, peak)
+        for k in range(lane, cells, lanes):
+            _put(pile, k, 0)
+        for k in range(lane, bed.points.shape[0], lanes):
+            if not near:
+                bed.stored[w, k] = 0.0
+            elif _touches(bed, m, held, w, k):
+                bed.listed[w, wp.atomic_add(bed.count, w, 1)] = k
+        _wait()
+        felt = _Sum()
+        for item in range(lane, bed.count[w], lanes):
+            out = _react(bed, m, pile, cached, held, w, bed.listed[w, item])
+            for axis in range(6):
+                felt[axis] += wp.int64(wp.round(out.force[axis] * _FINE))
+                felt[6 + axis] += wp.int64(wp.round(out.sweep[axis] * _FINE))
+            if out.moved != 0:
+                _mark(words, 0, wp.uint32(1))
+            if out.stored != 0:
+                _mark(words, 1, wp.uint32(1))
+        for axis in range(12):
+            value = _warp_sum(felt[axis])
+            if lane % WARP == 0:
+                _put(exact, axis * _WARPS + lane // WARP, value)
+        _wait()
+        moved = words[0] != wp.uint32(0)
+        if lane == 0:
+            bed.has_stored[w] = int(words[1])
+            _put(sums, 12, 0.0)
+        if moved:
+            for k in range(lane, side * side, lanes):
+                _push(bed, pose, pile, cached, w, k // side, k % side)
+            _wait()
+            for k in range(lane, _LANES, lanes):
+                _put(parts, k, _commit(bed, pose, bed_change, cached > 0, w, k))
+        _wait()
+        for part in range(lane, 12 if moved else 6, lanes):
+            value = wp.int64(0)
+            for k in range((lanes + WARP - 1) // WARP):
+                value += exact[part, k]
+            _put(sums, part, float(value) / _FINE)
+        if moved and lane == lanes - 1:
+            rise = wp.float32(0.0)
+            for k in range(_LANES):
+                rise += parts[k]
+            _put(sums, 12, rise)
+        _wait()
+        if lane != 0:
+            return
+        total = wp.spatial_vector(sums[0], sums[1], sums[2], sums[3], sums[4], sums[5])
+        if moved:
+            resistance = wp.spatial_vector(sums[6], sums[7], sums[8], sums[9], sums[10], sums[11])
+            volume = bed.dt * wp.dot(resistance, velocity[w, 1])
+            if sums[12] > 0.0 and volume > 0.0:
+                total -= (sums[12] / volume) * resistance
+        wrench[w, 1] += total
+
+    return _press
 
 
 @wp.kernel
@@ -677,7 +772,7 @@ class Shell:
         bed.adhesion = soil.adhesion
         bed.cohesion = soil.cohesion
         bed.elastic = soil.yield_pressure / soil.stiffness
-        bed.flow = wp.zeros(shape, dtype=wp.vec2l, device=device)
+        bed.flow = wp.zeros(shape, dtype=wp.vec2i, device=device)
         bed.depth = wp.zeros(shape, dtype=float, device=device)
         bed.relief = wp.zeros(shape, dtype=float, device=device)
         bed.out = wp.zeros(shape, dtype=int, device=device)
@@ -686,14 +781,16 @@ class Shell:
         bed.has_stored = wp.zeros(count, dtype=int, device=device)
         bed.count = wp.zeros(count, dtype=int, device=device)
         bed.listed = wp.empty(self.stored.shape, dtype=int, device=device)
-        self._lanes = _LANES if wp.get_device(device).is_cuda else 1
+        cuda = wp.get_device(device).is_cuda
+        self._press = _pass(side if cuda and side <= _CACHED else 0)
+        self._lanes = _LANES if cuda else 1
 
     def apply(self, height, compaction, pose, velocity, wrench):
         bed, device = self.bed, self.stored.device
         bed.height, bed.compaction = height, compaction
         inputs = [bed, pose, velocity, self._lo, self._hi, self.change, wrench]
         shape = {"dim": len(self.stored), "block_dim": self._lanes, "device": device}
-        wp.launch_tiled(_press, inputs=inputs, **shape)
+        wp.launch_tiled(self._press, inputs=inputs, **shape)
 
     def reset(self, mask=None):
         bed = self.bed
