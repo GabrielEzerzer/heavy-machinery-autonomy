@@ -23,8 +23,6 @@ gpu = [
 ]
 train = [
     "gymnasium>=1.0",
-    "stable-baselines3>=2.9",
-    "torch>=2.8",
 ]
 dev = [
     "pytest>=8.0",
@@ -39,7 +37,7 @@ packages = ["src/hma"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "train_extra: needs the training extra (torch, gymnasium and Stable-Baselines3)",
+    "train_extra: needs the training extra (gymnasium)",
     "cuda: needs a graphics card or a display and HMA_TEST_CUDA=1",
 ]
 

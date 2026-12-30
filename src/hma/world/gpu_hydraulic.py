@@ -161,6 +161,8 @@ def initialize(
     bias: wp.array2d[float],
     oil: wp.array[Sample],
     history: wp.array[Observer],
+    v: wp.array2d[float],
+    before: wp.array2d[float],
 ):
     w = wp.tid()
     if key[w] < 0:
@@ -175,6 +177,8 @@ def initialize(
             s.stored += F(0.5) * COMPLIANCE[j] * p * p
     oil[w] = s
     history[w] = Observer()
+    for j in range(v.shape[1]):
+        before[w, j] = v[w, j]
 
 
 @wp.kernel
@@ -263,6 +267,7 @@ def apply(
     commands: wp.array3d[F],
     q: wp.array2d[float],
     v: wp.array2d[float],
+    last: wp.array2d[float],
     bias: wp.array2d[float],
     observe: bool,
     history: wp.array[Observer],
@@ -271,7 +276,7 @@ def apply(
     oil: wp.array2d[F],
     known: wp.array2d[wp.vec3d],
     position: wp.array2d[F],
-    lever: wp.array2d[F],
+    predicted: wp.array2d[F],
     ctrl: wp.array2d[float],
 ):
     """One lane a port. Every lane follows the shared rail, and a vote replaces its maximum."""
@@ -299,7 +304,7 @@ def apply(
                         nominal += DAMPING[j] * speed
                         residual = F(0.5) * (history[w].torque[j] + measured) - nominal
                         bounded = wp.clamp(residual, -LOAD_LIMIT[j], LOAD_LIMIT[j])
-                        gain = dt / (LOAD_FILTER + dt)
+                        gain = F(1.0) - wp.exp(-dt / LOAD_FILTER)
                         compensation += gain * (bounded - compensation)
                     effort += compensation
                     memory = measured
@@ -320,7 +325,8 @@ def apply(
         keep(i, memory)
         keep(12 + i, compensation)
         jac = slope * SCALE[i]
-        rates = jac * speed
+        ahead = slope * (F(2.0) * speed - _coordinate(last, w, 6, j))
+        rates = SCALE[i] * ahead
         if commands.shape[2] == 6:
             command = wp.clamp(effort / jac, F(0.0), LIMIT[j])
         else:
@@ -330,7 +336,7 @@ def apply(
         back = wp.max(-meter, F(0.0)) if command > F(0.0) else F(0.0)
         if k == 0:
             position[w, j] = length
-            lever[w, j] = slope
+            predicted[w, j] = ahead
     wait()
     if port and k == 0 and commands.shape[2] == 6:
         if j > 3:
@@ -417,10 +423,9 @@ def settle(
     dt: F,
     per_second: F,
     position: wp.array2d[F],
-    lever: wp.array2d[F],
+    predicted: wp.array2d[F],
     known: wp.array2d[wp.vec3d],
     before: wp.array2d[float],
-    speed: wp.array2d[float],
     q: wp.array2d[float],
     v: wp.array2d[float],
     ctrl: wp.array2d[float],
@@ -440,12 +445,11 @@ def settle(
         flow, back, rail = oil[w, FLOW + i], F(oil[w, RETURN + i]), oil[w, RAIL]
         opened = oil[w, COMMAND + i] == F(0.0)
         swept = SCALE[i] * (length - position[w, j])
-        rate = lever[w, j] * _coordinate(speed, w, 6, j)
         end, mean, relief, makeup, bypass = _sweep(
             old, opened, flow, back, rail, j, swept, dt, per_second
         )
         _, expected, _, _, _ = _sweep(
-            old, opened, flow, back, rail, j, SCALE[i] * rate * dt, dt, per_second
+            old, opened, flow, back, rail, j, SCALE[i] * predicted[w, j] * dt, dt, per_second
         )
         drain = old if opened else F(0.0)
         free = swept if opened else F(0.0)

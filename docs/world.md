@@ -145,6 +145,8 @@ The default uses 25 mm cells and 256 physics steps per second. Repeat the refere
 
 The [original comparison](https://github.com/GabrielEzerzer/heavy-machinery-autonomy/tree/2f90234) measured the peak force after adding the carried soil’s weight and before adding payload inertia. This also applies to the interrupted trial below. Current runs subtract the weight from the vertical force before taking the magnitude of the lip and shell force. The machine still feels the full load. The old peak alone cannot tell us the corrected peak, which may occur at a different step.
 
+The table, the paragraph after it and the entry and clearance figures below also come from before the valves were metered for the speed the piston reaches. With that correction, the same four digs in table order held 307.0, 308.8, 310.4 and 310.9 kg on the first pass and 200.4, 205.9, 205.5 and 205.0 kg on the second. The second loads differ from the finest run by -2.2%, +0.5% and +0.2%.
+
 | Steps/s | Cell | First load | Second load | Total cut | Positive motor work | Peak with weight | Second load difference |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 256 | 50 mm | 319.3 kg | 185.9 kg | 511.7 kg | 194.1 kJ | 21.48 kN | -8.2% |
@@ -208,7 +210,7 @@ steps = schedule()[0].repeat(8, axis=0)
 print(measure(batch, np.repeat(steps[:, None], n, axis=1), repeats=3))
 ```
 
-The 8 GB RTX 2060 Super ran the full 72 s sand script at 256 Hz on 25 mm cells. The table uses one warm-up and one timed schedule per batch. These timings precede the interrupted-pull correction. Each world followed the same commands and finished at 7.684 m with 527.39 kg excavated. Use multiple repeats as above to measure run-to-run variation.
+The 8 GB RTX 2060 Super ran the full 72 s sand script at 256 Hz on 25 mm cells. The table uses one warm-up and one timed schedule per batch. These timings precede the interrupted-pull correction and include a small neural network that is no longer timed. Each world followed the same commands and finished at 7.684 m with 527.39 kg excavated. Use multiple repeats as above to measure run-to-run variation.
 
 | Worlds | Decisions/s across all worlds | Decisions/s per world | Minutes per million decisions | Sampled GPU use |
 | ---: | ---: | ---: | ---: | ---: |
@@ -218,7 +220,7 @@ The 8 GB RTX 2060 Super ran the full 72 s sand script at 256 Hz on 25 mm cells. 
 
 Only the 64-world batch met the one-hour budget. Parallel execution trades slower progress in each world for more decisions overall. Memory samples include other uses of the device and can miss allocation peaks.
 
-The [timing code](../src/hma/world/throughput.py) includes masked resets, state observations, a small neural network forward pass each decision and one gradient update per complete schedule. Its outputs do not steer the machine. Rendering, camera processing, rewards and policy learning are excluded. This measures the cost of scripted simulation with a sample workload.
+The [timing code](../src/hma/world/throughput.py) includes masked resets and the check for solver errors each decision. Sensors, rendering, rewards and any policy are excluded. This measures the cost of scripted simulation.
 
 ## Drive, raise and swing on shared hydraulic power
 
@@ -241,7 +243,7 @@ The [ZX120 specification, printed pages 4–5](https://machineryline.info/img/pd
 - Both pumps supply half the flow on one pressure line. Each active inlet signals its load. The highest charging pressure plus 0.6 MPa sets line pressure up to main relief. During a shortage, higher pressure leaves less flow available, which in turn reduces the required charging pressure. The allocator halves the interval between insufficient and sufficient pressure until it spans at most 100 Pa. It uses the sufficient end. With 3 kW for auxiliaries and 85% pump efficiency, 52.7 kW is available as pressure times flow. This gives just **92.2 L/min** at 34.3 MPa. Branches share shortages proportionally. An optional priority group takes its share first.
 - The controller requests pressures. Each of six functions has two ports. A zero request vents that port to the tank. Positive requests meter oil with an assumed 12 ms response. Boom and arm can each request the full pair of pumps per inlet. Other inlets can request one pump each. The model assumes constant oil compliance, ideal makeup from the tank and unrestricted exhaust. There is no leakage, engine speed variation or energy recovery.
 - Pressure acting on the two piston faces drives each cylinder. The changing pin distance converts that force to joint torque. The two boom cylinders act together. Swing and travel use constant displacements inferred from 34 kN m and 51 kN per side at relief. Each travel motor shares torque equally across five rollers. Zero speed commands braking. A free return on both ports permits coasting.
-- The [circuit](../src/hma/world/hydraulic.py) admits oil during motion. It predicts the mean pressure from the current speed and metered flow, then updates storage using actual displacement. Both steps apply the same inlet limit. Excess flow returns to the tank if it would charge a port above supply pressure. Work here uses torque times actual angular displacement. The independent motor comparison below uses midpoint speeds. Controls and pressures run on the CPU for both backends. CUDA steps the rigid bodies.
+- The [circuit](../src/hma/world/hydraulic.py) admits oil during motion. It meters oil for the speed expected at the end of the step, going by the last change in speed, and predicts the mean pressure from that. Then it updates storage using actual displacement. Metering for the speed at the start of the step left accelerating cylinders short of oil, so a loaded bucket fell several degrees further behind at 256 Hz than at 1,024 Hz. Both steps apply the same inlet limit. Excess flow returns to the tank if it would charge a port above supply pressure. Work here uses torque times actual angular displacement. The independent motor comparison below uses midpoint speeds. Controls and pressures run on the CPU for both backends. CUDA steps the rigid bodies.
 
 ### What the checks show
 
@@ -249,9 +251,9 @@ An [ideal bucket cylinder](../tests/test_world_chambers.py) at 60 L/min against 
 
 In the simultaneous test at 256 Hz, travel alone covered 1.08 m by 1.5 s. Adding the raise and swing left 0.54 m. Reducing the shaft limit to 40 kW left 0.36 m. Giving the boom priority increased its mean inlet flow from 60 to 67 L/min between 0.25 and 1.5 s and reduced travel to 0.52 m. After braking, all three cases reached the raised boom target with spare supply. In a separate skid turn, adding the same motions reduced base rotation speed at 1.5 s from 0.42 to 0.24 rad/s.
 
-The [whole-machine checks](../tests/test_world_hydraulic.py) cover 15 s on CPU and CUDA at 256 and 512 Hz. At 256 Hz on the CPU, the ordinary run braked after 1.54 m, rolled another 0.248 m, swung 90° and lowered the tip by 0.992 m. Both tracks stayed down and the tool stayed clear. The overload lost right-track support by 10 mm at about 12.65 s and struck the pad at about 13.83 s. No attachment stalled at relief before lift. The power limit does not keep the machine upright.
+The [whole-machine checks](../tests/test_world_hydraulic.py) cover 15 s on CPU and CUDA at 256 and 512 Hz. At 256 Hz on the CPU, the ordinary run braked after 1.54 m, rolled another 0.248 m, swung 90° and lowered the tip by 0.992 m. Both tracks stayed down and the tool stayed clear. The overload lost right-track support by 10 mm at about 12.65 s and struck the pad at about 13.84 s. No attachment stalled at relief before lift. The power limit does not keep the machine upright.
 
-The ordinary CPU run at 256 Hz used 98.9 kJ of shaft energy. On a 10° rigid grade the [parked belts](../tests/test_world_brake.py) rolled less than 0.04 mm each between 1 and 2 s. The base still slid 2.1 mm over that interval. Small positive flow requests can set the common pressure, so CPU and GPU differences can change pump losses. Treat short transients, skid turns, relief timing and the simulated load split as uncertain. There are no matching machine pressure and flow measurements here. The tests give no field performance or safe load rating.
+The ordinary CPU run at 256 Hz used 99.0 kJ of shaft energy. On a 10° rigid grade the [parked belts](../tests/test_world_brake.py) rolled less than 0.04 mm each between 1 and 2 s. The base still slid 2.1 mm over that interval. Small positive flow requests can set the common pressure, so CPU and GPU differences can change pump losses. Treat short transients, skid turns, relief timing and the simulated load split as uncertain. There are no matching machine pressure and flow measurements here. The tests give no field performance or safe load rating.
 
 ### Reading a recording
 
