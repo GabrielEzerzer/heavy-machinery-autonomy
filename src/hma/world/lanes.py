@@ -35,6 +35,20 @@ def any_lane(flag: wp.bool) -> wp.bool: ...
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
+for (int step = 16; step > 0; step /= 2) {
+    float other = __shfl_xor_sync(0xffffffffu, value, step);
+    value = other > value ? other : value;
+}
+#endif
+return value;
+""")
+def highest(value: float) -> float:
+    """The largest value of the lanes."""
+    ...
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
 for (int step = 16; step > 0; step /= 2)
     value += __shfl_xor_sync(0xffffffffu, value, step);
 #endif

@@ -11,11 +11,13 @@ import warp as wp
 
 from hma.world import flight
 from hma.world.cutting import _TIP, _WIDTH, _Advance
+from hma.world.lanes import LANES, highest
 from hma.world.shell import _start
 
 wp.set_module_options({"enable_backward": False})
 
 CLEARANCE = 0.01
+_GROUP = 8
 _LIP = np.array([[0.0, 0.0, 0.0], [-0.134, 0.0, -0.124]]) + np.array(_TIP)
 
 
@@ -37,39 +39,21 @@ def outline(points):
     )
 
 
-@wp.kernel
-def _highest(
-    height: wp.array3d(dtype=float),
-    compaction: wp.array3d(dtype=float),
-    pose: wp.array2d(dtype=wp.transform),
-    dx: float,
-    side: int,
-    ground: wp.array(dtype=float),
-):
-    w, u = wp.tid()
-    n = height.shape[1]
-    start = _start(pose[w, 1], dx, n, side)
-    i = start[0] + u
-    if i < 0 or i >= n:
-        return
-    top = wp.float32(-2.0)
-    for j in range(wp.max(0, start[1]), wp.min(n, start[1] + side)):
-        h = height[w, i, j]
-        c = compaction[w, i, j]
-        if not (wp.isfinite(h) and wp.isfinite(c) and c >= 0.0):
-            h = wp.inf
-        top = wp.max(top, h)
-    if top > ground[w]:
-        wp.atomic_max(ground, w, top)
+@wp.func
+def _surface(h: float, c: float):
+    return wp.where(wp.isfinite(h) and wp.isfinite(c) and c >= 0.0, h, wp.float32(wp.inf))
 
 
 @wp.kernel
 def _judge(
+    height: wp.array3d(dtype=float),
+    compaction: wp.array3d(dtype=float),
+    dx: float,
+    side: int,
     clearance: float,
     pose: wp.array2d(dtype=wp.transform),
     velocity: wp.array2d(dtype=wp.spatial_vector),
     corners: wp.array(dtype=wp.vec3),
-    ground: wp.array(dtype=float),
     uneven: wp.array(dtype=float),
     placed: wp.array(dtype=wp.transform),
     advance: wp.array(dtype=_Advance),
@@ -77,22 +61,35 @@ def _judge(
     state: flight.Flight,
     stored: wp.array(dtype=int),
     ceiling: wp.array(dtype=int),
-    dx: float,
     busy: wp.array(dtype=int),
     any_busy: wp.array(dtype=int),
     resistance: wp.array(dtype=float),
 ):
-    w = wp.tid()
-    bucket, before, prior = pose[w, 1], placed[w], advance[w]
+    """Share the soil within reach between lanes, then judge the site in the first of them."""
+    w, lane = wp.tid()
+    n, lanes = height.shape[1], wp.min(wp.block_dim(), LANES)
+    bucket = pose[w, 1]
+    start = _start(bucket, dx, n, side)
+    top = wp.float32(-2.0)
+    for first in range(lane, side * side, lanes * _GROUP):
+        for k in range(_GROUP):
+            cell = first + k * lanes
+            i, j = start[0] + cell // side, start[1] + cell % side
+            if cell < side * side and i >= 0 and i < n and j >= 0 and j < n:
+                top = wp.max(top, _surface(height[w, i, j], compaction[w, i, j]))
+    lowest = wp.float32(wp.inf)
+    for k in range(lane, corners.shape[0], lanes):
+        lowest = wp.min(lowest, wp.transform_point(bucket, corners[k])[2])
+    top, lowest = highest(top), -highest(-lowest)
+    if lane > 0:
+        return
+    before, prior = placed[w], advance[w]
     empty = inventory[w, 1] == wp.float64(0.0) and state.airborne[w] == wp.float64(0.0)
     for i in range(4):
         empty = empty and wp.isfinite(inventory[w, i]) and inventory[w, i] >= wp.float64(0.0)
     settled = prior.work == 0.0 and wp.length_sq(prior.direction) == 0.0
     settled = settled and stored[w] == 0 and ceiling[w] == 0
     settled = settled and state.live[w] == 0 and state.error[w] == 0
-    lowest = wp.float32(wp.inf)
-    for k in range(corners.shape[0]):
-        lowest = wp.min(lowest, wp.transform_point(bucket, corners[k])[2])
     near = wp.bool(True)
     if wp.length_sq(wp.transform_get_rotation(before)) > 0.0:
         span = wp.transform_vector(bucket, wp.vec3(0.0, 1.0, 0.0))
@@ -104,7 +101,7 @@ def _judge(
         near = moved < dx
     place, turn = wp.transform_get_translation(bucket), wp.transform_get_rotation(bucket)
     known = wp.isfinite(place) and wp.isfinite(turn) and wp.isfinite(velocity[w, 1])
-    clear = lowest - clearance > ground[w] + wp.max(0.0, uneven[w])
+    clear = lowest - clearance > top + wp.max(0.0, uneven[w])
     if known and empty and settled and near and clear:
         busy[w] = 0
         resistance[w] = 0.0
@@ -118,20 +115,17 @@ class Idle:
         t, tool, bed, device = terrain, terrain.tool, terrain.shell.bed, terrain.device
         self.busy = wp.ones(t.count, dtype=int, device=device)
         self.any = wp.ones(1, dtype=int, device=device)
-        self.ground = wp.empty(t.count, dtype=float, device=device)
         self.clearance = CLEARANCE
         corners = wp.array(outline(t.shell.points.numpy()), dtype=wp.vec3, device=device)
         side = bed.flow.shape[1]
-        self._shape = t.count, side
-        self._soil = [t.height, t.compaction, t.pose, t.dx, side, self.ground]
-        self._machine = [t.pose, t.velocity, corners, self.ground, tool.uneven, tool._previous]
-        self._machine += [tool._advance, tool.inventory, tool._flight, bed.has_stored]
-        self._machine += [t.slopes._dirty_ceiling, t.dx, self.busy, self.any, t.resistance]
+        self._soil = [t.height, t.compaction, t.dx, side]
+        self._machine = [t.pose, t.velocity, corners, tool.uneven, tool._previous, tool._advance]
+        self._machine += [tool.inventory, tool._flight, bed.has_stored, t.slopes._dirty_ceiling]
+        self._machine += [self.busy, self.any, t.resistance]
 
     def look(self):
         """Mark the busy sites for this step from the soil and poses it starts with."""
-        device = self.busy.device
-        self.ground.fill_(-2.0)
         self.any.zero_()
-        wp.launch(_highest, self._shape, self._soil, device=device)
-        wp.launch(_judge, len(self.busy), [self.clearance, *self._machine], device=device)
+        inputs = [*self._soil, self.clearance, *self._machine]
+        shape = {"dim": len(self.busy), "block_dim": LANES, "device": self.busy.device}
+        wp.launch_tiled(_judge, inputs=inputs, **shape)
