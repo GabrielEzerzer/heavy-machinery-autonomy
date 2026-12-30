@@ -40,6 +40,17 @@ class Launch:
 
 
 @wp.struct
+class Release:
+    """What a site lets go of in a step, gathered before it is stored."""
+
+    launch: Launch
+    airborne: F
+    phase: F
+    cursor: int
+    live: int
+
+
+@wp.struct
 class Flight:
     launch: wp.array(dtype=Launch)
     particles: wp.array3d(dtype=F)
@@ -74,35 +85,47 @@ def allocate(count, dt, device):
 
 
 @wp.func
+def held(state: Flight, w: int):
+    """What the slots of the next packets hold. They are free unless the buffer has run over."""
+    out = _Masses()
+    first = state.cursor[w]
+    for lane in range(STREAMS):
+        out[lane] = state.particles[w, first + lane, 3]
+    return out
+
+
+@wp.func
 def emit(
     state: Flight,
     w: int,
     lane: int,
+    old: F,
+    release: Release,
     point: wp.vec3d,
     speed: wp.vec3d,
     mass: F,
     outward: wp.vec3,
 ):
-    k = state.cursor[w] + lane
-    if state.particles[w, k, 3] != F(0.0):
+    out = release
+    if old != F(0.0):
         state.error[w] = 2
-        return
+        return out
+    k = release.cursor + lane
     for axis in range(3):
         state.particles[w, k, axis] = point[axis]
     state.particles[w, k, 3] = mass
     state.velocity[w, k] = speed
     state.outward[w, k] = wp.vec2(outward[0], outward[1])
-    state.airborne[w] += mass
-    state.live[w] += 1
-    launch = state.launch[w]
+    out.airborne += mass
+    out.live += 1
     if lane >= 2:
-        launch.dumped += mass
+        out.launch.dumped += mass
     else:
-        launch.spill_end = state.cursor[w] + 2
+        out.launch.spill_end = release.cursor + 2
     momentum = mass * speed
-    launch.momentum += momentum
-    launch.angular += wp.cross(point, momentum)
-    state.launch[w] = launch
+    out.launch.momentum += momentum
+    out.launch.angular += wp.cross(point, momentum)
+    return out
 
 
 @wp.func

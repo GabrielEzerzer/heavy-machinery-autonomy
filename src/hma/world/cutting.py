@@ -29,6 +29,13 @@ _SAMPLES = _SIDE**2
 _TEETH = 34
 _LANES = 256
 _CELLS = 128
+_SUMS = 6
+_TERMS = 8
+_MARKS = 32
+_TERM_COUNT = _CELLS * _TERMS
+_MARK_COUNT = _CELLS + 2
+_SUM_COUNT = 2 * _SUMS
+_Column = wp.types.vector(length=_SAMPLES, dtype=float)
 
 
 @wp.struct
@@ -102,6 +109,13 @@ class _Cell:
     last: float
     invalid: int
     uneven: float
+
+
+@wp.struct
+class _Stroke:
+    start: wp.transform
+    edge: wp.vec3
+    box: wp.vec4i
 
 
 @wp.struct
@@ -198,15 +212,17 @@ def _resistance(
     if x < 0 or x >= n * _SIDE or y < 0 or y >= n * _SIDE:
         return wp.spatial_vector()
     i, j = x // _SIDE, y // _SIDE
+    index = (x % _SIDE) * _SIDE + y % _SIDE
     top = bed.height[w, i, j]
     shortening = bed.compaction[w, i, j]
+    local = bed.subcells[w, i, j, index]
+    mean = bed.subcells[w, i, j, _SAMPLES]
     if not wp.isfinite(top) or not wp.isfinite(shortening) or shortening < 0.0:
         error[w] = 1
         return wp.spatial_vector()
     if top <= -2.0:
         return wp.spatial_vector()
-    index = (x % _SIDE) * _SIDE + y % _SIDE
-    surface = _surface(bed.subcells[w, i, j, index], bed.subcells[w, i, j, _SAMPLES], top)
+    surface = _surface(local, mean, top)
     floor = wp.max(-2.0, point[2])
     depth = wp.max(0.0, surface - floor)
     strain = shortening / (top + 2.0)
@@ -253,6 +269,9 @@ def _cell(
     top = bed.height[w, i, j]
     mean = bed.subcells[w, i, j, _SAMPLES]
     shortening = bed.compaction[w, i, j]
+    column = _Column()
+    for k in range(_SAMPLES):
+        column[k] = bed.subcells[w, i, j, k]
     if not wp.isfinite(top) or not wp.isfinite(shortening) or shortening < 0.0:
         out.invalid = 1
         return out
@@ -269,8 +288,8 @@ def _cell(
     peak = wp.float32(-2.0)
     spill = wp.vec2d()
     extra = wp.vec2d()
-    for k in range(bed.subcells.shape[3] - 1):
-        local = bed.subcells[w, i, j, k]
+    for k in range(_SAMPLES):
+        local = column[k]
         if top != mean:
             local = _surface(local, mean, top)
             if commit:
@@ -333,47 +352,100 @@ def _cell(
 
 
 @wp.func
+def _stroke(bed: _Bed, start: wp.transform, edge: wp.vec3, span: wp.vec3):
+    out = _Stroke()
+    out.start = start
+    out.edge = edge
+    out.box = _box(start, edge, span, bed.dx, bed.height.shape[1])
+    return out
+
+
+@wp.func
 def _sweep(
     bed: _Bed,
     error: wp.array(dtype=int),
-    cells: Any,
+    terms: Any,
+    marks: Any,
+    sums: Any,
     w: int,
     lane: int,
-    previous: wp.transform,
-    edge: wp.vec3,
+    one: _Stroke,
+    two: _Stroke,
     lip: _Lip,
     commit: bool,
 ):
-    """Work out the cells side by side. The first lane adds them in order and has the result."""
-    box = _box(previous, edge, lip.span, bed.dx, bed.height.shape[1])
-    total = box[2] * box[3]
-    result = _Sweep()
-    reach = wp.float32(0.0)
-    last = wp.float32(0.0)
+    """Work out the cells of two strokes side by side, then the sums side by side, each in order."""
+    lanes = wp.block_dim()
+    split = one.box[2] * one.box[3]
+    total = split + two.box[2] * two.box[3]
+    for part in range(lane, 2 * _SUMS, lanes):
+        _put(sums, part, wp.float64(0.0))
+    for part in range(lane, 2, lanes):
+        _put(marks, _CELLS + part, wp.vec3())
+    _wait()
     for first in range(0, total, _CELLS):
         count = wp.min(_CELLS, total - first)
-        for item in range(lane, count, wp.block_dim()):
-            i, j = box[0] + (first + item) // box[3], box[1] + (first + item) % box[3]
-            _put(cells, item, _cell(bed, w, i, j, previous, edge, lip, commit))
+        for item in range(lane, count, lanes):
+            k = first + item
+            second = k >= split
+            box = wp.where(second, two.box, one.box)
+            k = wp.where(second, k - split, k)
+            start = wp.where(second, two.start, one.start)
+            edge = wp.where(second, two.edge, one.edge)
+            i, j = box[0] + k // box[3], box[1] + k % box[3]
+            cell = _cell(bed, w, i, j, start, edge, lip, commit)
+            if cell.invalid != 0:
+                error[w] = 1
+            if commit and cell.uneven > 0.0:
+                wp.atomic_max(bed.uneven, w, cell.uneven)
+            at = item * _TERMS
+            _put(terms, at, cell.amount)
+            _put(terms, at + 1, cell.captured)
+            _put(terms, at + 2, cell.spill[0])
+            _put(terms, at + 3, cell.spill[1])
+            _put(terms, at + 4, cell.extra[0])
+            _put(terms, at + 5, cell.extra[1])
+            _put(terms, at + 6, cell.share)
+            _put(terms, at + 7, wp.float64(1.0))
+            _put(marks, item, wp.vec3(float(cell.samples), cell.last, cell.reach))
         _wait()
-        if lane == 0:
-            for item in range(count):
-                cell = cells[item]
-                if cell.invalid != 0:
-                    error[w] = 1
-                result.samples += cell.samples
-                last = wp.max(last, cell.last)
-                reach = wp.max(reach, cell.reach)
-                if commit:
-                    bed.uneven[w] = wp.max(bed.uneven[w], cell.uneven)
-                if cell.amount != wp.float64(0.0):
-                    result.cut += cell.amount
-                    result.scoop += cell.amount * cell.captured
-                    result.spill += cell.spill * cell.share
-                    result.extra += cell.extra * cell.share
+        middle = wp.clamp(split - first, 0, count)
+        for part in range(lane, _MARKS + 2, lanes):
+            stroke = part // _SUMS if part < _MARKS else part - _MARKS
+            if stroke > 1:
+                continue
+            begin, end = wp.where(stroke == 0, 0, middle), wp.where(stroke == 0, middle, count)
+            if part < _MARKS:
+                term = part % _SUMS
+                left = wp.where(term == 1, 0, term)
+                right = wp.where(term == 0, 7, wp.where(term == 1, 1, 6))
+                value = sums[part]
+                for item in range(begin, end):
+                    value += terms[item * _TERMS + left] * terms[item * _TERMS + right]
+                _put(sums, part, value)
+            else:
+                mark = marks[_CELLS + stroke]
+                for item in range(begin, end):
+                    other = marks[item]
+                    samples = mark[0] + other[0]
+                    mark = wp.max(mark, other)
+                    mark[0] = samples
+                _put(marks, _CELLS + stroke, mark)
         _wait()
-    result.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (last - reach))
-    return result
+
+
+@wp.func
+def _swept(sums: Any, marks: Any, stroke: int):
+    at = stroke * _SUMS
+    mark = marks[_CELLS + stroke]
+    out = _Sweep()
+    out.cut = sums[at]
+    out.scoop = sums[at + 1]
+    out.spill = wp.vec2d(sums[at + 2], sums[at + 3])
+    out.extra = wp.vec2d(sums[at + 4], sums[at + 5])
+    out.samples = int(mark[0])
+    out.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (mark[1] - mark[2]))
+    return out
 
 
 @wp.kernel
@@ -444,15 +516,18 @@ def _aim(
 def _pour(
     state: flight.Flight,
     w: int,
+    held: Any,
+    release: flight.Release,
     opening: wp.vec3d,
     width: wp.vec3d,
     speed: wp.vec3d,
     omega: wp.vec3d,
     mass: F,
 ):
-    t = state.phase[w] + _PHASE_STEP
+    out = release
+    t = release.phase + _PHASE_STEP
     t -= wp.floor(t)
-    state.phase[w] = t
+    out.phase = t
     residual = (t * t * t - t) / F(12.0)
     shift = F(2.0) * residual / (F(1.0) + wp.sqrt(F(1.0) - t * residual))
     inner = t + shift
@@ -467,8 +542,11 @@ def _pour(
         arm = width * (radii[pair] / F(8.0))
         change = wp.cross(omega, arm)
         lane = 2 + 2 * pair
-        flight.emit(state, w, lane, opening - arm, speed - change, packet, wp.vec3())
-        flight.emit(state, w, lane + 1, opening + arm, speed + change, packet, wp.vec3())
+        point, pace = opening - arm, speed - change
+        out = flight.emit(state, w, lane, held[lane], out, point, pace, packet, wp.vec3())
+        point, pace, lane = opening + arm, speed + change, lane + 1
+        out = flight.emit(state, w, lane, held[lane], out, point, pace, packet, wp.vec3())
+    return out
 
 
 @wp.func
@@ -501,7 +579,9 @@ def _cut(
 ):
     """Cut along the lip. One lane decides, and all of them read and change the soil."""
     lanes, first = wp.block_dim(), lane == 0
-    cells = wp.tile_empty(shape=_CELLS, dtype=_Cell, storage="shared")
+    terms = wp.tile_empty(shape=_TERM_COUNT, dtype=wp.float64, storage="shared")
+    marks = wp.tile_empty(shape=_MARK_COUNT, dtype=wp.vec3, storage="shared")
+    sums = wp.tile_empty(shape=_SUM_COUNT, dtype=wp.float64, storage="shared")
     readings = wp.tile_empty(shape=_TEETH, dtype=wp.spatial_vector, storage="shared")
     cutting = wp.tile_empty(shape=1, dtype=int, storage="shared")
     dx, kg_per_m = bed.dx, bed.kg_per_m
@@ -512,20 +592,25 @@ def _cut(
     mouth = wp.transform_vector(bucket, wp.vec3(1.0, 0.0, 0.0))
     origin = wp.transform_get_translation(bucket)
     twist = velocity[w, 1]
-    valid = wp.isfinite(edge) and wp.isfinite(twist) and wp.isfinite(state.airborne[w])
+    path, prior = paths[w], advance[w]
+    stock = wp.vec4d(inventory[w, 0], inventory[w, 1], inventory[w, 2], inventory[w, 3])
+    release = flight.Release()
+    release.airborne = state.airborne[w]
+    release.phase = state.phase[w]
+    release.cursor = state.cursor[w]
+    release.live = state.live[w]
+    valid = wp.isfinite(edge) and wp.isfinite(twist) and wp.isfinite(release.airborne)
     _wait()
-    if first:
-        state.launch[w] = flight.Launch()
-        if not stopped and not valid:
-            state.error[w] = 1
     if stopped or not valid:
+        if first:
+            state.launch[w] = flight.Launch()
+            if not stopped:
+                state.error[w] = 1
         return
-    path = paths[w]
     tip_speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), edge - origin)
-    if first:
-        state.launch[w].cutter = wp.vec3d(path.cutter)
-        state.launch[w].side = wp.vec3d(0.485 * span)
-        state.launch[w].speed = wp.vec3d(tip_speed)
+    release.launch.cutter = wp.vec3d(path.cutter)
+    release.launch.side = wp.vec3d(0.485 * span)
+    release.launch.speed = wp.vec3d(tip_speed)
     centre = path.centre
     outlet = wp.transform_vector(bucket, _TIP - _CENTRE)
     opening = edge
@@ -534,7 +619,7 @@ def _cut(
         outlet = -_CENTRE[0] * mouth
         opening = origin + centre + outlet
     down = -wp.normalize(outlet)[2]
-    carried = inventory[w, 1]
+    carried = stock[1]
     slope = wp.sqrt(wp.max(0.0, 1.0 - down * down))
     slide = _G * (down - soil.friction * slope)
     if not through_mouth and soil.hold_force > 0.0:
@@ -554,18 +639,19 @@ def _cut(
     scoop = wp.float64(0.0)
     if path.has_previous and path.swept:
         lip = path.lip
-        prior = advance[w]
         available = room / kg_per_m if slide <= 0.0 else wp.float64(0.0)
         normal, step, start = path.normal, path.step, path.start
-        actual = _sweep(bed, state.error, cells, w, lane, start, edge, lip, False)
-        strip = _Sweep()
+        stroke = _stroke(bed, start, edge, span)
+        ahead = _Stroke()
         if path.strip:
-            strip = _sweep(bed, state.error, cells, w, lane, previous[w], path.ahead, lip, False)
+            ahead = _stroke(bed, previous[w], path.ahead, span)
+        _sweep(bed, state.error, terms, marks, sums, w, lane, stroke, ahead, lip, False)
         credit = wp.float32(0.0)
         reserved = wp.float64(0.0)
         charge = wp.float32(0.0)
         offset = wp.float32(0.0)
         if first:
+            actual, strip = _swept(sums, marks, 0), _swept(sums, marks, 1)
             if path.resumed:
                 credit = prior.work
                 reserved = wp.min(prior.reserved, available)
@@ -606,9 +692,9 @@ def _cut(
             _put(cutting, 0, int(cut > wp.float64(0.0)))
         _wait()
         if cutting[0] != 0:
-            removed = _sweep(bed, state.error, cells, w, lane, start, edge, lip, True)
+            _sweep(bed, state.error, terms, marks, sums, w, lane, stroke, _Stroke(), lip, True)
             if first and bed_change:
-                bed_change[w] -= removed.cut
+                bed_change[w] -= sums[0]
         if first and path.moving and (charge > 0.0 or (path.local and not path.aligned)):
             advance[w].direction = path.direction
             limit = charge * dx / step
@@ -655,27 +741,32 @@ def _cut(
         dumped = wp.min(carried, wp.float64(flow * dt))
     taken, captured, spill = _share(kg_per_m, cut, scoop, room)
     carried += captured - dumped
+    held = flight.held(state, w)
     if spill > wp.float64(0.0):
         for side in range(2):
             outward = (float(side) * 2.0 - 1.0) * span
             point = path.cutter + 0.485 * outward
             speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), point - origin)
             half = spill / wp.float64(2.0)
-            flight.emit(state, w, side, wp.vec3d(point), wp.vec3d(speed), half, outward)
+            at, pace = wp.vec3d(point), wp.vec3d(speed)
+            release = flight.emit(state, w, side, held[side], release, at, pace, half, outward)
     if dumped > wp.float64(0.0):
         exit_speed = wp.sqrt(2.0 * slide * wp.length(outlet))
         speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), opening - origin)
         speed += exit_speed * wp.normalize(outlet)
         spin = wp.vec3d(wp.spatial_top(twist))
-        _pour(state, w, wp.vec3d(opening), width, wp.vec3d(speed), spin, dumped)
+        out, pace = wp.vec3d(opening), wp.vec3d(speed)
+        release = _pour(state, w, held, release, out, width, pace, spin, dumped)
+        state.phase[w] = release.phase
     if spill + dumped > wp.float64(0.0):
-        state.cursor[w] = (state.cursor[w] + flight.STREAMS) % state.particles.shape[1]
-    inventory[w, 0] += taken
-    inventory[w, 1] = carried
-    inventory[w, 2] += spill
-    inventory[w, 3] += dumped
+        state.cursor[w] = (release.cursor + flight.STREAMS) % state.particles.shape[1]
+        state.airborne[w] = release.airborne
+        state.live[w] = release.live
+    state.launch[w] = release.launch
+    stock = wp.vec4d(stock[0] + taken, carried, stock[2] + spill, stock[3] + dumped)
     for i in range(4):
-        if not wp.isfinite(inventory[w, i]) or inventory[w, i] < wp.float64(0.0):
+        inventory[w, i] = stock[i]
+        if not wp.isfinite(stock[i]) or stock[i] < wp.float64(0.0):
             state.error[w] = 1
     weight = wp.vec3(0.0, 0.0, -_G * float(carried))
     wrench[w, 1] = contact + wp.spatial_vector(wp.cross(centre, weight), weight)
