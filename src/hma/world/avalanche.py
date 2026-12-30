@@ -8,6 +8,7 @@ import numpy as np
 import warp as wp
 
 from hma.world.cutting import _TIP, _WIDTH
+from hma.world.lanes import wait_block
 from hma.world.material import SAND
 from hma.world.shell import _start
 
@@ -19,6 +20,8 @@ _UNITS = 2.0**23
 _DIAGONAL = math.sqrt(2)
 _REACH = 2.0
 _BLOCK = 16
+_LANES = 256
+_Strip = wp.types.vector(length=_BLOCK + 2, dtype=float)
 
 
 @wp.struct
@@ -224,36 +227,90 @@ def _mark(s: _Slope, w: int, i: int, j: int, bits: int):
         s.strips[w, wp.atomic_add(s.strip_count, w, 1)] = wp.vec3i(i, j, bits)
 
 
+@wp.func
+def _uneven(
+    s: _Slope,
+    a0: float,
+    b0: float,
+    c0: float,
+    a1: float,
+    b1: float,
+    c1: float,
+    a2: float,
+    b2: float,
+    c2: float,
+):
+    """Whether soil at b1 may slide to or from one of its eight neighbours."""
+    lo = wp.min(wp.min(wp.min(a0, b0), wp.min(c0, a1)), wp.min(wp.min(c1, a2), wp.min(b2, c2)))
+    hi = wp.max(wp.max(wp.max(a0, b0), wp.max(c0, a1)), wp.max(wp.max(c1, a2), wp.max(b2, c2)))
+    return hi - b1 > s.rise or b1 - lo > s.rise or _negative_zero(b1)
+
+
+@wp.func
+def _store(
+    s: _Slope,
+    w: int,
+    lane: int,
+    step: wp.vec2i,
+    with_pose: int,
+    lanes: int,
+    bed_change: wp.array(dtype=wp.float64),
+):
+    """Write the moved soil back once every column has been compared."""
+    if lane == 0 and with_pose != 0:
+        s.dirty_ceiling[w] = s.has_ceiling[w]
+    slid = wp.float64(0.0)
+    for k in range(lane, s.strip_count[w], lanes):
+        strip = s.strips[w, k]
+        for bit in range(_BLOCK):
+            if (strip[2] & (1 << bit)) != 0:
+                i, j = strip[0] + bit * step[0], strip[1] + bit * step[1]
+                updated = s.surface[w, i, j]
+                slid += wp.float64(updated[0]) - wp.float64(s.height[w, i, j])
+                slid += wp.float64(updated[1]) - wp.float64(s.compaction[w, i, j])
+                s.height[w, i, j] = updated[0]
+                s.compaction[w, i, j] = updated[1]
+    if bed_change and slid != wp.float64(0.0):
+        wp.atomic_add(bed_change, w, slid)
+
+
 @wp.kernel
-def _relax_cuda(s: _Slope, pose: wp.array2d(dtype=wp.transform)):
-    w, strip, j = wp.tid()
+def _relax_cuda(
+    s: _Slope,
+    pose: wp.array2d(dtype=wp.transform),
+    with_pose: int,
+    bed_change: wp.array(dtype=wp.float64),
+):
+    w, lane = wp.tid()
     if s.clock[w] != 0:
         return
-    n = s.height.shape[1]
-    i0 = strip * _BLOCK
-    before = wp.max(0, i0 - 1)
-    jm = wp.max(0, j - 1)
-    jp = wp.min(s.height.shape[2] - 1, j + 1)
-    a0 = s.height[w, before, jm]
-    b0 = s.height[w, before, j]
-    c0 = s.height[w, before, jp]
-    a1 = s.height[w, i0, jm]
-    b1 = s.height[w, i0, j]
-    c1 = s.height[w, i0, jp]
+    n, m = s.height.shape[1], s.height.shape[2]
     origin = _window(s, pose, w)
-    bits = wp.int32(0)
-    for i in range(i0, wp.min(i0 + _BLOCK, n)):
-        after = wp.min(n - 1, i + 1)
-        a2 = s.height[w, after, jm]
-        b2 = s.height[w, after, j]
-        c2 = s.height[w, after, jp]
-        lo = wp.min(wp.min(wp.min(a0, b0), wp.min(c0, a1)), wp.min(wp.min(c1, a2), wp.min(b2, c2)))
-        hi = wp.max(wp.max(wp.max(a0, b0), wp.max(c0, a1)), wp.max(wp.max(c1, a2), wp.max(b2, c2)))
-        if hi - b1 > s.rise or b1 - lo > s.rise or _negative_zero(b1):
-            bits |= _settle(s, w, i, j, b1, origin) << (i - i0)
-        a0, b0, c0 = a1, b1, c1
-        a1, b1, c1 = a2, b2, c2
-    _mark(s, w, i0, j, bits)
+    for k in range(lane, (n + _BLOCK - 1) // _BLOCK * m, wp.block_dim()):
+        i0, j = k // m * _BLOCK, k % m
+        jm, jp = wp.max(0, j - 1), wp.min(m - 1, j + 1)
+        a, b, c = _Strip(), _Strip(), _Strip()
+        for r in range(_BLOCK // 2 + 1):
+            for half in range(2):
+                q = r + half * (_BLOCK // 2 + 1)
+                i = wp.clamp(i0 + q - 1, 0, n - 1)
+                a[q] = s.height[w, i, jm]
+                b[q] = s.height[w, i, j]
+                c[q] = s.height[w, i, jp]
+        steep = wp.int32(0)
+        for r in range(_BLOCK):
+            above = _uneven(
+                s, a[r], b[r], c[r], a[r + 1], b[r + 1], c[r + 1], a[r + 2], b[r + 2], c[r + 2]
+            )
+            if above and i0 + r < n:
+                steep |= 1 << r
+        bits = wp.int32(0)
+        for r in range(wp.where(steep != 0, _BLOCK, 0)):
+            if steep & (1 << r):
+                bits |= _settle(s, w, i0 + r, j, s.height[w, i0 + r, j], origin) << r
+        _mark(s, w, i0, j, bits)
+    wait_block()
+    _store(s, w, lane, wp.vec2i(1, 0), with_pose, wp.block_dim(), bed_change)
 
 
 @wp.kernel
@@ -279,13 +336,7 @@ def _relax_cpu(s: _Slope, pose: wp.array2d(dtype=wp.transform)):
             a2 = s.height[w, im, after]
             b2 = s.height[w, i, after]
             c2 = s.height[w, ip, after]
-            lo = wp.min(
-                wp.min(wp.min(a0, b0), wp.min(c0, a1)), wp.min(wp.min(c1, a2), wp.min(b2, c2))
-            )
-            hi = wp.max(
-                wp.max(wp.max(a0, b0), wp.max(c0, a1)), wp.max(wp.max(c1, a2), wp.max(b2, c2))
-            )
-            if hi - b1 > s.rise or b1 - lo > s.rise or _negative_zero(b1):
+            if _uneven(s, a0, b0, c0, a1, b1, c1, a2, b2, c2):
                 bits |= _settle(s, w, i, j, b1, origin) << (j - j0)
             a0, b0, c0 = a1, b1, c1
             a1, b1, c1 = a2, b2, c2
@@ -293,27 +344,10 @@ def _relax_cpu(s: _Slope, pose: wp.array2d(dtype=wp.transform)):
 
 
 @wp.kernel
-def _commit(
-    s: _Slope, step: wp.vec2i, with_pose: int, lanes: int, bed_change: wp.array(dtype=wp.float64)
-):
-    w, lane = wp.tid()
-    if s.clock[w] != 0:
-        return
-    if lane == 0 and with_pose != 0:
-        s.dirty_ceiling[w] = s.has_ceiling[w]
-    slid = wp.float64(0.0)
-    for k in range(lane, s.strip_count[w], lanes):
-        strip = s.strips[w, k]
-        for bit in range(_BLOCK):
-            if (strip[2] & (1 << bit)) != 0:
-                i, j = strip[0] + bit * step[0], strip[1] + bit * step[1]
-                updated = s.surface[w, i, j]
-                slid += wp.float64(updated[0]) - wp.float64(s.height[w, i, j])
-                slid += wp.float64(updated[1]) - wp.float64(s.compaction[w, i, j])
-                s.height[w, i, j] = updated[0]
-                s.compaction[w, i, j] = updated[1]
-    if bed_change and slid != wp.float64(0.0):
-        wp.atomic_add(bed_change, w, slid)
+def _commit(s: _Slope, with_pose: int, bed_change: wp.array(dtype=wp.float64)):
+    w = wp.tid()
+    if s.clock[w] == 0:
+        _store(s, w, 0, wp.vec2i(0, 1), with_pose, 1, bed_change)
 
 
 class Avalanche:
@@ -348,7 +382,6 @@ class Avalanche:
         cuda = self.device.is_cuda
         self._steel_lanes = min(4096, max(512, 8192 // count)) if cuda else 1
         self._prep_lanes = 256 if cuda else 1
-        self._commit_lanes = 512 if cuda else 1
 
     def apply(self, height, compaction, pose=None, points=None):
         self.tick()
@@ -374,14 +407,13 @@ class Avalanche:
         count, n, _ = height.shape
         self._slope.height, self._slope.compaction = height, compaction
         active = self._dummy_pose if pose is None else pose
+        inputs = [self._slope, active, int(pose is not None), self.change]
         if self.device.is_cuda:
-            self._launch(_relax_cuda, (count, math.ceil(n / _BLOCK), n), active)
-            step = wp.vec2i(1, 0)
+            shape = {"dim": count, "block_dim": _LANES, "device": self.device}
+            wp.launch_tiled(_relax_cuda, inputs=inputs, **shape)
         else:
             self._launch(_relax_cpu, (count, n), active)
-            step = wp.vec2i(0, 1)
-        lanes = self._commit_lanes
-        self._launch(_commit, (count, lanes), step, int(pose is not None), lanes, self.change)
+            self._launch(_commit, count, *inputs[2:])
 
     def reset(self, mask=None):
         if mask is None:
