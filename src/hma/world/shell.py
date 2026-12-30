@@ -27,6 +27,7 @@ _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _LANES = 256
 _WARP = 32
 _WARPS = _LANES // _WARP
+STEEL_BLOCK = 16
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
 _Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
@@ -85,6 +86,15 @@ class _Reaction:
     stored: int
 
 
+@wp.struct
+class Steel:
+    """Every sample of the bucket in blocks of neighbours, each with the box around it."""
+
+    points: wp.array(dtype=wp.vec3)
+    centre: wp.array(dtype=wp.vec3)
+    half: wp.array(dtype=wp.vec3)
+
+
 @wp.func
 def _start(bucket: wp.transform, dx: float, n: int, side: int):
     p = wp.transform_get_translation(bucket)
@@ -136,6 +146,21 @@ def _samples(model, spacing):
     h = 1.0 / v[face]
     weight *= h * np.where(t == 0, 1 - h / 3, np.where(t == 1, h / 3, 2 * (1 - t)))
     return points, area[face] * weight[:, None]
+
+
+def _steel(points, device):
+    """Order the samples along a Z-shaped curve, so that a block of them lies close together."""
+    place = np.floor((points - points.min(axis=0)) / 0.004).astype(np.int64)
+    code = sum(((place >> bit) & 1) << (3 * bit + 2 - np.arange(3)) for bit in range(10))
+    points = points[np.argsort(code.sum(axis=1), kind="stable")]
+    points = np.pad(points, ((0, -len(points) % STEEL_BLOCK), (0, 0)), mode="edge")
+    block = points.reshape(-1, STEEL_BLOCK, 3).astype(float)
+    low, high = block.min(axis=1), block.max(axis=1)
+    steel = Steel()
+    steel.points = wp.array(points, dtype=wp.vec3, device=device)
+    steel.centre = wp.array(0.5 * (low + high), dtype=wp.vec3, device=device)
+    steel.half = wp.array(0.5 * (high - low), dtype=wp.vec3, device=device)
+    return steel
 
 
 def _panels(points, areas, size):
@@ -709,8 +734,8 @@ class Shell:
     def __init__(self, model, count, dx, dt, device, soil=SAND):
         dense = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
         points, areas, spans, probes = _panels(*dense, dx / 2)
-        steel = np.unique(_samples(model, dx / 2)[0].round(6), axis=0)
-        self.steel = wp.array(steel, dtype=wp.vec3, device=device)
+        steel = np.unique(dense[0].astype(np.float32), axis=0)
+        self.steel = _steel(steel, device)
         self.probes = wp.array(probes, dtype=wp.vec4, device=device)
         self.spans = wp.array(spans, dtype=_Span, device=device)
         self.points = wp.array(points, dtype=wp.vec3, device=device)

@@ -194,7 +194,7 @@ def _lowered(model, part, joints):
     """A cone of soil under a part of the bucket, which comes down on its top."""
     joints = np.asarray(joints, float)
     pose, _ = _motion(model, [joints])
-    steel = Terrain(model, 1, DX, "cpu").shell.points.numpy()
+    steel = Terrain(model, 1, DX, "cpu").shell.steel.points.numpy()
     x, z = POINTS[part]
     near = np.hypot(steel[:, 0] - x, steel[:, 2] - z) < 0.25
     if part == "side":
@@ -285,7 +285,7 @@ def test_a_lip_that_rises_as_it_rolls_is_not_skipped(model, device, roll):
     """The cut looks one cell ahead from the old height of the lip with its new sideways tilt."""
     pose, velocity = _motion(model, np.radians([[0.0, -25, 147, -31]] * 2))
     pair = Pair(model, [_flat()], device)
-    steel, lip = outline(pair.terrains[0].shell.points.numpy()), np.array([0, 0, 1.23])
+    steel, lip = outline(pair.terrains[0].shell.steel.points.numpy()), np.array([0, 0, 1.23])
     x, y, z, w = pose[1, 1, 3:]
     s, c = np.sin(roll / 2), np.cos(roll / 2)
     pose[1, 1, 3:] = [c * x + s * w, c * y - s * z, c * z + s * y, c * w - s * x]

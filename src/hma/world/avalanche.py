@@ -10,7 +10,7 @@ import warp as wp
 from hma.world.cutting import _TIP, _WIDTH
 from hma.world.lanes import wait_block
 from hma.world.material import SAND
-from hma.world.shell import _start
+from hma.world.shell import STEEL_BLOCK, Steel, _start
 
 wp.set_module_options({"enable_backward": False})
 
@@ -19,6 +19,7 @@ _DIFFUSIVITY = math.sqrt(9.81 * 0.05**3)
 _UNITS = 2.0**23
 _DIAGONAL = math.sqrt(2)
 _REACH = 2.0
+_CLEAR = 1.0e-4
 _BLOCK = 16
 _LANES = 256
 _Strip = wp.types.vector(length=_BLOCK + 2, dtype=float)
@@ -105,10 +106,47 @@ def _prep_ceiling(s: _Slope, pose: wp.array2d(dtype=wp.transform), lanes: int):
         wp.atomic_max(s.window_max, w, top)
 
 
+@wp.func
+def _hold(s: _Slope, w: int, p: wp.vec3, top: float, origin: wp.vec2i):
+    """Lower the ceiling of the column a point of steel stands in."""
+    n, side = s.height.shape[1], s.ceiling.shape[1]
+    i = int(wp.floor(p[0] / s.dx + 0.5 * float(n)))
+    j = int(wp.floor(p[1] / s.dx + 0.5 * float(n)))
+    if i >= 0 and j >= 0 and i < n and j < n:
+        u = i - origin[0]
+        v = j - origin[1]
+        if p[2] <= top and u >= 0 and u < side and v >= 0 and v < side:
+            if p[2] < s.ceiling[w, u, v]:
+                wp.atomic_min(s.ceiling, w, u, v, p[2])
+            return 1
+    return 0
+
+
+@wp.func
+def _spare(s: _Slope, w: int, p: wp.vec3, reach: wp.vec3, top: float, origin: wp.vec2i):
+    """Whether a box is above the soil or no lower than what its columns already hold."""
+    low = p[2] - reach[2]
+    if low > top:
+        return True
+    n, side = s.height.shape[1], s.ceiling.shape[1]
+    i0 = int(wp.floor((p[0] - reach[0]) / s.dx + 0.5 * float(n)))
+    i1 = int(wp.floor((p[0] + reach[0]) / s.dx + 0.5 * float(n)))
+    j0 = int(wp.floor((p[1] - reach[1]) / s.dx + 0.5 * float(n)))
+    j1 = int(wp.floor((p[1] + reach[1]) / s.dx + 0.5 * float(n)))
+    if i1 - i0 > 1 or j1 - j0 > 1:
+        return False
+    for k in range(4):
+        i, j = wp.where(k < 2, i0, i1), wp.where(k % 2 == 0, j0, j1)
+        u, v = i - origin[0], j - origin[1]
+        if i >= 0 and j >= 0 and i < n and j < n:
+            if u >= 0 and u < side and v >= 0 and v < side and s.ceiling[w, u, v] > low:
+                return False
+    return True
+
+
 @wp.kernel
-def _steel(
-    s: _Slope, pose: wp.array2d(dtype=wp.transform), points: wp.array(dtype=wp.vec3), lanes: int
-):
+def _steel(s: _Slope, pose: wp.array2d(dtype=wp.transform), steel: Steel, lanes: int):
+    """Take one point of every block of steel, then the blocks that may still reach lower."""
     w, lane = wp.tid()
     if s.clock[w] != 0:
         return
@@ -117,31 +155,32 @@ def _steel(
     wlo, _ = _aabb_world(bucket, s.lo, s.hi)
     if wlo[2] - 1.0e-5 > top:
         return
-    n, side = s.height.shape[1], s.ceiling.shape[1]
-    origin = _start(bucket, s.dx, n, side)
+    origin = _start(bucket, s.dx, s.height.shape[1], s.ceiling.shape[1])
     rows = int(wp.ceil(0.4 / s.dx))
     cols = int(wp.ceil(2.0 * _WIDTH / s.dx))
-    total = points.shape[0] + (rows + 1) * (cols + 1)
     hit = wp.int32(0)
-    for k in range(lane, total, lanes):
-        point = wp.vec3()
-        if k < points.shape[0]:
-            point = points[k]
-        else:
-            index = k - points.shape[0]
-            t = float(index // (cols + 1)) / float(rows)
-            y = _WIDTH * (float(index % (cols + 1)) / float(cols) - 0.5)
-            point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
-        p = wp.transform_point(pose[w, 1], point)
-        i = int(wp.floor(p[0] / s.dx + 0.5 * float(n)))
-        j = int(wp.floor(p[1] / s.dx + 0.5 * float(n)))
-        if i >= 0 and j >= 0 and i < n and j < n:
-            u = i - origin[0]
-            v = j - origin[1]
-            if p[2] <= top and u >= 0 and u < side and v >= 0 and v < side:
-                hit = 1
-                if p[2] < s.ceiling[w, u, v]:
-                    wp.atomic_min(s.ceiling, w, u, v, p[2])
+    for k in range(lane, (rows + 1) * (cols + 1), lanes):
+        t = float(k // (cols + 1)) / float(rows)
+        y = _WIDTH * (float(k % (cols + 1)) / float(cols) - 0.5)
+        point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
+        hit |= _hold(s, w, wp.transform_point(bucket, point), top, origin)
+    blocks = steel.centre.shape[0]
+    for b in range(lane, blocks, lanes):
+        point = steel.points[b * STEEL_BLOCK + STEEL_BLOCK // 2]
+        hit |= _hold(s, w, wp.transform_point(bucket, point), top, origin)
+    turn = wp.quat_to_matrix(wp.transform_get_rotation(bucket))
+    for b in range(lane, blocks, lanes):
+        e = steel.half[b]
+        reach = wp.vec3(
+            wp.dot(wp.abs(turn[0]), e) + _CLEAR,
+            wp.dot(wp.abs(turn[1]), e) + _CLEAR,
+            wp.dot(wp.abs(turn[2]), e) + _CLEAR,
+        )
+        if _spare(s, w, wp.transform_point(bucket, steel.centre[b]), reach, top, origin):
+            continue
+        for k in range(STEEL_BLOCK):
+            point = steel.points[b * STEEL_BLOCK + k]
+            hit |= _hold(s, w, wp.transform_point(bucket, point), top, origin)
     if hit != 0:
         s.has_ceiling[w] = 1
 
@@ -383,10 +422,10 @@ class Avalanche:
         self._steel_lanes = min(4096, max(512, 8192 // count)) if cuda else 1
         self._prep_lanes = 256 if cuda else 1
 
-    def apply(self, height, compaction, pose=None, points=None):
+    def apply(self, height, compaction, pose=None, steel=None):
         self.tick()
         if pose is not None:
-            self.steel(height, pose, points)
+            self.steel(height, pose, steel)
         self.relax(height, compaction, pose)
 
     def _launch(self, kernel, shape, *args):
@@ -395,12 +434,12 @@ class Avalanche:
     def tick(self):
         self._launch(_tick, self.clock.shape, self.period)
 
-    def steel(self, height, pose, points):
+    def steel(self, height, pose, steel):
         """Hold back the soil under the bucket's steel."""
         count, lanes = len(self.clock), self._steel_lanes
         self._slope.height, self._slope.busy = height, self.busy
         self._launch(_prep_ceiling, (count, self._prep_lanes), pose, self._prep_lanes)
-        self._launch(_steel, (count, lanes), pose, points, lanes)
+        self._launch(_steel, (count, lanes), pose, steel, lanes)
 
     def relax(self, height, compaction, pose=None):
         """Let slopes above repose run."""

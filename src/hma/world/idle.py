@@ -120,7 +120,7 @@ class Idle:
         self.any = wp.ones(1, dtype=int, device=device)
         self.ground = wp.empty(t.count, dtype=float, device=device)
         self.clearance = CLEARANCE
-        corners = wp.array(outline(t.shell.steel.numpy()), dtype=wp.vec3, device=device)
+        corners = wp.array(outline(t.shell.steel.points.numpy()), dtype=wp.vec3, device=device)
         side = bed.flow.shape[1]
         self._shape = t.count, side
         self._soil = [t.height, t.compaction, t.pose, t.dx, side, self.ground]
