@@ -28,6 +28,7 @@ _SIDE = 4
 _SAMPLES = _SIDE**2
 _TEETH = 34
 _LANES = 256
+_CELLS = 128
 
 
 @wp.struct
@@ -349,8 +350,8 @@ def _sweep(
     result = _Sweep()
     reach = wp.float32(0.0)
     last = wp.float32(0.0)
-    for first in range(0, total, _LANES):
-        count = wp.min(_LANES, total - first)
+    for first in range(0, total, _CELLS):
+        count = wp.min(_CELLS, total - first)
         for item in range(lane, count, wp.block_dim()):
             i, j = box[0] + (first + item) // box[3], box[1] + (first + item) % box[3]
             _put(cells, item, _cell(bed, w, i, j, previous, edge, lip, commit))
@@ -500,7 +501,7 @@ def _cut(
 ):
     """Cut along the lip. One lane decides, and all of them read and change the soil."""
     lanes, first = wp.block_dim(), lane == 0
-    cells = wp.tile_empty(shape=_LANES, dtype=_Cell, storage="shared")
+    cells = wp.tile_empty(shape=_CELLS, dtype=_Cell, storage="shared")
     readings = wp.tile_empty(shape=_TEETH, dtype=wp.spatial_vector, storage="shared")
     cutting = wp.tile_empty(shape=1, dtype=int, storage="shared")
     dx, kg_per_m = bed.dx, bed.kg_per_m
@@ -742,11 +743,25 @@ def _dig(
         )
     _wait()
     if state.live[w] != 0:
-        for k in range(lane, state.particles.shape[1], wp.block_dim()):
-            flight.fly(state, bed.height, cell, step, w, k)
+        flight.fly_all(state, bed.height, cell, step, w, lane, wp.block_dim())
+    _wait()
+    tops = wp.tile_empty(shape=flight.WINDOW, dtype=float, storage="shared")
+    packed = wp.tile_empty(shape=flight.WINDOW, dtype=float, storage="shared")
+    flight.settle(
+        state,
+        bed.height,
+        cell,
+        bed.kg_per_m,
+        bed.compaction,
+        bed_change,
+        w,
+        lane,
+        wp.block_dim(),
+        tops,
+        packed,
+    )
     _wait()
     if lane == 0:
-        flight.settle(state, bed.height, cell, bed.kg_per_m, bed.compaction, bed_change, w)
         _spill_work(state, pose, velocity, wrench, dt, w)
 
 
