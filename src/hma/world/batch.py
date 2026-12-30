@@ -24,7 +24,7 @@ _NO_CONTACT = (
     "_efc_contact_update",
     "_update_gradient_JTCJ_dense",
 )
-_APART = ("_patch",)
+_APART = "_patch", "_cut", "_queue", "_screen", "_rank", "_allot", "_spread", "_gather"
 
 
 @wp.struct

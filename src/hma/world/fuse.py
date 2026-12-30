@@ -12,12 +12,13 @@ import ast
 import textwrap
 
 from dataclasses import dataclass, field
+from functools import partial
 
 import numpy as np
 import warp as wp
 
 WARP = 32
-_OPTIONS = "max_unroll", "fuse_fp", "fast_math"
+_OPTIONS = "fuse_fp", "fast_math"
 _trees = {}
 
 
@@ -220,12 +221,10 @@ class Fused:
         dim = tuple(dim) if hasattr(dim, "__len__") else (dim,)
         if name in self.skip or 0 in dim:
             return
-        if name in self.apart:
+        if name in self.apart or dim[0] != self.count:
             self._run()
             self._saved[tiled](kernel, dim, inputs, outputs, block_dim=block_dim or 256)
             return
-        if dim[0] != self.count:
-            raise ValueError(f"{name} does not run once a world")
         args = [*inputs, *outputs]
         other = self.replace.get(name, lambda _: None)(args)
         if other == ():
@@ -263,7 +262,7 @@ class Fused:
             self._stages.append(_Stage("copy", a.shape[1], "copy", (a, b), [_span(b)], [_span(a)]))
 
     def _fill(self, array, value):
-        if array.size and array.shape == (1,) and self.count != 1:
+        if array.size and array.shape[0] != self.count:
             stage = _Stage("fill", 1, "fill", (), [], [_span(array)])
             if any(stage.after(other) for other in self._stages):
                 self._run()
@@ -276,28 +275,34 @@ class Fused:
         return array
 
     def _if(self, condition, **branches):
-        """Leave a condition and what depends on it as they are."""
+        """Keep a condition and join what depends on it."""
         self._run()
+        joined = {name: partial(self._within, body) for name, body in branches.items()}
         self._restore()
         try:
-            wp.capture_if(condition, **branches)
+            wp.capture_if(condition, **joined)
         finally:
             self._record()
 
     def _while(self, condition, while_body, **arguments):
-        """Keep the loop, whose length the card decides, and fuse what it repeats."""
+        """Run the first pass with the rest, then leave the number of further ones to the card.
+
+        The engine starts every solve with all sites unsolved, so the first pass always runs.
+        """
+        while_body(**arguments)
         self._run()
-
-        def body():
-            with Fused(self.count, self.skip, self.constants, self.warps, self.replace, self.apart) as inner:
-                while_body(**arguments)
-            self.sources += inner.sources
-
         self._restore()
         try:
-            wp.capture_while(condition, body)
+            wp.capture_while(condition, partial(self._within, while_body), **arguments)
         finally:
             self._record()
+
+    def _within(self, body, **arguments):
+        """Join the launches of a body that runs inside a condition."""
+        shared = self.count, self.skip, self.constants, self.warps, self.replace, self.apart
+        with Fused(*shared) as inner:
+            body(**arguments)
+        self.sources += inner.sources
 
     def _run(self):
         """Launch what is recorded so far as one kernel."""
@@ -434,7 +439,7 @@ class Fused:
         scope = {"wp": wp, "_wait": _wait, **{f.key: f for f, _, _ in functions.values()}}
         exec(source, scope)
         scope["fused"].__annotations__ = dict(zip(names.values(), kinds, strict=True))
-        module.options.update(self._options or {}, enable_backward=False)
+        module.options.update(self._options or {}, enable_backward=False, max_unroll=1)
         kernel = wp.Kernel(
             scope["fused"],
             key="fused",
