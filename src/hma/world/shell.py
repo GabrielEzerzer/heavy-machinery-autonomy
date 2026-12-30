@@ -25,10 +25,8 @@ _FLUX = 2.0**36
 _EXACT = 2.0**24
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _LANES = 256
-_GROUP = 32
 _WARP = 32
 _WARPS = _LANES // _WARP
-_Box = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
 _Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
@@ -86,7 +84,7 @@ class _Reaction:
 
 @wp.struct
 class _Shove:
-    """What a sample does to each cell of its patch."""
+    """What a panel does to each cell of its patch."""
 
     relief: wp.bool
     sweeps: wp.bool
@@ -174,25 +172,7 @@ def _panels(points, areas, size):
     square = (total(square * weight[:, None]) / whole).reshape(-1, 3, 3)
     values, axes = np.linalg.eigh(square)
     spans = np.sqrt(3 * values[:, 1:].clip(0))[:, :, None] * axes[:, :, 1:].transpose(0, 2, 1)
-    order = _halves(centre)
-    return centre[order], total(areas)[order], spans[order]
-
-
-def _halves(points):
-    """Order points so that every run of 8 or 32 lies close together."""
-    result, parts = [], [np.arange(len(points))]
-    while parts:
-        part = parts.pop()
-        if len(part) <= _GROUP:
-            result.append(part)
-            continue
-        axis = np.ptp(points[part], axis=0).argmax()
-        part = part[points[part, axis].argsort(kind="stable")]
-        block = _GROUP
-        while 2 * block < len(part):
-            block *= 2
-        parts += part[block:], part[:block]
-    return np.concatenate(result)
+    return centre, total(areas), spans
 
 
 @wp.func_native("WP_TILE_SYNC();")
@@ -233,12 +213,6 @@ wp::atomic_max(a, w, u, v, value);
 """)
 def _raise(a: wp.array3d(dtype=float), w: int, u: int, v: int, value: float):
     """Atomic maximum of floats that are never negative, which order as integers do."""
-
-
-@wp.func
-def _lowest(height: float, up: wp.vec3, box: _Box):
-    """The lowest point of a box on the bucket, or a little under it."""
-    return height + wp.dot(up, box[0]) - wp.dot(wp.abs(up), box[1]) - 1.0e-5
 
 
 @wp.func
@@ -285,7 +259,7 @@ def _cover(cell: int, centre: float, width: float):
 
 @wp.func
 def _place(bed: _Bed, m: _Motion, r: wp.vec3, speed: wp.vec3):
-    """The row, column and height a sample meets the soil at, at most one cell ahead of it."""
+    """The row, column and height a panel meets the soil at, at most one cell ahead of it."""
     half = 0.5 * float(bed.height.shape[1] - 1)
     motion = bed.dt * wp.vec3(speed[0], speed[1], 0.0)
     motion = motion * (bed.dx / wp.max(bed.dx, wp.length(motion)))
@@ -675,17 +649,12 @@ class Shell:
         dense = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
         points, areas, spans = _panels(*dense, dx / 2)
         steel = np.unique(_samples(model, dx / 2)[0].round(6), axis=0)
-        steel = steel[_halves(steel)]
         self.steel = wp.array(steel, dtype=wp.vec3, device=device)
         self.spans = wp.array(spans, dtype=_Span, device=device)
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
         self.stored = wp.zeros((count, len(points)), dtype=float, device=device)
-        cuts = np.arange(0, len(steel), _GROUP)
-        a, b = np.minimum.reduceat(steel, cuts), np.maximum.reduceat(steel, cuts)
-        boxes = np.stack((0.5 * (a + b), 0.5 * (b - a)), axis=1)
-        self.steel_groups = wp.array(boxes, dtype=_Box, device=device)
-        self._lo, self._hi = wp.vec3(*a.min(axis=0)), wp.vec3(*b.max(axis=0))
+        self._lo, self._hi = wp.vec3(*steel.min(axis=0)), wp.vec3(*steel.max(axis=0))
         self.dt = dt
         self.change = None
         reach = np.linalg.norm(steel, axis=1).max() + _RUNOUT + 0.25 * _WIDTH + _YIELD_DEPTH

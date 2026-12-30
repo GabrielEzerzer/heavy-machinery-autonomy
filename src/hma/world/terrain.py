@@ -266,7 +266,7 @@ class Terrain:
         self.payload.apply(
             self.pose, self.velocity, self.tool.inventory, self.wrench, flight=self.tool._flight
         )
-        self.slopes.steel(self.height, self.pose, self.shell.steel, self.shell.steel_groups)
+        self.slopes.steel(self.height, self.pose, self.shell.steel)
 
     def check(self):
         invalid = np.flatnonzero(self.invalid.numpy())
