@@ -195,7 +195,7 @@ class Terrain:
             self.tracks = Footprint(count, dx, dt, self.device, soil)
             self.tool = Cutting(count, dx, dt, self.device, soil)
             self.shell = Shell(model, count, dx, dt, self.device, soil)
-            points = self.shell.points.numpy()
+            points = self.shell.steel.numpy()
             self.bounds = (wp.vec3(*points.min(axis=0)), wp.vec3(*points.max(axis=0)))
             self.invalid = wp.zeros(count, dtype=wp.bool)
             self.screen = ContactScreen(self)
@@ -266,7 +266,7 @@ class Terrain:
         self.payload.apply(
             self.pose, self.velocity, self.tool.inventory, self.wrench, flight=self.tool._flight
         )
-        self.slopes.steel(self.height, self.pose, self.shell.points, self.shell.groups)
+        self.slopes.steel(self.height, self.pose, self.shell.steel, self.shell.steel_groups)
 
     def check(self):
         invalid = np.flatnonzero(self.invalid.numpy())

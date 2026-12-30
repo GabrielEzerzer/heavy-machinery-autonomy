@@ -3,6 +3,7 @@ The tool pays for any increase in gravitational energy in addition to dissipativ
 """
 
 import math
+import os
 from typing import Any
 
 import numpy as np
@@ -27,6 +28,9 @@ _CHUNK = 256
 _GROUP = 32
 _GROUPS = _CHUNK // _GROUP
 _BOXES = 4
+_PANEL = float(os.environ.get("PANEL", 0.5))
+_FACES = float(os.environ.get("FACES", 1))
+_LOWEST = float(os.environ.get("LOWEST", 1))
 _FORCE = 1
 _SOIL = 2
 _PARTS = 12 * _GROUP
@@ -36,6 +40,7 @@ _ROWS = 1024
 _POOL = 2**14
 _HELD = 1 << 28
 _Box = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
+_Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
 
 @wp.struct
@@ -47,6 +52,7 @@ class _Bed:
     compaction: wp.array3d(dtype=float)
     points: wp.array(dtype=wp.vec3)
     areas: wp.array(dtype=wp.vec3)
+    spans: wp.array(dtype=_Span)
     stored: wp.array2d(dtype=float)
     stiffness: float
     weight: float
@@ -174,6 +180,48 @@ def _samples(model, spacing):
     h = 1.0 / v[face]
     weight *= h * np.where(t == 0, 1 - h / 3, np.where(t == 1, h / 3, 2 * (1 - t)))
     return points, area[face] * weight[:, None]
+
+
+def _panels(points, areas, size):
+    """Merge samples into panels that keep their area, centre and spread about it."""
+    normal = areas / np.linalg.norm(areas, axis=1)[:, None]
+    tooth = points[:, 2] >= BUCKET_LENGTH - _TOOTH
+    outer = (areas * (points - np.array(PAYLOAD_CENTRE))).sum(axis=1) > 0
+    facing = np.rint(normal * _FACES)
+    cell = np.floor(points / size + 0.37)
+    _, which = np.unique(np.c_[cell, facing, tooth, outer], axis=0, return_inverse=True)
+    which, count = which.ravel(), which.max() + 1
+    size = np.linalg.norm(areas, axis=1)
+
+    def total(values):
+        return np.stack([np.bincount(which, v, count) for v in values.T], axis=1)
+
+    whole = total(size[:, None])
+    centre = total(points * size[:, None]) / whole
+    apart = points - centre[which]
+    square = (apart[:, :, None] * apart[:, None, :]).reshape(-1, 9)
+    square = (total(square * size[:, None]) / whole).reshape(-1, 3, 3)
+    values, axes = np.linalg.eigh(square)
+    spans = np.sqrt(3 * values[:, 1:].clip(0))[:, :, None] * axes[:, :, 1:].transpose(0, 2, 1)
+    order = _halves(centre)
+    return centre[order], total(areas)[order], spans[order]
+
+
+def _halves(points):
+    """Order points so that every run of 8 or 32 lies close together."""
+    result, parts = [], [np.arange(len(points))]
+    while parts:
+        part = parts.pop()
+        if len(part) <= _GROUP // _BOXES:
+            result.append(part)
+            continue
+        axis = np.ptp(points[part], axis=0).argmax()
+        part = part[points[part, axis].argsort(kind="stable")]
+        block = _GROUP // _BOXES
+        while 2 * block < len(part):
+            block *= 2
+        parts += part[block:], part[:block]
+    return np.concatenate(result)
 
 
 @wp.func_native("WP_TILE_SYNC();")
@@ -304,14 +352,30 @@ def _buried(bed: _Bed, m: _Motion, box: _Box, w: int):
 
 
 @wp.func
-def _patch(h: float, floor: float, stiffness: float, drag_limit: float):
-    depth = wp.max(0.0, h - floor)
+def _mean(depth: float, e: float):
+    """Mean over a panel of the depth of its steel below a level, where only soil counts."""
+    if depth >= e:
+        return depth
+    under = wp.max(0.0, depth + e)
+    return under * under / (4.0 * e)
+
+
+@wp.func
+def _patch(h: float, floor: float, e: float, stiffness: float, drag_limit: float):
+    middle = h - floor
+    depth = _mean(middle, e)
     return wp.vec4(
         depth,
-        1.0 if h > floor else 0.0,
-        wp.max(0.0, depth - _YIELD_DEPTH),
-        wp.min(stiffness * depth, drag_limit),
+        wp.clamp((middle + e) / (2.0 * e), 0.0, 1.0),
+        _mean(middle - _YIELD_DEPTH, e),
+        stiffness * (depth - _mean(middle - drag_limit / stiffness, e)),
     )
+
+
+@wp.func
+def _half(up: wp.vec3, span: _Span):
+    """Half the height of a panel."""
+    return wp.max(1.0e-5, wp.length(span @ up))
 
 
 @wp.func
@@ -367,7 +431,8 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int, width: float, size: int, part:
         energy = bed.stored[w, k]
         if energy != 0.0:
             bed.stored[w, k] = 0.0
-    if origin[2] + r[2] >= m.upper:
+    e = _half(m.turn[2], bed.spans[k])
+    if origin[2] + r[2] - e >= m.upper:
         return out
     speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
     at = _place(bed, m, r, speed)
@@ -409,7 +474,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int, width: float, size: int, part:
             if across[c % 2] > 0.0 and along[c // 2] > 0.0:
                 low = wp.min(low, near[c])
             weight = across[c % 2] * along[c // 2]
-            patch += weight * _patch(near[c], floor, bed.stiffness, drag_limit)
+            patch += weight * _patch(near[c], floor, e, bed.stiffness, drag_limit)
     for dc in range(0 if size == 2 else size):
         col = back + dc
         wy = _cover(col, y, width)
@@ -422,7 +487,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int, width: float, size: int, part:
                 continue
             z = bed.height[w, row, col]
             low = wp.min(low, z)
-            patch += (wx * wy) * _patch(z, floor, bed.stiffness, drag_limit)
+            patch += (wx * wy) * _patch(z, floor, e, bed.stiffness, drag_limit)
     patch = patch / (width * width)
     if patch[1] <= 0.0:
         return out
@@ -451,7 +516,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int, width: float, size: int, part:
         u, v = left - start[0], back - start[1]
         if size == 2:
             for c in range(4):
-                contact = near[c] - floor
+                contact = near[c] - floor + _LOWEST * e
                 if across[c % 2] > 0.0 and along[c // 2] > 0.0 and contact > 0.0:
                     weight = across[c % 2] * along[c // 2]
                     _shove(bed, w, u + c % 2, v + c // 2, weight, contact, shove)
@@ -464,7 +529,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int, width: float, size: int, part:
                     wx = _cover(left + dr, x, width)
                     if wx <= 0.0 or left + dr < 0 or left + dr >= n:
                         continue
-                    contact = bed.height[w, left + dr, back + dc] - floor
+                    contact = bed.height[w, left + dr, back + dc] - floor + _LOWEST * e
                     if contact > 0.0:
                         _shove(bed, w, u + dr, v + dc, wx * wy, contact, shove)
         if relief:
@@ -594,7 +659,7 @@ def _screen(bed: _Bed, m: _Motion, w: int, k: int, near: int):
     if (near & (1 << (k % _GROUP * _BOXES // _GROUP))) == 0:
         return False
     p = wp.transform_get_translation(m.bucket) + m.turn @ bed.points[k]
-    floor = wp.max(-_DEPTH, p[2] - 1.0e-5)
+    floor = wp.max(-_DEPTH, p[2] - _half(m.turn[2], bed.spans[k]) - 1.0e-5)
     if floor >= m.upper:
         return False
     side = bed.flow.shape[1]
@@ -1031,13 +1096,24 @@ def _reset(
 
 class Shell:
     def __init__(self, model, count, dx, dt, device, soil=SAND):
-        points, areas = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
+        dense = min(dx / 2, _YIELD_DEPTH / 3)
+        points, areas = _samples(model, dense)
+        spans = np.zeros((len(points), 2, 3))
+        steel = points
+        if _PANEL:
+            points, areas, spans = _panels(points, areas, _PANEL * max(dx, 2 * _YIELD_DEPTH))
+            steel = np.unique(_samples(model, dx / 2)[0].round(6), axis=0)
+            steel = steel[_halves(steel)]
+        self.steel = wp.array(steel, dtype=wp.vec3, device=device)
+        self.spans = wp.array(spans, dtype=_Span, device=device)
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
         self.partial = wp.empty((count, _CHUNK), dtype=wp.spatial_vector, device=device)
         self.stored = wp.zeros((count, len(points)), dtype=float, device=device)
         cuts = np.arange(0, len(points), _GROUP // _BOXES)
-        low, high = np.minimum.reduceat(points, cuts), np.maximum.reduceat(points, cuts)
+        room = np.linalg.norm(spans, axis=1)
+        low = np.minimum.reduceat(points - room, cuts)
+        high = np.maximum.reduceat(points + room, cuts)
         wide = np.arange(0, len(cuts), _BOXES)
         low[0], high[0] = np.minimum(low[0], 0.0), np.maximum(high[0], 0.0)
         pairs = (np.minimum.reduceat(low, wide), np.maximum.reduceat(high, wide)), (low, high)
@@ -1045,16 +1121,21 @@ class Shell:
             wp.array(np.stack((0.5 * (a + b), 0.5 * (b - a)), axis=1), dtype=_Box, device=device)
             for a, b in pairs
         )
+        cuts = np.arange(0, len(steel), _GROUP)
+        a, b = np.minimum.reduceat(steel, cuts), np.maximum.reduceat(steel, cuts)
+        boxes = np.stack((0.5 * (a + b), 0.5 * (b - a)), axis=1)
+        self.steel_groups = wp.array(boxes, dtype=_Box, device=device)
         self._lo, self._hi = wp.vec3(*low.min(axis=0)), wp.vec3(*high.max(axis=0))
         self.dt = dt
         self.change = None
-        reach = np.linalg.norm(points, axis=1).max() + _RUNOUT + 0.25 * _WIDTH + _YIELD_DEPTH
+        reach = np.linalg.norm(steel, axis=1).max() + _RUNOUT + 0.25 * _WIDTH + _YIELD_DEPTH
         side = 2 * int(np.ceil(reach / dx)) + 5
         shape = count, side, side
         self.bed = bed = _Bed()
         bed.dx, bed.dt = dx, dt
-        bed.reach = float(np.linalg.norm(points, axis=1).max())
+        bed.reach = float(np.linalg.norm(steel, axis=1).max())
         bed.points, bed.areas, bed.stored = self.points, self.areas, self.stored
+        bed.spans = self.spans
         bed.stiffness = soil.stiffness
         bed.weight = soil.density * 9.81
         bed.friction = soil.steel_friction
