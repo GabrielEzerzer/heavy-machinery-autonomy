@@ -41,48 +41,47 @@ def _kernels():
 class Memory:
     def __init__(self):
         n = round(2 * HALF / CELL)
-        shape = (n * n, LAYERS)
         self._n = n
         self._centre = (np.stack(np.divmod(np.arange(n * n), n), axis=1) + 0.5) * CELL - HALF
-        self._cells = np.zeros(shape, _kernels().SURFACE)
+        self._cells = np.zeros((LAYERS, n * n), _kernels().SURFACE)
         self._cells["z"] = self._cells["anchor"] = np.nan
         self._cells["time"] = -np.inf
-        self._used, self._matched = np.zeros(n * n, bool), np.zeros(n * n, np.uint8)
+        self._held, self._matched = np.zeros((2, n * n), np.uint8)
         self._span = np.array([np.inf, -np.inf])
         self._laden = self._poured = False
         self._room = None
         self.time_s = None
         self.lift_m = 0.0
 
-    _z = property(lambda self: self._cells["z"])
-    _var = property(lambda self: self._cells["var"])
-    _bias = property(lambda self: self._cells["bias"])
-    _time = property(lambda self: self._cells["time"])
-    _seen = property(lambda self: self._cells["seen"])
-    _missed = property(lambda self: self._cells["missed"])
-    _anchor = property(lambda self: self._cells["anchor"])
-    _withdrawn = property(lambda self: self._cells["withdrawn"])
+    _z = property(lambda self: self._cells["z"].T)
+    _var = property(lambda self: self._cells["var"].T)
+    _bias = property(lambda self: self._cells["bias"].T)
+    _time = property(lambda self: self._cells["time"].T)
+    _seen = property(lambda self: self._cells["seen"].T)
+    _missed = property(lambda self: self._cells["missed"].T)
+    _anchor = property(lambda self: self._cells["anchor"].T)
+    _withdrawn = property(lambda self: self._cells["withdrawn"].T)
 
     def _scratch(self, size):
         """Working arrays for one exposure of this many pixels, reused by the next."""
-        if self._room is None or self._room[1].shape[1] < size:
+        if self._room is None or len(self._room[0]) < size:
             run, cells = _kernels(), self._n**2
             self._room = (
-                np.empty((2, size, 3)), np.empty((5, size)),
-                np.zeros(cells, np.int32), np.empty(cells, np.int32),
-                np.empty(size, run.RETURN), np.empty(cells, np.int64), np.empty(size, run.PART),
+                np.empty(size, np.int32), np.empty((3, size)), np.empty(size, np.int32),
+                np.full(cells, -1, np.int32), np.empty(cells + 1, np.int64),
+                np.empty((5, max(size, self._n * LAYERS))), np.empty(size, run.PART),
                 np.empty(cells * LAYERS, np.int64),
             )  # fmt: skip
         return self._room
 
     def touch(self, tool):
         """Withdraw surfaces the bucket may have moved, and those under a tipping bucket."""
-        run, state = _kernels(), self._cells
+        run, state = _kernels(), (self._cells, self._held)
         column = np.empty(len(tool.points), np.int64)
         limits = TOUCH_M, UNKNOWN_CONTACT_M
         plan = HALF, CELL, self._n, GAP
         contact, inside = run.lowered(
-            tool.points, self.lift_m, plan, limits, state, CONFIRM, column
+            tool.points, self.lift_m, plan, limits, *state, CONFIRM, column
         )
         if not inside:
             return
@@ -96,12 +95,12 @@ class Memory:
             if self._poured and tool.pitch > EMPTY:
                 self._laden = self._poured = False
             return
-        run.withdraw(column, round(reach / CELL), self._n, state)
+        run.withdraw(column, round(reach / CELL), self._n, *state)
 
     def _settle(self, parts):
         """Median offset between ground that has not changed and its first settled height."""
         gap = np.empty(len(parts))
-        found = _kernels().settle(parts, self._cells, self.lift_m, ANCHOR_GATE_M, gap)
+        found = _kernels().settle(parts, self._cells, self._held, self.lift_m, ANCHOR_GATE_M, gap)
         if found >= ANCHOR_COLUMNS:
             self.lift_m = float(np.median(gap[:found]))
 
@@ -110,12 +109,10 @@ class Memory:
         run, depth, pose = _kernels(), exposure.depth, exposure.pose
         focal, width = exposure.matrix[0, 0], depth.shape[1]
         plan = HALF, CELL, self._n, GAP
-        sight, values, count, first, returns, touched, parts, gone = self._scratch(depth.size)
-        found = run.gather(
-            depth, exposure.machine, rays(exposure.matrix, depth.shape), sight[0], values[0]
+        column, values, after, head, touched, work, parts, gone = self._scratch(depth.size)
+        column, values, grid = column[: depth.size], values[:, : depth.size], rays(
+            exposure.matrix, depth.shape
         )
-        distance, column, z, noise, bias = values[:, :found]
-        sight = np.matmul(sight[0, :found], pose[:, :3].T, out=sight[1, :found])
         errors = (
             np.hypot(PIXEL_NOISE, PATCH_NOISE),
             focal * MATCH_WIDTH / width * BASELINE_M,
@@ -123,24 +120,27 @@ class Memory:
             SCALE,
             MOUNT_POSITION_M**2,
         )
-        run.locate(sight, distance, pose[:, 3], plan, errors, column, z, noise, bias)
-        found = run.surfaces(column, z, noise, bias, GAP, count, first, returns, touched, parts)
+        run.locate(
+            depth, exposure.machine, grid[0, :, 0], grid[:, 0, 1], pose, plan, errors,
+            column, *values,
+        )  # fmt: skip
+        found = run.surfaces(column, *values, GAP, head, after, touched, work, parts)
         parts = parts[:found]
         self._settle(parts)
         rules = *GATE_M, DRIFT_M2_S, CONFIRM, ANCHOR_SIGHTINGS
         run.merge(
             parts, self.lift_m, SPREAD_M**2, exposure.time_s, rules,
-            self._cells, self._used, self._matched, self._span,
+            self._cells, self._held, self._matched, self._span,
         )  # fmt: skip
         pose = pose + self.lift_m * np.array([[0] * 4, [0] * 4, [0, 0, 0, 1]])
         found = run.pierced(
-            self._cells, self._used, self._matched, self._span, plan, depth,
-            exposure.matrix, pose, 1.5 * range_noise(1.0, focal, width), gone,
+            self._cells, self._held, self._matched, self._span, plan, depth,
+            exposure.matrix, pose, 1.5 * range_noise(1.0, focal, width), work, gone,
         )  # fmt: skip
         gone = gone[:found]
         if found < 0:
             gone = self._pierced(exposure._replace(pose=pose), focal, width)
-        run.drop(gone, MISSES, self._cells)
+        run.drop(gone, MISSES, self._cells, self._held)
         self._matched[parts["column"]] = 0
         self.time_s = exposure.time_s
 
@@ -160,7 +160,9 @@ class Memory:
         inside = ((pixel >= 0) & (pixel < [width_, height])).all(axis=1)
         local, index, pixel = (a[inside] for a in (local, index, pixel))
         beyond = exposure.depth[pixel[:, 1], pixel[:, 0]] - local[:, 2]
-        return index[beyond > np.maximum(0.05, 1.5 * range_noise(local[:, 2], focal, width))]
+        seen_through = beyond > np.maximum(0.05, 1.5 * range_noise(local[:, 2], focal, width))
+        column, layer = np.divmod(index[seen_through], LAYERS)
+        return layer * self._n**2 + column
 
     def surfaces(self):
         """Every confirmed surface as x, y, z, standard deviation, last sighting and trust."""
@@ -180,7 +182,7 @@ class Memory:
 
     def _view(self, column, shape):
         state, view = np.empty(len(column), np.int64), np.empty((4, len(column)))
-        _kernels().view(column, self._cells, CONFIRM, state, *view)
+        _kernels().view(column, self._cells, self._held, CONFIRM, state, *view)
         height, variance, sigma, seen_s = view.reshape(4, *shape)
         return {
             "height": height,

@@ -7,10 +7,11 @@ A yes or no that lies within SLACK of its limit is reported instead of decided.
 import math
 
 import numpy as np
-from numba import njit
+from numba import njit, types
+from numba.extending import intrinsic
 
 SLACK = 1e-9
-TILE, BLOCK = 8, 8
+TILE, LONG = 8, 32
 SURFACE = np.dtype(
     [
         ("z", "f8"),
@@ -24,24 +25,40 @@ SURFACE = np.dtype(
     ],
     align=True,
 )
-RETURN = np.dtype([("z", "f8"), ("noise", "f8"), ("bias", "f8")])
 PART = np.dtype([("z", "f8"), ("noise", "f8"), ("bias", "f8"), ("column", "i8")])
+
+
+@intrinsic
+def _fma(typing, a, b, c):
+    """a * b + c rounded once."""
+
+    def build(context, builder, signature, args):
+        return builder.fma(*args)
+
+    return types.float64(types.float64, types.float64, types.float64), build
 
 
 @njit(cache=True, error_model="numpy")
 def metres(image, depth, near, far):
     """Fill depth in metres, NaN without a return, and the nearest and farthest per tile."""
     height, width = image.shape
-    for top in range(0, height, TILE):
-        for left in range(0, width, TILE):
-            low, high = 65536, 0
-            for r in range(top, min(top + TILE, height)):
+    low, high = np.empty(width, np.uint16), np.empty(width, np.uint16)
+    for r in range(height):
+        row, out = image[r], depth[r]
+        for c in range(width):
+            out[c] = row[c] / 1000 if row[c] > 0 else np.nan
+        if r % TILE == 0:
+            low[:], high[:] = 65535, 0
+        for c in range(width):
+            low[c] = min(low[c], np.uint16(row[c] - 1))
+            high[c] = max(high[c], row[c])
+        if r % TILE == TILE - 1 or r == height - 1:
+            for left in range(0, width, TILE):
+                a, b = 65535, 0
                 for c in range(left, min(left + TILE, width)):
-                    mm = int(image[r, c])
-                    depth[r, c] = mm / 1000 if mm > 0 else np.nan
-                    low, high = min(low, mm if mm > 0 else 65536), max(high, mm)
-            near[top // TILE, left // TILE] = low / 1000
-            far[top // TILE, left // TILE] = high / 1000
+                    a, b = min(a, int(low[c])), max(b, int(high[c]))
+                near[r // TILE, left // TILE] = (a + 1) / 1000
+                far[r // TILE, left // TILE] = b / 1000
 
 
 @njit(cache=True, error_model="numpy")
@@ -130,28 +147,37 @@ def hide(depth, near, far, across, down, matrix, frames, centres, halves, machin
         unsure[k] = close > 0
 
 
-@njit(cache=True)
-def gather(depth, machine, grid, sight, distance):
-    """Line up the direction and range of every return that is not the machine."""
-    n = 0
+@njit(cache=True, error_model="numpy")
+def locate(depth, machine, across, down, pose, plan, errors, column, z, noise, bias):
+    """Column, height, noise and calibration allowance of every return.
+
+    The column is -1 for the machine, a missing return and anything off the map. A direction is
+    turned into the map frame with the fused steps of the usual matrix product.
+    """
+    half, cell, n, _ = plan
+    factor, divisor, angle, scale, mount = errors
     height, width = depth.shape
+    e0, e1, e2 = pose[0, 3], pose[1, 3], pose[2, 3]
+    p01, p11, p21 = pose[0, 1], pose[1, 1], pose[2, 1]
+    p02, p12, p22 = pose[0, 2], pose[1, 2], pose[2, 2]
+    s0, s1, s2 = across * pose[0, 0], across * pose[1, 0], across * pose[2, 0]
     for r in range(height):
-        row, own, rays = depth[r], machine[r], grid[r]
-        c = 0
-        while c < width:
-            if own[c] or row[c] != row[c]:
-                c += 1
-                continue
-            start = c
-            while c < width and not own[c] and row[c] == row[c]:
-                c += 1
-            for i in range(c - start):
-                distance[n + i] = row[start + i]
-            for i in range(c - start):
-                for a in range(3):
-                    sight[n + i, a] = rays[start + i, a]
-            n += c - start
-    return n
+        row, own, v = depth[r], machine[r], down[r]
+        at, high = column[r * width : (r + 1) * width], z[r * width : (r + 1) * width]
+        rough, off = noise[r * width : (r + 1) * width], bias[r * width : (r + 1) * width]
+        for i in range(width):
+            d = row[i]
+            rise = _fma(1.0, p22, _fma(v, p21, s2[i]))
+            x = _fma(1.0, p02, _fma(v, p01, s0[i])) * d + e0
+            y = _fma(1.0, p12, _fma(v, p11, s1[i])) * d + e1
+            a, b = np.floor((x + half) / cell), np.floor((y + half) / cell)
+            inside = (a >= 0) & (a < n) & (b >= 0) & (b < n) & ~own[i]
+            at[i] = np.int32(a * n + b if inside else -1.0)
+            high[i] = rise * d + e2
+            slope, x, y = abs(rise), x - e0, y - e1
+            blur, reach = factor * (d * d) / divisor * slope, np.sqrt(x * x + y * y) * angle
+            stretch = d * scale * slope
+            rough[i], off[i] = blur * blur, reach * reach + stretch * stretch + mount
 
 
 @njit(cache=True)
@@ -194,66 +220,51 @@ def _mean(a, low, high):
     return total / (high - low)
 
 
-@njit(cache=True, error_model="numpy")
-def locate(sight, distance, eye, plan, errors, column, z, noise, bias):
-    """The column, height, noise and calibration allowance of every return, -1 off the map."""
-    half, cell, n, _ = plan
-    factor, divisor, angle, scale, mount = errors
-    e0, e1, e2 = eye[0], eye[1], eye[2]
-    for i in range(len(distance)):
-        d, slope = distance[i], abs(sight[i, 2])
-        x, y = sight[i, 0] * d + e0, sight[i, 1] * d + e1
-        z[i] = sight[i, 2] * d + e2
-        a, b = math.floor((x + half) / cell), math.floor((y + half) / cell)
-        inside = (a >= 0) & (a < n) & (b >= 0) & (b < n)
-        column[i] = a * n + b if inside else -1.0
-        x, y = x - e0, y - e1
-        blur, reach = factor * (d * d) / divisor * slope, math.sqrt(x * x + y * y) * angle
-        stretch = d * scale * slope
-        noise[i], bias[i] = blur * blur, reach * reach + stretch * stretch + mount
-
-
 @njit(cache=True)
-def surfaces(column, z, noise, bias, gap, count, first, returns, touched, parts):
-    """Sort returns into columns, split each column at height gaps and average every part.
+def surfaces(column, z, noise, bias, gap, head, after, touched, run, parts):
+    """Gather the returns of each column, split them at height gaps and average every part.
 
-    Give the number of parts. They come column by column, lowest first. count is zero for every
-    column before and after. Equal heights keep their order.
+    Give the number of parts. They come column by column, lowest first, and equal heights keep
+    their order. head is -1 for every column before and after.
     """
     held = 0
     for i in range(len(column) - 1, -1, -1):
-        c = int(column[i])
+        c = column[i]
         if c >= 0:
-            if not count[c]:
-                touched[held] = c
-                held += 1
-            count[c] += 1
-    end = 0
+            touched[held] = c
+            held += head[c] < 0
+            after[i] = head[c]
+            head[c] = i
+    found = 0
+    heights, noises, biases = run[0], run[1], run[2]
     for k in range(held):
         c = touched[k]
-        first[c] = end
-        end += count[c]
-        count[c] = 0
-    for i in range(len(column) - 1, -1, -1):
-        c = int(column[i])
-        if c < 0:
+        i = head[c]
+        head[c] = -1
+        if after[i] < 0:
+            part = parts[found]
+            part.column, part.z, part.noise, part.bias = c, z[i], noise[i], bias[i]
+            found += 1
             continue
-        low, height = first[c], z[i]
-        at = low + count[c]
-        count[c] += 1
-        while at > low and returns[at - 1].z >= height:
-            returns[at] = returns[at - 1]
-            at -= 1
-        returns[at].z, returns[at].noise, returns[at].bias = height, noise[i], bias[i]
-    heights, noises, biases = returns["z"], returns["noise"], returns["bias"]
-    found = start = 0
-    for k in range(held):
-        c = touched[k]
-        end = start + count[c]
-        count[c] = 0
-        while start < end:
+        count = 0
+        while i >= 0:
+            height, at = z[i], count
+            if count < LONG:
+                while at > 0 and heights[at - 1] > height:
+                    heights[at], noises[at] = heights[at - 1], noises[at - 1]
+                    biases[at] = biases[at - 1]
+                    at -= 1
+            heights[at], noises[at], biases[at] = height, noise[i], bias[i]
+            count += 1
+            i = after[i]
+        if count > LONG:
+            order = np.argsort(heights[:count], kind="mergesort")
+            for a in range(3):
+                run[a, :count] = run[a, :count][order]
+        start = 0
+        while start < count:
             stop = start + 1
-            while stop < end and heights[stop] - heights[stop - 1] <= gap:
+            while stop < count and heights[stop] - heights[stop - 1] <= gap:
                 stop += 1
             part = parts[found]
             part.column = c
@@ -266,16 +277,18 @@ def surfaces(column, z, noise, bias, gap, count, first, returns, touched, parts)
 
 
 @njit(cache=True)
-def settle(parts, state, lift, gate, out):
+def settle(parts, state, held, lift, gate, out):
     """Offsets between settled ground and this view of it, where they are close to the last one."""
     found = 0
     for i in range(len(parts)):
-        best, chosen, height = np.inf, 0.0, parts[i].z
-        for k in range(state.shape[1]):
-            offset = state[parts[i].column, k].anchor - height
+        c, height = parts[i].column, parts[i].z
+        best, chosen, k = np.inf, 0.0, 0
+        while held[c] >> k:
+            offset = state[k, c].anchor - height
             off = abs(offset - lift)
             if off <= gate and off < best:
                 best, chosen = off, offset
+            k += 1
         if best < np.inf:
             out[found] = chosen
             found += 1
@@ -283,36 +296,37 @@ def settle(parts, state, lift, gate, out):
 
 
 @njit(cache=True, error_model="numpy")
-def merge(parts, lift, spread, time_s, rules, state, used, matched, span):
+def merge(parts, lift, spread, time_s, rules, state, held, matched, span):
     """Update the surface each part matches and store the others in the least useful layers.
 
-    A bit per layer in matched marks the surfaces of this view. used marks columns that ever held
-    one, and span keeps the range of all heights.
+    A bit per layer in held marks the surfaces a column has and in matched those of this view.
+    span keeps the range of all heights.
     """
     low_gate, high_gate, drift, confirm, sightings = rules
-    layers = state.shape[1]
+    layers = len(state)
     rank, fresh = np.empty(layers), np.empty(len(parts) + 1, np.int64)
     layer = np.empty(len(parts) + 1, np.int64)
+    lowest, highest = span[0], span[1]
     start = 0
     while start < len(parts):
         c, end = parts[start].column, start + 1
         while end < len(parts) and parts[end].column == c:
             end += 1
-        cells, new, taken = state[c], 0, 0
-        used[c] = True
+        new = taken = 0
         for i in range(start, end):
-            parts[i].z += lift
-            parts[i].noise += spread
-            height = parts[i].z
-            span[0], span[1] = min(span[0], height), max(span[1], height)
-            best, chosen = np.inf, 0
-            for k in range(layers):
-                off = abs(cells[k].z - height)
-                if off < best and not cells[k].withdrawn:
+            height, noise = parts[i].z + lift, parts[i].noise + spread
+            parts[i].z, parts[i].noise = height, noise
+            lowest, highest = min(lowest, height), max(highest, height)
+            best, chosen, k = np.inf, 0, 0
+            while held[c] >> k:
+                off = abs(state[k, c].z - height)
+                if off < best and not state[k, c].withdrawn:
                     best, chosen = off, k
+                k += 1
             layer[i] = chosen
-            wide = 3 * math.sqrt(cells[chosen].var + parts[i].noise)
-            if best >= min(max(wide, low_gate), high_gate):
+            if best >= low_gate and best >= min(
+                max(3 * math.sqrt(state[chosen, c].var + noise), low_gate), high_gate
+            ):
                 fresh[new] = i
                 new += 1
                 layer[i] = -1
@@ -320,7 +334,7 @@ def merge(parts, lift, spread, time_s, rules, state, used, matched, span):
             k = layer[i]
             if k < 0 or taken >> k & 1:
                 continue
-            cell, part = cells[k], parts[i]
+            cell, part = state[k, c], parts[i]
             prior = cell.var + drift * (time_s - cell.time)
             gain = prior / (prior + part.noise)
             cell.z += gain * (part.z - cell.z)
@@ -332,11 +346,11 @@ def merge(parts, lift, spread, time_s, rules, state, used, matched, span):
                 cell.anchor = cell.z
         if new:
             for k in range(layers):
-                cell = cells[k]
+                cell = state[k, c]
                 rank[k] = cell.time - 1e3 * (cell.seen < confirm) - 1e6 * cell.withdrawn
                 if taken >> k & 1:
                     rank[k] = np.inf
-                if np.isnan(cell.z):
+                if not held[c] >> k & 1:
                     rank[k] = -1e9
         for i in fresh[: min(new, layers)]:
             k = 0
@@ -345,13 +359,15 @@ def merge(parts, lift, spread, time_s, rules, state, used, matched, span):
                     k = j
             if rank[k] == np.inf:
                 break
-            cell, part = cells[k], parts[i]
+            cell, part = state[k, c], parts[i]
             cell.z, cell.var, cell.bias = part.z, part.noise, part.bias
             cell.seen, cell.missed, cell.time = 1, 0, time_s
             cell.withdrawn, cell.anchor = False, np.nan
             taken, rank[k] = taken | 1 << k, np.inf
         matched[c] = taken
+        held[c] |= taken
         start = end
+    span[0], span[1] = lowest, highest
 
 
 @njit(cache=True, error_model="numpy")
@@ -366,7 +382,7 @@ def _limit(a, x, b, low, high, side):
 
 
 @njit(cache=True, error_model="numpy")
-def pierced(state, used, matched, span, plan, depth, matrix, pose, blur, out):
+def pierced(state, held, matched, span, plan, depth, matrix, pose, blur, work, out):
     """List the surfaces the camera sees through. A negative count means one was too close to call.
 
     blur turns the square of a range into the depth error that still counts as a hit. Only the
@@ -377,16 +393,18 @@ def pierced(state, used, matched, span, plan, depth, matrix, pose, blur, out):
     height, width = depth.shape
     ex, ey, ez = pose[0, 3], pose[1, 3], pose[2, 3]
     fx, fy, cx, cy = matrix[0, 0], matrix[1, 1], matrix[0, 2], matrix[1, 2]
-    side = np.empty((5, 3))
+    side, edge = np.empty((5, 3)), np.empty(5)
     for a in range(3):
         side[0, a] = pose[a, 2]
         side[1, a] = fx * pose[a, 0] + (cx + 1) * pose[a, 2]
         side[2, a] = (width + 1 - cx) * pose[a, 2] - fx * pose[a, 0]
         side[3, a] = fy * pose[a, 1] + (cy + 1) * pose[a, 2]
         side[4, a] = (height + 1 - cy) * pose[a, 2] - fy * pose[a, 1]
-    edge = np.empty(5)
     for i in range(5):
         edge[i] = max(side[i, 2] * (span[0] - ez), side[i, 2] * (span[1] - ez))
+    p10, p11, p12 = pose[1, 0], pose[1, 1], pose[1, 2]
+    p20, p21, p22 = pose[2, 0], pose[2, 1], pose[2, 2]
+    ys, ts, ahead, us, vs = work[0], work[1], work[2], work[3], work[4]
     for row in range(n):
         x = (row + 0.5) * cell - half - ex
         low, high = -half - ey, half - ey
@@ -394,80 +412,94 @@ def pierced(state, used, matched, span, plan, depth, matrix, pose, blur, out):
             low, high = _limit(side[i, 0], x, edge[i], low, high, side[i, 1])
         if low > high:
             continue
-        begin = row * n + max(math.floor((low + ey + half) / cell) - 1, 0)
-        end = row * n + min(math.floor((high + ey + half) / cell) + 2, n)
-        for c in range(int(begin), int(end)):
-            if not used[c]:
+        begin = row * n + max(int(math.floor((low + ey + half) / cell)) - 1, 0)
+        end = row * n + min(int(math.floor((high + ey + half) / cell)) + 2, n)
+        count = 0
+        for c in range(begin, end):
+            left, k = held[c] & ~matched[c], 0
+            while left >> k:
+                if left >> k & 1:
+                    ys[count] = (c - row * n + 0.5) * cell - half - ey
+                    ts[count] = state[k, c].z - ez
+                    out[found + count] = k * n * n + c
+                    count += 1
+                k += 1
+        x0, x1, x2 = x * pose[0, 0], x * pose[0, 1], x * pose[0, 2]
+        for i in range(count):
+            y, t = ys[i], ts[i]
+            w = x2 + y * p12 + t * p22
+            scale = 1 / w
+            ahead[i] = w
+            us[i] = (x0 + y * p10 + t * p20) * scale * fx + cx
+            vs[i] = (x1 + y * p11 + t * p21) * scale * fy + cy
+        first = found
+        for i in range(count):
+            w, u, v = ahead[i], us[i], vs[i]
+            if w <= 0.1 + SLACK:
+                close += w > 0.1 - SLACK
                 continue
-            y = (c - row * n + 0.5) * cell - half - ey
-            for k in range(state.shape[1]):
-                t = state[c, k].z - ez
-                if t != t or matched[c] >> k & 1:
-                    continue
-                ahead = x * pose[0, 2] + y * pose[1, 2] + t * pose[2, 2]
-                if ahead <= 0.1 + SLACK:
-                    close += ahead > 0.1 - SLACK
-                    continue
-                u = (x * pose[0, 0] + y * pose[1, 0] + t * pose[2, 0]) / ahead * fx + cx
-                v = (x * pose[0, 1] + y * pose[1, 1] + t * pose[2, 1]) / ahead * fy + cy
-                if not (-1 < u < width + 1 and -1 < v < height + 1):
-                    continue
-                i, j = math.floor(u + SLACK), math.floor(v + SLACK)
-                if i != math.floor(u - SLACK) or j != math.floor(v - SLACK):
-                    close += 1
-                    continue
-                if 0 <= i < width and 0 <= j < height:
-                    beyond = depth[int(j), int(i)] - ahead - max(0.05, blur * ahead * ahead)
-                    close += abs(beyond) <= SLACK
-                    if beyond > 0:
-                        out[found] = c * state.shape[1] + k
-                        found += 1
+            if not (-1 < u < width + 1 and -1 < v < height + 1):
+                continue
+            a, b = int(u + 1) - 1, int(v + 1) - 1
+            u, v = u - a, v - b
+            if not (SLACK < u < 1 - SLACK and SLACK < v < 1 - SLACK):
+                close += 1
+                continue
+            if 0 <= a < width and 0 <= b < height:
+                beyond = depth[b, a] - w - max(0.05, blur * w * w)
+                close += abs(beyond) <= SLACK
+                if beyond > 0:
+                    out[found] = out[first + i]
+                    found += 1
     return -1 if close else found
 
 
 @njit(cache=True)
-def drop(index, misses, state):
+def drop(index, misses, state, held):
     """Count a miss for each listed surface and forget those missed too often."""
     for i in index:
-        cell = state[i // state.shape[1], i % state.shape[1]]
+        k, c = i // state.shape[1], i % state.shape[1]
+        cell = state[k, c]
         cell.missed += 1
         if cell.missed >= misses:
             cell.z = cell.anchor = np.nan
             cell.seen, cell.withdrawn = 0, False
+            held[c] &= ~(1 << k)
 
 
 @njit(cache=True)
-def _top(cells, confirm):
+def _top(c, state, held, confirm):
     """Trust and layer of the highest confirmed surface, current before withdrawn, else (0, 0)."""
-    trust, layer = 0, 0
-    for k in range(len(cells)):
-        if np.isnan(cells[k].z) or cells[k].seen < confirm:
-            continue
-        now = 2 if cells[k].withdrawn else 1
-        if not trust or now < trust or (now == trust and cells[k].z > cells[layer].z):
-            trust, layer = now, k
+    trust = layer = k = 0
+    while held[c] >> k:
+        cell = state[k, c]
+        if held[c] >> k & 1 and cell.seen >= confirm:
+            now = 2 if cell.withdrawn else 1
+            if not trust or now < trust or (now == trust and cell.z > state[layer, c].z):
+                trust, layer = now, k
+        k += 1
     return trust, layer
 
 
 @njit(cache=True)
-def view(column, state, confirm, trust, height, variance, sigma, seen_s):
+def view(column, state, held, confirm, trust, height, variance, sigma, seen_s):
     """Trust, height, variance, sigma and last sighting of each column. NaN where unknown."""
     for i in range(len(column)):
-        cells = state[column[i]]
-        trust[i], k = _top(cells, confirm)
+        trust[i], k = _top(column[i], state, held, confirm)
         if trust[i]:
-            height[i], variance[i], seen_s[i] = cells[k].z, cells[k].var, cells[k].time
-            sigma[i] = math.sqrt(cells[k].var + cells[k].bias)
+            cell = state[k, column[i]]
+            height[i], variance[i], seen_s[i] = cell.z, cell.var, cell.time
+            sigma[i] = math.sqrt(cell.var + cell.bias)
         else:
             height[i] = variance[i] = sigma[i] = seen_s[i] = np.nan
 
 
 @njit(cache=True, error_model="numpy")
-def lowered(points, lift, plan, limits, state, confirm, column):
+def lowered(points, lift, plan, limits, state, held, confirm, column):
     """Columns under the tool, those in contact first. Give the number in contact and in all."""
     half, cell, n, _ = plan
     clear, unknown = limits
-    touching = held = 0
+    touching = under = 0
     for i in range(len(points)):
         a = math.floor((points[i, 0] + half) / cell)
         b = math.floor((points[i, 1] + half) / cell)
@@ -475,17 +507,17 @@ def lowered(points, lift, plan, limits, state, confirm, column):
             continue
         c = int(a) * n + int(b)
         low = points[i, 2] + lift
-        trust, k = _top(state[c], confirm)
-        column[held] = c
-        if low < (state[c, k].z + clear if trust else unknown):
-            column[held], column[touching] = column[touching], c
+        trust, k = _top(c, state, held, confirm)
+        column[under] = c
+        if low < (state[k, c].z + clear if trust else unknown):
+            column[under], column[touching] = column[touching], c
             touching += 1
-        held += 1
-    return touching, held
+        under += 1
+    return touching, under
 
 
 @njit(cache=True)
-def withdraw(column, reach, n, state):
+def withdraw(column, reach, n, state, held):
     """Withdraw every surface within reach cells of these columns and forget their anchors."""
     top, bottom, left, right = n, -1, n, -1
     for c in column:
@@ -509,7 +541,8 @@ def withdraw(column, reach, n, state):
             covered += edge[i]
             y = i + left - reach
             if covered and 0 <= y < n:
-                cells = state[x * n + y]
-                for k in range(len(cells)):
-                    cells[k].withdrawn |= not np.isnan(cells[k].z)
-                    cells[k].anchor = np.nan
+                c, k = x * n + y, 0
+                while held[c] >> k:
+                    if held[c] >> k & 1:
+                        state[k, c].withdrawn, state[k, c].anchor = True, np.nan
+                    k += 1
