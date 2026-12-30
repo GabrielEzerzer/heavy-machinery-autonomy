@@ -336,6 +336,35 @@ def _own_row(owner, func, label, world):
     return world is not None and all(id(n) in allowed for n in uses)
 
 
+def _summed(owner, func, label):
+    """Whether threads add into an array with atomics, whose order only the card's memory fixes."""
+    tree, scope = _tree(owner), _scope(func)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        try:
+            callee = eval(compile(ast.Expression(node.func), "<call>", "eval"), scope)
+        except (NameError, AttributeError):
+            continue
+        user = isinstance(callee, wp.Function) and not callee.is_builtin()
+        if user and not callee.native_snippet:
+            callee = next(iter(callee.user_overloads.values()), callee)
+            names = [a.arg for a in _tree(callee).args.args]
+            named = ((k.arg, k.value) for k in node.keywords)
+            for name, value in [*zip(names, node.args, strict=False), *named]:
+                value = value.value if isinstance(value, ast.Subscript) else value
+                if isinstance(value, ast.Name) and value.id == label:
+                    if _summed(callee, callee.func, name):
+                        return True
+        elif getattr(callee, "key", getattr(callee, "__name__", "")).startswith("atomic"):
+            first = node.args[0]
+            while isinstance(first, ast.Subscript):
+                first = first.value
+            if isinstance(first, ast.Name) and first.id == label:
+                return True
+    return False
+
+
 def _span(array):
     return array.ptr, array.ptr + array.capacity
 
@@ -422,6 +451,7 @@ class Fused:
             if isinstance(value, wp.array) and value.ptr:
                 own = value.shape[0] == self.count and value.ptr not in self.constants
                 own = own and _own_row(kernel, kernel.func, label, world)
+                own = own and not _summed(kernel, kernel.func, label)
                 stage.arrays.append((value, label in written, own))
             elif label in kernel.adj.arg_types:
                 stage.arrays += [(array, None, False) for array in _arrays(value)]
