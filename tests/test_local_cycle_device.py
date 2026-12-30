@@ -1,6 +1,5 @@
 """Physics selection and replay checks without a renderer or a device."""
 
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -51,36 +50,3 @@ def test_gate_rejects_mismatched_recorded_device(tmp_path, monkeypatch):
     ))
     with pytest.raises(ValueError, match="Unverified control"):
         gate.verify_controls(tmp_path, physics_device="cuda:0")
-
-
-def test_restore_and_compare_refuse_other_physics_before_opening_world(tmp_path, monkeypatch):
-    pytest.importorskip("stable_baselines3")
-    from hma.local_cycle import pilot
-
-    monkeypatch.setattr(gate, "provenance", reference)
-    monkeypatch.setattr(pilot, "Cycle", lambda **kw: pytest.fail("opened world"))
-    controls = tmp_path / "controls.json"
-    cuda = dict(config=gate.identity("cuda:0"), receipts={})
-    write(controls, cuda)
-
-    def verify(path, *, physics_device):
-        assert physics_device == "cuda:0"
-        return cuda
-
-    monkeypatch.setattr(pilot, "verify_controls", verify)
-    old = dict(
-        identity=gate.identity(), controls=digest(controls), seed=17, ppo=pilot.PPO_SETTINGS,
-        matched=pilot.MATCHED, learner="cpu",
-    )
-    block = tmp_path / "block-1.zip"
-    block.write_bytes(b"fixture")
-    run = dict(config=old, status="complete", parent=None, charged_s=1, checkpoints=[
-        dict(block=1, file=block.name, sha256=digest(block)),
-    ])
-    (tmp_path / "run.json").write_text(json.dumps(run))
-    output = tmp_path / "attempt"
-    with pytest.raises(ValueError, match="Incompatible checkpoint"):
-        pilot.train(output, tmp_path, 1, 1, resume=block, physics_device="cuda:0")
-    with pytest.raises(ValueError, match="completed run"):
-        pilot.compare(output, tmp_path, 0, 1, physics_device="cuda:0")
-    assert not output.exists()

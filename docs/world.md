@@ -208,7 +208,7 @@ steps = schedule()[0].repeat(8, axis=0)
 print(measure(batch, np.repeat(steps[:, None], n, axis=1), repeats=3))
 ```
 
-The 8 GB RTX 2060 Super ran the full 72 s sand script at 256 Hz on 25 mm cells. The table uses one warm-up and one timed schedule per batch. These timings precede the interrupted-pull correction. Each world followed the same commands and finished at 7.684 m with 527.39 kg excavated. Use multiple repeats as above to measure run-to-run variation.
+The 8 GB RTX 2060 Super ran the full 72 s sand script at 256 Hz on 25 mm cells. The table uses one warm-up and one timed schedule per batch. These timings precede the interrupted-pull correction and include a small neural network that is no longer timed. Each world followed the same commands and finished at 7.684 m with 527.39 kg excavated. Use multiple repeats as above to measure run-to-run variation.
 
 | Worlds | Decisions/s across all worlds | Decisions/s per world | Minutes per million decisions | Sampled GPU use |
 | ---: | ---: | ---: | ---: | ---: |
@@ -218,7 +218,7 @@ The 8 GB RTX 2060 Super ran the full 72 s sand script at 256 Hz on 25 mm cells. 
 
 Only the 64-world batch met the one-hour budget. Parallel execution trades slower progress in each world for more decisions overall. Memory samples include other uses of the device and can miss allocation peaks.
 
-The [timing code](../src/hma/world/throughput.py) includes masked resets, state observations, a small neural network forward pass each decision and one gradient update per complete schedule. Its outputs do not steer the machine. Rendering, camera processing, rewards and policy learning are excluded. This measures the cost of scripted simulation with a sample workload.
+The [timing code](../src/hma/world/throughput.py) includes masked resets and the check for solver errors each decision. Sensors, rendering, rewards and any policy are excluded. This measures the cost of scripted simulation.
 
 ## Drive, raise and swing on shared hydraulic power
 
