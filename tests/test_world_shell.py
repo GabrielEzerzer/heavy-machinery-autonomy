@@ -414,7 +414,8 @@ def test_contact_worked_out_side_by_side_never_changes_the_result(grid, device):
     quick, full = Bed(grid, 8, device, lanes=256), Bed(grid, 8, device)
     if device == "cpu":
         assert full.shell._lanes == 1
-    full.shell._boxes[1].fill_(100.0)
+    for boxes in full.shell._boxes:
+        boxes.assign(np.full((len(boxes), 2, 3), [[0.0], [100.0]]))
     n = quick.h.shape[1]
     x = grid[1] * (np.arange(n) - (n - 1) / 2)
     tilt = rng.uniform(-0.5, 0.5, (8, 2, 1, 1))
@@ -437,9 +438,9 @@ def test_contact_worked_out_side_by_side_never_changes_the_result(grid, device):
             for bed in (quick, full):
                 bed.pose.assign(pose)
                 bed.v.assign(twist)
-                bed.shell.bed.chunks.fill_(-1)
+                bed.shell.bed.rows.fill_(-1)
                 bed.apply()
-                listed.append((bed.shell.bed.chunks.numpy() >= 0).sum())
+                listed.append((bed.shell.bed.rows.numpy()[..., 0] >= 0).sum())
             assert quick.state() == full.state()
             assert listed[0] <= listed[1]
             skipped += listed[1] - listed[0]
