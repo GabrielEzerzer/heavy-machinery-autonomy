@@ -10,6 +10,7 @@ card's constant memory.
 
 import ast
 import textwrap
+import threading
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -19,6 +20,7 @@ import warp as wp
 WARP = 32
 _OPTIONS = "fuse_fp", "fast_math"
 _trees = {}
+_recording = threading.RLock()
 
 
 @wp.func_native("""
@@ -183,8 +185,18 @@ def _span(array):
     return array.ptr, array.ptr + array.capacity
 
 
+def _here(mine, other):
+    """Call the first in this thread and the second in any other, which may be working too."""
+    thread = threading.get_ident()
+
+    def call(*args, **more):
+        return (mine if threading.get_ident() == thread else other)(*args, **more)
+
+    return call
+
+
 class Fused:
-    """Record the launches made inside the context and run them as one."""
+    """Record the launches this thread makes inside the context and run them as one."""
 
     def __init__(self, count, skip=(), constants=(), warps=1, replace=None, apart=()):
         self.count, self.skip, self.warps = count, frozenset(skip), warps
@@ -192,23 +204,29 @@ class Fused:
         self._stages, self._kept, self._options = [], [], None
 
     def __enter__(self):
+        _recording.acquire()
         self._saved = wp.launch, wp.launch_tiled, wp.copy, wp.capture_while, wp.capture_if
         self._memory = wp.array.zero_, wp.array.fill_
         self._record()
         return self
 
     def __exit__(self, kind, *_):
-        self._restore()
-        if kind is None and self._stages:
-            self._emit()
-        self._stages, self._kept = [], []
+        try:
+            self._restore()
+            if kind is None and self._stages:
+                self._emit()
+        finally:
+            self._stages, self._kept = [], []
+            _recording.release()
 
     def _record(self):
-        wp.launch, wp.launch_tiled = self._launch, self._launch_tiled
-        wp.copy, wp.capture_while, wp.capture_if = self._copy, self._while, self._if
-        recorder = self
-        wp.array.zero_ = lambda array: recorder._fill(array, None)
-        wp.array.fill_ = lambda array, value: recorder._fill(array, value)
+        mine = self._launch, self._launch_tiled, self._copy, self._while, self._if
+        wp.launch, wp.launch_tiled, wp.copy, wp.capture_while, wp.capture_if = (
+            _here(*pair) for pair in zip(mine, self._saved, strict=True)
+        )
+        zero, fill = self._memory
+        wp.array.zero_ = _here(lambda array: self._fill(array, None), zero)
+        wp.array.fill_ = _here(lambda array, value: self._fill(array, value), fill)
 
     def _restore(self):
         wp.launch, wp.launch_tiled, wp.copy, wp.capture_while, wp.capture_if = self._saved

@@ -1,5 +1,6 @@
 """Joining a step's launches changes no bit of what a digging and driving machine does."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
 import numpy as np
@@ -41,3 +42,16 @@ def test_joined_launches_change_no_bit(monkeypatch):
         for a, b in zip(_state(joined), _state(separate), strict=True):
             np.testing.assert_array_equal(a, b)
     assert joined.terrain.tool.inventory.numpy()[0, 0] > 0
+
+
+def test_only_the_recording_thread_is_joined():
+    import warp as wp
+
+    from hma.world.fuse import Fused
+
+    ours, theirs = (wp.zeros((2, 3), dtype=float, device="cuda:0") for _ in range(2))
+    with ThreadPoolExecutor(1) as other, wp.ScopedDevice("cuda:0"), Fused(2):
+        ours.fill_(1.0)
+        other.submit(theirs.fill_, 2.0).result()
+        assert (theirs.numpy() == 2).all() and (ours.numpy() == 0).all()
+    assert (ours.numpy() == 1).all()
