@@ -43,8 +43,11 @@ class StandInView:
     def frame(self):
         return self._pixels().integers(0, 256, (180, 320, 3), np.uint8)
 
-    def range(self):
+    def start(self):
         return self._pixels().uniform(1, 7, (180, 320))
+
+    def finish(self, drawn):
+        return drawn
 
     def close(self):
         self.opened.remove(self)

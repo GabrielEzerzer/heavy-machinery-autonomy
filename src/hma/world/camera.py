@@ -123,7 +123,7 @@ class _DepthView:
     """Depth at pixel centres, drawn apart from the colour image, which it must not change."""
 
     def __init__(self, world):
-        self.world, self.eye = world, mj.MjvGLCamera()
+        self.world, self.eye, self.free = world, mj.MjvGLCamera(), []
         scene = _scene(world)
         _machine(world, scene)
         self.gl = mj.GLContext(WIDTH, HEIGHT)
@@ -134,25 +134,27 @@ class _DepthView:
             self.close()
             raise
 
-    def start(self, slot=0):
-        """Send the current state to be drawn and return at once. A slot holds one exposure."""
+    def start(self):
+        """Send the current state to be drawn and return at once, with what finish needs."""
         world, packets = self.world, self.world.particles
+        slot = self.free.pop() if self.free else len(self.raster.slots)
         _aim(world, self.eye)
         eye = mj.mjv_averageCamera(self.eye, self.eye)
         radius = _projected_radius(packets[:, 3:], world.soil.density)
         grains = np.concatenate([packets[:, :3], radius], 1)
         with self.gl.as_current():
             self.raster.draw(slot, eye, world.model, world.data, grains, _heap(world))
+        return slot
 
-    def finish(self, slot=0):
+    def finish(self, slot):
         """Metres along the optical axis at pixel centres of the exposure that was started."""
         with self.gl.as_current():
             depth = self.raster.read(slot)
+        self.free.append(slot)
         return metres(depth, float(self.eye.frustum_near), float(self.eye.frustum_far))
 
     def range(self):
-        self.start()
-        return self.finish()
+        return self.finish(self.start())
 
     def close(self):
         self.gl.free()
@@ -199,13 +201,28 @@ class Camera:
         self._ideal = ideal
         self._frames = deque(maxlen=1 if ideal else 2)
         self._tick = 0
-        self._depth = None
+        self._depth = self._begun = None
         if depth_rng is not None:
             self._depth = DepthSensor(depth_rng, intrinsics(), mount(), ideal=ideal)
 
     @property
     def exposing(self):
         return self._ideal or self._tick % 2 == 0
+
+    def expose(self):
+        """Start the exposure that the next observation finishes.
+
+        The world can then take another pose, for the next camera, while this one is drawn.
+        """
+        if self._closed:
+            raise RuntimeError("Camera is closed")
+        if self._begun is not None or not self.exposing:
+            raise RuntimeError("Observe before the next exposure")
+        drawn = None if self._depth is None else self._range.start()
+        rgb = None if self._view is None else self._view.frame()
+        if self._depth is not None:
+            self._depth.draw((HEIGHT, WIDTH))
+        self._begun = rgb, drawn
 
     def observe(self, tick):
         """Return the last delivered exposure, holding the reset image during startup."""
@@ -214,15 +231,17 @@ class Camera:
         if type(tick) is not int or tick != self._tick:
             raise ValueError(f"Expected camera tick {self._tick}")
         if self.exposing:
+            if self._begun is None:
+                self.expose()
+            (rgb, drawn), self._begun = self._begun, None
             frame = {"camera_time_s": tick / FPS}
-            if self._view is not None:
-                rgb = self._view.frame()
+            if rgb is not None:
                 if not self._ideal:
                     noise = self._rng.normal(0, 2, rgb.shape)
                     rgb = np.clip(np.rint(rgb + noise), 0, 255).astype(np.uint8)
                 frame["rgb"] = rgb
             if self._depth is not None:
-                frame.update(self._depth.expose(self._range.range(), tick / FPS))
+                frame.update(self._depth.expose(self._range.finish(drawn), tick / FPS))
             self._frames.append(frame)
         self._tick += 1
         return {

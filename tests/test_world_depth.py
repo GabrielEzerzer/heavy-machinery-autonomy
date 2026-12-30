@@ -82,8 +82,11 @@ def views(monkeypatch):
         def frame(self):
             return np.full((180, 320, 3), 40 * self.next(), np.uint8)
 
-        def range(self):
+        def start(self):
             return np.full((180, 320), float(self.next()))
+
+        def finish(self, drawn):
+            return drawn
 
         def close(self):
             opened.remove(self)

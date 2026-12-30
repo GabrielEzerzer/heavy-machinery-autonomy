@@ -12,6 +12,8 @@ import mujoco as mj
 import numpy as np
 from numba import njit
 from OpenGL import GL
+from OpenGL.raw.GL.VERSION.GL_1_1 import glReadPixels
+from OpenGL.raw.GL.VERSION.GL_4_3 import glMultiDrawElementsIndirect
 
 _VERTEX = """#version 430
 layout(location=0) in vec2 across;
@@ -364,11 +366,13 @@ class Raster:
         for shape, faces in solids:
             keys.append((shape, -1))
             for run, face in zip(runs, faces, strict=True):
-                face = np.array(face, _F).reshape(-1, 3)
-                run.append((len(face), 0, sent, placed, 0))
+                face, index = np.unique(
+                    np.array(face, _F).reshape(-1, 3), axis=0, return_inverse=True
+                )
+                run.append((index.size, 0, sent, placed, 0))
                 corners.append(face)
-                indices.append(np.arange(len(face)))
-                placed, sent = placed + len(face), sent + len(face)
+                indices.append(index.ravel())
+                placed, sent = placed + len(face), sent + index.size
         for part in parts:
             key = part.type, part.dataid
             if key not in keys and (part.type != kind.mjGEOM_MESH or part.dataid % 2):
@@ -511,7 +515,7 @@ class Raster:
         shapes, size = len(self.used), _COMMAND.itemsize
         parts, quads, sky, sky_quads, soil, rim = s.first
         triangle, quad, index = GL.GL_TRIANGLES, GL.GL_QUADS, GL.GL_UNSIGNED_INT
-        draw = GL.glMultiDrawElementsIndirect
+        draw = glMultiDrawElementsIndirect
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, s.target)
         GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
         GL.glBindBuffer(GL.GL_DRAW_INDIRECT_BUFFER, s.buffer)
@@ -527,7 +531,7 @@ class Raster:
         draw(triangle, index, soil, len(self.patches) - 5, size)
         draw(quad, index, rim, 5, size)
         GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, s.result)
-        GL.glReadPixels(
+        glReadPixels(
             0, 0, self.width, self.height, GL.GL_DEPTH_COMPONENT, GL.GL_FLOAT, ctypes.c_void_p(0)
         )
         s.fence = GL.glFenceSync(GL.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
