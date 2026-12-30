@@ -5,7 +5,7 @@ Counts checks over the limits for the original, the first panels and this checko
 import json, os, sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-here = Path(__file__).parent; sys.path.insert(0, str(here.parent / "src"))
+here = Path(__file__).parent; sys.path.insert(0, os.environ["HMA_TREE"] + "/src")
 def one(job):
     from hma.world import paths
     path, place, mm, soil = job

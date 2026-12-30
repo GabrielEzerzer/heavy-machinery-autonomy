@@ -5,7 +5,7 @@ Prints the mean and worst error of the original, the first panels and this check
 import contextlib, io, json, os, sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-here = Path(__file__).parent; sys.path.insert(0, str(here.parent / "src"))
+here = Path(__file__).parent; sys.path.insert(0, os.environ["HMA_TREE"] + "/src")
 KEYS = "work_j", "moved_kg", "peak_force_n", "rise_j"
 CASES = dict(flat=((0, 0), 0), wall=((0, 0), 0), translated=((0.017, -0.009), 0), rotated=((0.017, -0.009), 30), diagonal=((0.006, 0.018), 45))
 def one(job):
