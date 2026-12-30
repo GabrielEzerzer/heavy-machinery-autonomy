@@ -40,7 +40,7 @@ class _Bed:
     points: wp.array(dtype=wp.vec3)
     areas: wp.array(dtype=wp.vec3)
     spans: wp.array(dtype=_Span)
-    corners: wp.array2d(dtype=wp.vec3)
+    probes: wp.array2d(dtype=wp.vec4)
     stored: wp.array2d(dtype=float)
     stiffness: float
     weight: float
@@ -137,7 +137,7 @@ def _samples(model, spacing):
 
 
 def _panels(points, areas, size):
-    """Merge samples into panels that keep their area, centre, spread about it and four corners."""
+    """Merge samples into panels that keep their area, centre and spread about it."""
     normal = areas / np.linalg.norm(areas, axis=1)[:, None]
     tooth = points[:, 2] >= BUCKET_LENGTH - _TOOTH
     outer = (areas * (points - np.array(PAYLOAD_CENTRE))).sum(axis=1) > 0
@@ -163,17 +163,30 @@ def _panels(points, areas, size):
     square = (total(square * weight[:, None]) / whole).reshape(-1, 3, 3)
     values, axes = np.linalg.eigh(square)
     spans = np.sqrt(3 * values[:, 1:].clip(0))[:, :, None] * axes[:, :, 1:].transpose(0, 2, 1)
-    facing = total(areas) / whole
+    probes = _probes(points, which, centre, total(areas) / whole)
+    return centre, total(areas), spans, probes
+
+
+def _probes(points, which, centre, facing):
+    """The corners, edge middles and centre of each panel, each once with its share of the nine."""
     along = np.eye(3)[(np.abs(facing).argmax(axis=1) + 1) % 3]
     along -= (along * facing).sum(axis=1)[:, None] * facing
     along /= np.linalg.norm(along, axis=1)[:, None]
     axes = np.stack([along, np.cross(facing, along)], axis=1)
-    out = (axes[which] * apart[:, None]).sum(axis=2)
-    corners = np.repeat(centre[:, None], 5, axis=1)
-    for k in range(4):
-        order = np.lexsort(((out * (2 * k % 4 - 1, k // 2 * 2 - 1)).sum(axis=1).round(9), which))
-        corners[:, k] = points[order[np.bincount(which).cumsum() - 1]]
-    return centre, total(areas), spans, corners
+    apart = (axes[which] * (points - centre[which])[:, None]).sum(axis=2)
+    last = np.bincount(which).cumsum() - 1
+
+    def most(score):
+        return points[np.lexsort((score.round(9), which))[last]]
+
+    corners = [most(apart @ way) for way in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    middles = [(a + b) / 2 for a, b in zip(corners, corners[1:] + corners[:1], strict=True)]
+    middles = [most(-np.linalg.norm(points - middle[which], axis=1)) for middle in middles]
+    probes = np.stack([*corners, *middles, centre], axis=1)
+    same = (probes[:, :, None] == probes[:, None]).all(axis=3)
+    share = np.where(same.argmax(axis=2) == np.arange(9), same.sum(axis=2) / 9, 0)
+    order = np.argsort(-share, axis=1, kind="stable")[:, :, None]
+    return np.take_along_axis(np.dstack([probes, share]), order, axis=1)
 
 
 @wp.func_native("WP_TILE_SYNC();")
@@ -407,8 +420,15 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     outer = wp.dot(bed.areas[k], bed.points[k] - _CENTRE) > 0.0
     face = wp.vec3()
     if outer and not tooth:
-        for corner in range(5):
-            face += 0.2 * wp.length(steel) * _yield(bed, m, w, bed.corners[k, corner])
+        for i in range(9):
+            probe = bed.probes[k, i]
+            if probe[3] == 0.0:
+                break
+            face += (
+                probe[3]
+                * wp.length(steel)
+                * _yield(bed, m, w, wp.vec3(probe[0], probe[1], probe[2]))
+            )
     if outer and sweep > 0.0:
         out.moved = 1
         travel = wp.normalize(push)
@@ -678,10 +698,10 @@ def _reset(
 class Shell:
     def __init__(self, model, count, dx, dt, device, soil=SAND):
         dense = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
-        points, areas, spans, corners = _panels(*dense, dx / 2)
+        points, areas, spans, probes = _panels(*dense, dx / 2)
         steel = np.unique(_samples(model, dx / 2)[0].round(6), axis=0)
         self.steel = wp.array(steel, dtype=wp.vec3, device=device)
-        self.corners = wp.array(corners, dtype=wp.vec3, device=device)
+        self.probes = wp.array(probes, dtype=wp.vec4, device=device)
         self.spans = wp.array(spans, dtype=_Span, device=device)
         self.points = wp.array(points, dtype=wp.vec3, device=device)
         self.areas = wp.array(areas, dtype=wp.vec3, device=device)
@@ -695,7 +715,7 @@ class Shell:
         self.bed = bed = _Bed()
         bed.dx, bed.dt = dx, dt
         bed.points, bed.areas, bed.stored = self.points, self.areas, self.stored
-        bed.spans, bed.corners = self.spans, self.corners
+        bed.spans, bed.probes = self.spans, self.probes
         bed.stiffness = soil.stiffness
         bed.weight = soil.density * 9.81
         bed.friction = soil.steel_friction
