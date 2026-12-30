@@ -26,7 +26,7 @@ _EXACT = 2.0**24
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _LANES = 256
 _WARP = 32
-_BLOCK = 512
+_BLOCK = 256
 _WARPS = _BLOCK // _WARP
 STEEL_BLOCK = 16
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
