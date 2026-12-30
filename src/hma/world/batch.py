@@ -1,5 +1,7 @@
 """CUDA-resident hydraulic cycles with independent inputs and keyframe resets."""
 
+from contextlib import nullcontext
+
 import mujoco_warp as mjw
 import numpy as np
 import warp as wp
@@ -115,7 +117,8 @@ class Batch:
             self._clearance = Clearance(model).cuda()
             self.m = mjw.put_model(model)
             self.m.opt.deterministic = mjw.DeterminismType.CONTACTS | mjw.DeterminismType.CONSTRAINT
-            rows = model.neq + model.nv + model.njnt
+            self._collides = bool((model.geom_contype | model.geom_conaffinity).any())
+            rows = 400 if self._collides else model.neq + model.nv + model.njnt
             self.d = mjw.make_data(model, nworld=count, nconmax=128, njmax=rows)
             self._cursor = wp.empty(count, dtype=int)
             self._before = wp.empty_like(self.d.qpos)
@@ -197,7 +200,12 @@ class Batch:
         return mean
 
     def _joined(self):
-        """Join the small launches of a step into a few kernels with the same operations."""
+        """Join the small launches of a step into a few kernels with the same operations.
+
+        Only for a machine on soil. One on hard ground also needs the engine's own contacts.
+        """
+        if self._collides:
+            return nullcontext()
         constants = {
             a.ptr: a.numpy()
             for a in vars(self.m).values()
