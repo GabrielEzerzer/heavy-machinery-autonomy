@@ -112,7 +112,9 @@ class Batch:
             self._inertia = wp.empty_like(self.d.qvel)
             self._measured_inertia = wp.empty_like(self.d.qvel)
             self._history = wp.empty(count, dtype=gpu.Observer)
-            self._position = wp.empty(count, dtype=gpu.Six)
+            self._position = wp.empty((count, 6), dtype=wp.float64)
+            self._lever = wp.empty_like(self._position)
+            self._known = wp.full((count, 4), wp.vec3d(np.nan), dtype=wp.vec3d)
             self._speed = wp.empty_like(self.d.qvel)
             self._lag = wp.zeros(count, dtype=wp.float64)
             self._samples = wp.empty(count, dtype=gpu.Sample)
@@ -207,11 +209,12 @@ class Batch:
                     [self._cursor, commands, d.qpos, d.qvel, self._acc],
                 )
                 mjw.mul_m(self.m, d, self._inertia, self._acc)
-            wp.launch(
+            wp.launch_tiled(
                 gpu.apply,
-                self.count,
-                [
+                dim=self.count,
+                inputs=[
                     self.dt,
+                    gpu.exact_rate(self.dt),
                     self._power,
                     self._priority,
                     self._cursor,
@@ -223,10 +226,13 @@ class Batch:
                     self._history,
                     self._measured_inertia,
                     self._inertia,
-                    self._samples,
+                    self.oil,
+                    self._known,
                     self._position,
+                    self._lever,
                     d.ctrl,
                 ],
+                block_dim=gpu.LANES,
             )
             wp.copy(self._before, d.qpos)
             wp.copy(self._speed, d.qvel)
@@ -235,21 +241,25 @@ class Batch:
             mjw.step2(self.m, d)
             if self._velocity_sum is not None:
                 wp.launch(_add_velocity, self._velocity_sum.shape, [d.qvel, self._velocity_sum])
-            wp.launch(
+            wp.launch_tiled(
                 gpu.settle,
-                self.count,
-                [
+                dim=self.count,
+                inputs=[
                     self.dt,
+                    gpu.exact_rate(self.dt),
                     self._position,
+                    self._lever,
+                    self._known,
                     self._before,
                     self._speed,
                     d.qpos,
                     d.qvel,
                     d.ctrl,
-                    self._samples,
+                    self.oil,
                     self._lag,
                     d.overflow,
                 ],
+                block_dim=gpu.LANES,
             )
             if self.monitor is not None:
                 self.monitor.observe()
