@@ -26,7 +26,7 @@ _NO_CONTACT = (
     "_efc_contact_update",
     "_update_gradient_JTCJ_dense",
 )
-_APART = "_overlap", "_relax_cuda", "_press"
+_WARPS = 8
 
 
 @wp.struct
@@ -221,7 +221,8 @@ class Batch:
             for a in vars(self.m).values()
             if isinstance(a, wp.array) and a.size and wp.types.type_is_int(a.dtype)
         }
-        return Fused(self.count, _NO_CONTACT, constants, 4, Newton(self.m, self.d).table(), _APART)
+        replace = Newton(self.m, self.d).table()
+        return Fused(self.count, _NO_CONTACT, constants, _WARPS, replace, whole=True)
 
     def _capture(self, commands):
         d = self.d

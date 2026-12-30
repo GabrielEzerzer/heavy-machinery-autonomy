@@ -5,7 +5,9 @@ most over in a microsecond. Here a block of threads a world does the work of the
 touch different arrays run side by side, one that needs another's result waits for it. The bodies
 are the original ones and still pass everything through memory, so every operation, its order
 within a thread and its rounding stay as they were. A tiled kernel wider than a warp waits for
-its whole block, so it keeps its own launch. Arrays named as constant are read from the
+its whole block, so it keeps its own launch unless whole steps are joined. Then it takes every
+thread of the block, a condition's body always runs and must leave the worlds alone that it is
+not for, and a loop ends in each world by itself. Arrays named as constant are read from the
 card's constant memory.
 """
 
@@ -146,9 +148,7 @@ return reinterpret_cast<const {kind}*>(words)[{flat}];
     exec(source, scope)
     source = "@wp.func_native('')\n" + source
     scope[key].__annotations__ = {**dict.fromkeys(names, int), "return": array.dtype}
-    return wp.Function(
-        scope[key], key, "", module=module, native_snippet=snippet, source=source
-    )
+    return wp.Function(scope[key], key, "", module=module, native_snippet=snippet, source=source)
 
 
 @dataclass
@@ -199,10 +199,11 @@ def _here(mine, other):
 class Fused:
     """Record the launches this thread makes inside the context and run them as one."""
 
-    def __init__(self, count, skip=(), constants=(), warps=1, replace=None, apart=()):
+    def __init__(self, count, skip=(), constants=(), warps=1, replace=None, apart=(), whole=False):
         self.count, self.skip, self.warps = count, frozenset(skip), warps
         self.constants, self.replace, self.apart = constants, replace or {}, frozenset(apart)
-        self._stages, self._kept, self._options = [], [], None
+        self.whole = whole
+        self._stages, self._kept, self._options, self._inner = [], [], None, False
 
     def __enter__(self):
         _recording.acquire()
@@ -245,7 +246,8 @@ class Fused:
             return
         block = block_dim or 256
         wide = tiled and not other and (block > WARP or len(dim) > 1)
-        if name in self.apart or not same or wide:
+        joined = self.whole and len(dim) == 1 and block <= self.warps * WARP
+        if name in self.apart or not same or wide and not joined:
             self._run()
             self._saved[tiled](kernel, dim=dim, inputs=inputs, outputs=outputs, block_dim=block)
             return
@@ -260,7 +262,7 @@ class Fused:
             self._run()
         self._options = options
         written = _written(kernel, kernel.func)
-        size = WARP if tiled else _size(dim[1:])
+        size = self.warps * WARP if wide else WARP if tiled else _size(dim[1:])
         stage = _Stage(name, size, "call", (kernel, dim[1:], args, tiled))
         for (label, _), value in zip(kernel.adj.arg_types.items(), args, strict=True):
             spans = [_span(array) for array in _arrays(value)]
@@ -296,7 +298,10 @@ class Fused:
         return array
 
     def _if(self, condition, **branches):
-        """Leave a condition and what depends on it as they are."""
+        """Leave a condition and what depends on it as they are, unless whole steps are joined."""
+        if self.whole:
+            branches["on_true"]()
+            return
         self._run()
         self._restore()
         try:
@@ -310,12 +315,29 @@ class Fused:
         The engine starts every solve with all sites unsolved, so the first pass always runs.
         """
         while_body(**arguments)
+        if self.whole:
+            self._loop(partial(while_body, **arguments), arguments["ctx"].done)
+            return
         self._run()
         self._restore()
         try:
             wp.capture_while(condition, partial(self._within, while_body), **arguments)
         finally:
             self._record()
+
+    def _loop(self, body, done):
+        """Repeat a body in each world until that world is done."""
+        before, self._stages, self._inner = self._stages, [], True
+        body()
+        inside, self._stages, self._inner = self._stages, before, False
+        end = _Stage("done", 1, "read", (), [_span(done)])
+        first = next(iter(self._groups(inside)))
+        if any(end.after(stage) for stage, _, _ in first):
+            raise ValueError("Expected a loop that ends no world before its first wait")
+        reads = [_span(done), *(x for s in inside for x in s.reads)]
+        writes = [x for s in inside for x in s.writes]
+        stage = _Stage("loop", self.warps * WARP, "loop", (inside, done), reads, writes)
+        self._stages.append(stage)
 
     def _within(self, body, **arguments):
         """Join the launches of a body that runs inside a condition."""
@@ -327,6 +349,8 @@ class Fused:
         """Launch what is recorded so far as one kernel."""
         if not self._stages:
             return
+        if self._inner:
+            raise ValueError("Expected a loop whose launches can all be joined")
         self._restore()
         try:
             self._emit()
@@ -334,9 +358,9 @@ class Fused:
             self._record()
         self._stages, self._options = [], None
 
-    def _groups(self):
+    def _groups(self, stages):
         """Split the stages into groups with no order inside, each within the warps of a block."""
-        left = list(self._stages)
+        left = list(stages)
         while left:
             group, later, free = [], [], self.warps
             for stage in left:
@@ -353,7 +377,6 @@ class Fused:
     def _emit(self):
         module = wp.Module("fused", None)
         names, values, kinds, functions, tables = {}, [], [], {}, {}
-        lines = ["w, lane = wp.tid()"]
 
         def bind(value, kind):
             if isinstance(value, wp.array):
@@ -425,42 +448,57 @@ class Fused:
             low, high = first * WARP, (first + warps) * WARP
             return [f"if lane >= {low} and lane < {high}:", *("    " + line for line in inside)]
 
-        for group in self._groups():
-            for stage, first, warps in group:
-                if stage.kind == "call":
-                    kernel, dim, args, tiled = stage.parts
-                    made, tids, known = function(kernel, args)
-                    given = dict(zip(kernel.adj.arg_types, args, strict=True))
-                    bound = [bind(given[label], kernel.adj.arg_types[label]) for label in known]
-                    size, index = 1, []
-                    for extent in reversed(dim):
-                        inner = f"$k // {size}" if size > 1 else "$k"
-                        whole = extent * size == _size(dim)
-                        index.insert(0, inner if whole else f"({inner}) % {extent}")
-                        size *= extent
-                    if tiled:
-                        index = ["w", *(["0"] * len(dim)), f"lane - {first * WARP}"][:tids]
-                        call = f"{made.key}({', '.join(index + bound)})"
-                        low, high = first * WARP, (first + 1) * WARP
-                        lines += [f"if lane >= {low} and lane < {high}:", "    " + call]
+        def play(stages):
+            lines = []
+            for group in self._groups(stages):
+                for stage, first, warps in group:
+                    if stage.kind == "loop":
+                        inside, done = stage.parts
+                        lines.append(f"while not {bind(done, wp.array(dtype=done.dtype))}[w]:")
+                        lines += ["    " + line for line in play(inside)]
                         continue
-                    call = f"{made.key}({', '.join(['w', *index][:tids] + bound)})"
-                elif stage.kind == "copy":
-                    a, b = (bind(x, wp.array2d(dtype=x.dtype)) for x in stage.parts)
-                    call = f"{a}[w, $k] = {b}[w, $k]"
-                else:
-                    array, value = stage.parts
-                    value = array.dtype() if value is None else value
-                    name = bind(array, wp.array2d(dtype=array.dtype))
-                    call = f"{name}[w, $k] = {bind(value, array.dtype)}"
-                lines += share(stage, first, warps, call)
-            lines.append("_wait()")
+                    if stage.kind == "call":
+                        kernel, dim, args, tiled = stage.parts
+                        made, tids, known = function(kernel, args)
+                        given = dict(zip(kernel.adj.arg_types, args, strict=True))
+                        bound = [bind(given[label], kernel.adj.arg_types[label]) for label in known]
+                        size, index = 1, []
+                        for extent in reversed(dim):
+                            inner = f"$k // {size}" if size > 1 else "$k"
+                            whole = extent * size == _size(dim)
+                            index.insert(0, inner if whole else f"({inner}) % {extent}")
+                            size *= extent
+                        if tiled and stage.size > WARP:
+                            index = ["w", "lane"][:tids]
+                            lines.append(f"{made.key}({', '.join(index + bound)})")
+                            continue
+                        if tiled:
+                            index = ["w", *(["0"] * len(dim)), f"lane - {first * WARP}"][:tids]
+                            call = f"{made.key}({', '.join(index + bound)})"
+                            low, high = first * WARP, (first + 1) * WARP
+                            lines += [f"if lane >= {low} and lane < {high}:", "    " + call]
+                            continue
+                        call = f"{made.key}({', '.join(['w', *index][:tids] + bound)})"
+                    elif stage.kind == "copy":
+                        a, b = (bind(x, wp.array2d(dtype=x.dtype)) for x in stage.parts)
+                        call = f"{a}[w, $k] = {b}[w, $k]"
+                    else:
+                        array, value = stage.parts
+                        value = array.dtype() if value is None else value
+                        name = bind(array, wp.array2d(dtype=array.dtype))
+                        call = f"{name}[w, $k] = {bind(value, array.dtype)}"
+                    lines += share(stage, first, warps, call)
+                lines.append("_wait()")
+            return lines
+
+        lines = ["w, lane = wp.tid()", *play(self._stages)]
         body = textwrap.indent("\n".join(lines), "    ")
         source = f"def fused({', '.join(names.values())}):\n{body}"
         scope = {"wp": wp, "_wait": _wait, **{f.key: f for f, _, _ in functions.values()}}
         exec(source, scope)
         scope["fused"].__annotations__ = dict(zip(names.values(), kinds, strict=True))
-        module.options.update(self._options or {}, enable_backward=False, max_unroll=1)
+        unroll = 16 if self.whole else 1
+        module.options.update(self._options or {}, enable_backward=False, max_unroll=unroll)
         kernel = wp.Kernel(
             scope["fused"],
             key="fused",
