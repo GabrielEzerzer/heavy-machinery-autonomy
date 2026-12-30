@@ -44,7 +44,6 @@ _ENERGY = 1 << 27
 _WORK = 1 << 26
 _BLOCK = 32
 _GROUP = 8
-_CELLS = 8
 _CLEAR = 1.0e-3
 
 
@@ -286,30 +285,15 @@ class Monitor:
         return {**{name: t[name].copy() for name in fields}, **support(t, self.dt)}
 
 
-@wp.func
-def _carry(total: float, value: float):
-    """The rounded sum of two numbers and exactly what the rounding dropped."""
-    both = total + value
-    part = both - total
-    return wp.vec2(both, (total - (both - part)) + (value - part))
-
-
 @wp.kernel
 def _mass(h: wp.array3d[float], c: wp.array3d[float], total: wp.array[F]):
-    """Add a few columns in single precision with what it rounds off, then once in double."""
-    w, group, lane = wp.tid()
+    w, lane = wp.tid()
     n = h.shape[1]
-    high = wp.vec2()
-    low = wp.float32(0.0)
-    for k in range(_CELLS):
-        cell = (group * _CELLS + k) * _BLOCK + lane
-        if cell < n * n:
-            i, j = cell // n, cell % n
-            soil = wp.vec2(h[w, i, j], c[w, i, j])
-            for part in range(2):
-                high = _carry(high[0], soil[part])
-                low += high[1]
-    wp.atomic_add(total, w, F(high[0]) + F(low))
+    value = F(0.0)
+    for k in range(lane, n * n, 2048):
+        i, j = k // n, k % n
+        value += F(h[w, i, j]) + F(c[w, i, j])
+    wp.atomic_add(total, w, value)
 
 
 @wp.func
@@ -421,9 +405,7 @@ class Audit:
         """Weigh the whole bed and correct the sum that the steps carry on from."""
         t = self.terrain
         self.ground.zero_()
-        groups = -(-(t.height.shape[1] ** 2) // (_BLOCK * _CELLS))
-        inputs = [t.height, t.compaction, self.ground]
-        wp.launch(_mass, (t.count, groups, _BLOCK), inputs, device=t.device)
+        wp.launch(_mass, (t.count, 2048), [t.height, t.compaction, self.ground], device=t.device)
         soil = [t.tool.inventory, t.tool.airborne, self.ground, self.initial, self.change]
         wp.launch(_weigh, t.count, [t.tool._kg_per_m, *soil, flags], device=t.device)
 

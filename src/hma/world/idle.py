@@ -16,7 +16,6 @@ from hma.world.shell import _start
 wp.set_module_options({"enable_backward": False})
 
 CLEARANCE = 0.01
-_STRIP = 8
 _LIP = np.array([[0.0, 0.0, 0.0], [-0.134, 0.0, -0.124]]) + np.array(_TIP)
 
 
@@ -47,21 +46,19 @@ def _highest(
     side: int,
     ground: wp.array(dtype=float),
 ):
-    w, u, strip = wp.tid()
+    w, u = wp.tid()
     n = height.shape[1]
     start = _start(pose[w, 1], dx, n, side)
     i = start[0] + u
-    first, last = wp.max(0, start[1]), wp.min(n, start[1] + side) - 1
-    first += strip * _STRIP
-    if i < 0 or i >= n or first > last:
+    if i < 0 or i >= n:
         return
     top = wp.float32(-2.0)
-    for k in range(_STRIP):
-        j = wp.min(first + k, last)
+    for j in range(wp.max(0, start[1]), wp.min(n, start[1] + side)):
         h = height[w, i, j]
         c = compaction[w, i, j]
-        sound = wp.isfinite(h) and wp.isfinite(c) and c >= 0.0
-        top = wp.max(top, wp.where(sound, h, wp.float32(wp.inf)))
+        if not (wp.isfinite(h) and wp.isfinite(c) and c >= 0.0):
+            h = wp.inf
+        top = wp.max(top, h)
     if top > ground[w]:
         wp.atomic_max(ground, w, top)
 
@@ -94,9 +91,8 @@ def _judge(
     settled = settled and stored[w] == 0 and ceiling[w] == 0
     settled = settled and state.live[w] == 0 and state.error[w] == 0
     lowest = wp.float32(wp.inf)
-    for k in range(0, corners.shape[0], _STRIP):
-        for j in range(_STRIP):
-            lowest = wp.min(lowest, wp.transform_point(bucket, corners[k + j])[2])
+    for k in range(corners.shape[0]):
+        lowest = wp.min(lowest, wp.transform_point(bucket, corners[k])[2])
     near = wp.bool(True)
     if wp.length_sq(wp.transform_get_rotation(before)) > 0.0:
         span = wp.transform_vector(bucket, wp.vec3(0.0, 1.0, 0.0))
@@ -126,7 +122,7 @@ class Idle:
         self.clearance = CLEARANCE
         corners = wp.array(outline(t.shell.points.numpy()), dtype=wp.vec3, device=device)
         side = bed.flow.shape[1]
-        self._shape = t.count, side, -(-side // _STRIP)
+        self._shape = t.count, side
         self._soil = [t.height, t.compaction, t.pose, t.dx, side, self.ground]
         self._machine = [t.pose, t.velocity, corners, self.ground, tool.uneven, tool._previous]
         self._machine += [tool._advance, tool.inventory, tool._flight, bed.has_stored]

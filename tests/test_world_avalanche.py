@@ -167,12 +167,9 @@ def test_reset_forgets_the_bucket_of_an_interrupted_pass(device, monkeypatch, ma
     launch = wp.launch
 
     def interrupted(kernel, *args, **kwargs):
-        if kernel is avalanche._relax_cpu:
+        if kernel in (avalanche._relax_cpu, avalanche._relax_cuda):
             raise KeyboardInterrupt
         return launch(kernel, *args, **kwargs)
-
-    def tiled(*args, **kwargs):
-        raise KeyboardInterrupt
 
     h = np.zeros((2, 200, 200), dtype=np.float32)
     h[:, :100] = 0.2
@@ -194,7 +191,6 @@ def test_reset_forgets_the_bucket_of_an_interrupted_pass(device, monkeypatch, ma
     sweep(used, -1.4, period - 1)
     with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
         patch.setattr(wp, "launch", interrupted)
-        patch.setattr(wp, "launch_tiled", tiled)
         sweep(used, -1.4, 1)
     assert np.isfinite(used.flow.ceiling.numpy()).any(axis=(1, 2)).all()
     used.flow.reset(None if mask is None else np.array(mask))

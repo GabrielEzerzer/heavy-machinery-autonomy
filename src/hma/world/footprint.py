@@ -18,7 +18,7 @@ _DEPTH = 2.0
 _DAMPING = 1.8e5
 _SHEAR_DAMPING = 7.0e4
 _WIDTH = 8
-_LANES = 256
+_LANES = 128
 _MARGIN = 1.0e-3
 _Strip = wp.types.vector(length=_WIDTH, dtype=float)
 _Cell = wp.types.vector(length=8, dtype=float)
