@@ -57,7 +57,7 @@ class Memory:
         """Run every compiled loop on nothing, so that none has to load in the middle of a dig."""
         self.touch(Tool(0.0, np.full((1, 3), 2 * HALF), 0.0))
         _kernels().withdraw(np.empty(0, np.int64), 0, self._n, self._cells, self._held)
-        nothing = np.full((1, 1), np.nan), np.zeros((1, 1), bool)
+        nothing = np.full((2, 2), np.nan), np.zeros((2, 2), bool)
         self.fuse(Exposure(0.0, *nothing, np.eye(3), np.eye(3, 4)))
         self.sample((np.zeros(1, int), np.zeros(1, int)))
         self._room = self.time_s = None
