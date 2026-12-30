@@ -44,32 +44,45 @@ class Memory:
         shape = (n * n, LAYERS)
         self._n = n
         self._centre = (np.stack(np.divmod(np.arange(n * n), n), axis=1) + 0.5) * CELL - HALF
-        self._z = np.full(shape, np.nan)
-        self._var, self._bias = np.zeros(shape), np.zeros(shape)
-        self._seen, self._missed = np.zeros(shape, np.int32), np.zeros(shape, np.int32)
-        self._time = np.full(shape, -np.inf)
-        self._anchor = np.full(shape, np.nan)
-        self._withdrawn = np.zeros(shape, bool)
+        self._cells = np.zeros(shape, _kernels().SURFACE)
+        self._cells["z"] = self._cells["anchor"] = np.nan
+        self._cells["time"] = -np.inf
+        self._used, self._matched = np.zeros(n * n, bool), np.zeros(n * n, np.uint8)
+        self._span = np.array([np.inf, -np.inf])
         self._laden = self._poured = False
-        self._scratch = None
+        self._room = None
         self.time_s = None
         self.lift_m = 0.0
 
-    @property
-    def _state(self):
-        return (
-            self._z, self._var, self._bias, self._seen,
-            self._missed, self._time, self._anchor, self._withdrawn,
-        )  # fmt: skip
+    _z = property(lambda self: self._cells["z"])
+    _var = property(lambda self: self._cells["var"])
+    _bias = property(lambda self: self._cells["bias"])
+    _time = property(lambda self: self._cells["time"])
+    _seen = property(lambda self: self._cells["seen"])
+    _missed = property(lambda self: self._cells["missed"])
+    _anchor = property(lambda self: self._cells["anchor"])
+    _withdrawn = property(lambda self: self._cells["withdrawn"])
+
+    def _scratch(self, size):
+        """Working arrays for one exposure of this many pixels, reused by the next."""
+        if self._room is None or self._room[1].shape[1] < size:
+            run, cells = _kernels(), self._n**2
+            self._room = (
+                np.empty((2, size, 3)), np.empty((5, size)),
+                np.zeros(cells, np.int32), np.empty(cells, np.int32),
+                np.empty(size, run.RETURN), np.empty(cells, np.int64), np.empty(size, run.PART),
+                np.empty(cells * LAYERS, np.int64),
+            )  # fmt: skip
+        return self._room
 
     def touch(self, tool):
         """Withdraw surfaces the bucket may have moved, and those under a tipping bucket."""
-        run, state = _kernels(), self._state
+        run, state = _kernels(), self._cells
         column = np.empty(len(tool.points), np.int64)
         limits = TOUCH_M, UNKNOWN_CONTACT_M
-        grid = HALF, CELL, self._n
+        plan = HALF, CELL, self._n, GAP
         contact, inside = run.lowered(
-            tool.points, self.lift_m, grid, limits, state, CONFIRM, column
+            tool.points, self.lift_m, plan, limits, state, CONFIRM, column
         )
         if not inside:
             return
@@ -85,10 +98,10 @@ class Memory:
             return
         run.withdraw(column, round(reach / CELL), self._n, state)
 
-    def _settle(self, column, z):
+    def _settle(self, parts):
         """Median offset between ground that has not changed and its first settled height."""
-        gap = np.empty(len(z))
-        found = _kernels().settle(column, z, self._anchor, self.lift_m, ANCHOR_GATE_M, gap)
+        gap = np.empty(len(parts))
+        found = _kernels().settle(parts, self._cells, self.lift_m, ANCHOR_GATE_M, gap)
         if found >= ANCHOR_COLUMNS:
             self.lift_m = float(np.median(gap[:found]))
 
@@ -96,58 +109,45 @@ class Memory:
         """Add one exposure and drop surfaces that several rays in a row passed through."""
         run, depth, pose = _kernels(), exposure.depth, exposure.pose
         focal, width = exposure.matrix[0, 0], depth.shape[1]
-        size = depth.size
-        if self._scratch is None or len(self._scratch[5]) < size:
-            self._scratch = (
-                np.zeros(self._n**2, np.int32), np.empty(self._n**2, np.int32),
-                np.empty(size, np.int32), np.empty(size, np.int32),
-                np.empty(size, np.int32), np.empty(size), np.empty((3, size)),
-            )  # fmt: skip
-            self._sight, self._turned = np.empty((2, size, 3))
-        grid = rays(exposure.matrix, depth.shape)
-        distance = np.empty(size)
-        count = run.gather(
-            depth, exposure.machine, grid[0, :, 0], grid[:, 0, 1], self._sight, distance
+        plan = HALF, CELL, self._n, GAP
+        sight, values, count, first, returns, touched, parts, gone = self._scratch(depth.size)
+        found = run.gather(
+            depth, exposure.machine, rays(exposure.matrix, depth.shape), sight[0], values[0]
         )
-        distance = distance[:count]
-        sight = np.matmul(self._sight[:count], pose[:, :3].T, out=self._turned[:count])
-        column, parts = np.empty(count, np.int32), np.empty((3, count))
-        noise = np.hypot(PIXEL_NOISE, PATCH_NOISE)
+        distance, column, z, noise, bias = values[:, :found]
+        sight = np.matmul(sight[0, :found], pose[:, :3].T, out=sight[1, :found])
         errors = (
-            noise,
+            np.hypot(PIXEL_NOISE, PATCH_NOISE),
             focal * MATCH_WIDTH / width * BASELINE_M,
             np.hypot(MOUNT_ROTATION_RAD, TILT_RAD),
             SCALE,
             MOUNT_POSITION_M**2,
         )
-        found = run.surfaces(
-            sight, distance, pose[:, 3], (HALF, CELL, self._n, GAP), errors,
-            self._scratch, column, parts,
+        run.locate(sight, distance, pose[:, 3], plan, errors, column, z, noise, bias)
+        found = run.surfaces(column, z, noise, bias, GAP, count, first, returns, touched, parts)
+        parts = parts[:found]
+        self._settle(parts)
+        rules = *GATE_M, DRIFT_M2_S, CONFIRM, ANCHOR_SIGHTINGS
+        run.merge(
+            parts, self.lift_m, SPREAD_M**2, exposure.time_s, rules,
+            self._cells, self._used, self._matched, self._span,
         )  # fmt: skip
-        column, parts = column[:found], parts[:, :found]
-        matched = np.zeros_like(self._withdrawn)
-        if found:
-            self._settle(column, parts[0])
-            parts[0] += self.lift_m
-            parts[1] += SPREAD_M**2
-            rules = *GATE_M, DRIFT_M2_S, CONFIRM, ANCHOR_SIGHTINGS
-            run.merge(column, parts, exposure.time_s, rules, self._state, matched)
         pose = pose + self.lift_m * np.array([[0] * 4, [0] * 4, [0, 0, 0, 1]])
-        gone = np.empty(self._z.size, np.int64)
         found = run.pierced(
-            self._z, matched, HALF, CELL, self._n, depth, exposure.matrix, pose,
-            1.5 * range_noise(1.0, focal, width), gone,
+            self._cells, self._used, self._matched, self._span, plan, depth,
+            exposure.matrix, pose, 1.5 * range_noise(1.0, focal, width), gone,
         )  # fmt: skip
+        gone = gone[:found]
         if found < 0:
-            gone = self._pierced(exposure._replace(pose=pose), matched, focal, width)
-        else:
-            gone = gone[:found]
-        run.drop(gone, MISSES, self._state)
+            gone = self._pierced(exposure._replace(pose=pose), focal, width)
+        run.drop(gone, MISSES, self._cells)
+        self._matched[parts["column"]] = 0
         self.time_s = exposure.time_s
 
-    def _pierced(self, exposure, matched, focal, width):
+    def _pierced(self, exposure, focal, width):
         """The slow, exact list of surfaces the camera sees through."""
-        index = np.flatnonzero(np.isfinite(self._z) & ~matched)
+        matched = self._matched[:, None] >> np.arange(LAYERS) & 1
+        index = np.flatnonzero(np.isfinite(self._z) & (matched == 0))
         column, layer = np.divmod(index, LAYERS)
         points = np.column_stack([self._centre[column], self._z[column, layer]])
         points -= exposure.pose[:, 3]
@@ -180,7 +180,7 @@ class Memory:
 
     def _view(self, column, shape):
         state, view = np.empty(len(column), np.int64), np.empty((4, len(column)))
-        _kernels().view(column, self._state, CONFIRM, state, view)
+        _kernels().view(column, self._cells, CONFIRM, state, *view)
         height, variance, sigma, seen_s = view.reshape(4, *shape)
         return {
             "height": height,

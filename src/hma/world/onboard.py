@@ -176,7 +176,7 @@ class Onboard:
         grid = rays(matrix, depth.shape)
         machine, unsure = np.zeros(depth.shape, bool), np.empty(len(axes), bool)
         hide(
-            depth, grid[0, :, 0].copy(), grid[:, 0, 1].copy(), matrix, near, far,
+            depth, near, far, grid[0, :, 0].copy(), grid[:, 0, 1].copy(), matrix,
             np.ascontiguousarray(turn.T @ axes), (centre - position) @ turn, self._half,
             machine, unsure,
         )  # fmt: skip
@@ -212,10 +212,11 @@ class Onboard:
         if moved:
             self.refused["moved"] += 1
             return None
-        from hma.world.mapping import metres
+        from hma.world.mapping import TILE, metres
 
         depth = np.empty(packet["depth_mm"].shape)
-        count, near, far = metres(packet["depth_mm"], depth)
+        near, far = np.empty((2, *(-(-n // TILE) for n in depth.shape)))
+        metres(packet["depth_mm"], depth, near, far)
         c, s = np.cos(joint[0]), np.sin(joint[0])
         swing = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
         mount = packet["camera_pose"]
