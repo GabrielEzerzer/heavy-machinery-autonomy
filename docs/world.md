@@ -190,7 +190,7 @@ Peak shaft demand stayed below 44 kW. The largest rolling 250 ms hydraulic energ
 
 ### Time a batch on CUDA
 
-The [batch](../src/hma/world/batch.py) keeps pressure control, pump allocation, chamber integration, soil and machine dynamics on the GPU. It sends commands and checks for solver errors once per block. The viewer reads one world back for display. To time a headless batch, run this from Python with the GPU extra installed.
+The [batch](../src/hma/world/batch.py) keeps pressure control, pump allocation, chamber integration, soil and machine dynamics on the GPU. It sends commands and checks for solver errors once per block. On soil, launches that each touch one site are [joined](../src/hma/world/fuse.py) into a few kernels with the same operations, which spares the card most of its starts and waits. A joined step must give the same bits as [separate launches](../tests/test_world_fuse.py). The viewer reads one world back for display. To time a headless batch, run this from Python with the GPU extra installed.
 
 ```python
 import numpy as np
