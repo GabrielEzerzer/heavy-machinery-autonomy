@@ -100,11 +100,6 @@ class Cycle(gym.Env):
     def path(self):
         return self._path
 
-    @path.setter
-    def path(self, folder):
-        self.stop("external_reset")
-        self._path = self._attempt_root = Path(folder)
-
     def check_time(self):
         if monotonic() >= self.deadline:
             raise TimeoutError("Wall budget")

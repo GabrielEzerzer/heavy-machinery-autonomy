@@ -40,6 +40,6 @@ The camera draws depth only, since the driver never reads the colour image. Phys
 python -m pip install -e ".[dev,train,gpu]"
 ```
 
-Each device needs its own complete control series. Evaluation checks the recorded device against the request and receipt while replaying stored states offline. Packet replay uses only saved inputs. A control passes the check only with the physics device, controller, simulator and package versions it was recorded with.
+Each device needs its own complete control series. Evaluation checks the recorded device against the request and receipt while replaying stored states offline. Packet replay uses only saved inputs. A control passes the check only with the physics device, controller, simulator source and simulator package versions it was recorded with.
 
 The independent evaluator tracks in-patch pickup, held mass above the source and receiver, release over the receiver, flight slots disappearing there and signed compaction-corrected ground change. Its linked quantity is bounded by all of those measurements. Between-sample events, mixed pickup and ambiguous flight limit attribution. A successful demonstration establishes neither learning nor job completion. Keep site 42 out of updates. Follow [physical verification](verification.md) before qualification or integration.

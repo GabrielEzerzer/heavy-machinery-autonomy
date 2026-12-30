@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from importlib.metadata import version
 from pathlib import Path
 
 import numpy as np
@@ -33,7 +32,6 @@ def identity(physics_device="cpu"):
     return dict(
         controller=controller_digest(), controller_schema=CONTROLLER_SCHEMA,
         reference=reference, model=_signature(model),
-        packages=dict(gymnasium=version("gymnasium")),
     )
 
 
