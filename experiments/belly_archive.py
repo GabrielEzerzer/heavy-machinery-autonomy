@@ -1,6 +1,6 @@
 """Which archived digs would the wider belly check stop, and what stands over the soil that stops them?
 
-    python archive.py OUT.json SECONDS FOLDER ...
+    python belly_archive.py OUT.json SECONDS FOLDER ...
 
 Geometry only, at the recorded 32 Hz frames; the solver also checks between them. For every column whose centre is
 under the plate: does its top pass the plate, did one of the nine old points already see it, and is there chassis
@@ -163,7 +163,7 @@ def scan(dx, bed, frames, offsets, cells, values):
 
 
 if __name__ == "__main__":
-    seen, rows, skipped, late = set(), [], [], []
+    seen, rows, skipped, late, manifest = set(), [], [], [], {}
     for path in [
         p
         for folder in folders
@@ -173,6 +173,7 @@ if __name__ == "__main__":
         if time.time() - start > limit:
             late.append(str(path))
             continue
+        manifest[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
         try:
             for w, dx, bed, *a in read(path):
                 key = hashlib.sha256(a[0].tobytes()).hexdigest()
@@ -194,10 +195,13 @@ if __name__ == "__main__":
         metal=sum(r["metal"] > 0 for r in rows),
         metal_unseen=sum(r["metal_unseen"] > 0 for r in rows),
         least_gap_mm=min(r["least_gap_mm"] for r in rows) if rows else None,
+        files=len(manifest),
         unread=len(late),
         skipped=len(skipped),
     )
-    out.write_text(json.dumps(dict(summary=s, rows=rows, skipped=skipped, late=late), indent=1))
+    out.write_text(
+        json.dumps(dict(summary=s, files=manifest, rows=rows, skipped=skipped, late=late), indent=1)
+    )
     print(json.dumps(s, indent=1))
     print(skipped[:5])
     print(round(time.time() - start, 1), "s")
