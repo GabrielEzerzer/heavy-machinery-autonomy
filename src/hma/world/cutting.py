@@ -12,7 +12,7 @@ from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world import flight
 from hma.world.balance import PAYLOAD_CENTRE
 from hma.world.faults import MachineFault
-from hma.world.lanes import product, tally
+from hma.world.lanes import product, put, tally
 from hma.world.material import SAND
 
 wp.set_module_options({"enable_backward": False})
@@ -150,11 +150,6 @@ def _rise(sweep: _Sweep, room: wp.float64, scale: wp.float64):
 def _wait(): ...
 
 
-@wp.func_native("tile.data(i) = value;")
-def _put(tile: Any, i: int, value: Any):
-    """Write to block memory without the barrier that comes with an assignment in Warp."""
-
-
 @wp.func_native("""
 wp::vec3 c = wp::cross(a, b);
 #if defined(__CUDA_ARCH__)
@@ -247,7 +242,7 @@ def _cell(
     """Sweep the samples of a cell. Six products of its factors are what it adds to the sweep."""
     out = _Cell()
     for q in range(2 * _SUMS):
-        _put(factors, place + q, wp.float64(0.0))
+        put(factors, place + q, wp.float64(0.0))
     dx = bed.dx
     span = lip.span
     old_edge = wp.transform_point(previous, _TIP)
@@ -326,15 +321,15 @@ def _cell(
     if commit and bed.cut_kg:
         bed.cut_kg[w, i, j] += amount * bed.kg_per_m
     share = amount / depth
-    _put(factors, place, amount)
-    _put(factors, place + 1, wp.float64(1.0))
-    _put(factors, place + 2, amount)
-    _put(factors, place + 3, scoop / depth)
+    put(factors, place, amount)
+    put(factors, place + 1, wp.float64(1.0))
+    put(factors, place + 2, amount)
+    put(factors, place + 3, scoop / depth)
     for axis in range(2):
-        _put(factors, place + 4 + 2 * axis, spill[axis])
-        _put(factors, place + 5 + 2 * axis, share)
-        _put(factors, place + 8 + 2 * axis, extra[axis])
-        _put(factors, place + 9 + 2 * axis, share)
+        put(factors, place + 4 + 2 * axis, spill[axis])
+        put(factors, place + 5 + 2 * axis, share)
+        put(factors, place + 8 + 2 * axis, extra[axis])
+        put(factors, place + 9 + 2 * axis, share)
     return out
 
 
@@ -343,7 +338,8 @@ def _reached(
     bed: _Bed, w: int, i: int, j: int, previous: wp.transform, edge: wp.vec3, span: wp.vec3
 ):
     """Whether the lip came near a cell. Soil that is not sound counts, so that it is reported."""
-    top, shortening = bed.height[w, i, j], bed.compaction[w, i, j]
+    top = bed.height[w, i, j]
+    shortening = bed.compaction[w, i, j]
     if not wp.isfinite(top) or not wp.isfinite(shortening) or shortening < 0.0:
         return True
     dx, n = bed.dx, bed.height.shape[1]
@@ -392,8 +388,8 @@ def _sweep(
         total += other[2] * other[3]
     results = 2 if second else 1
     for q in range(lane, _SUMS * results, lanes):
-        _put(sums, q, wp.float64(0.0))
-        _put(spans, q // _SUMS, _Sweep())
+        put(sums, q, wp.float64(0.0))
+        put(spans, q // _SUMS, _Sweep())
     for begin in range(0, total, _LANES):
         count = wp.int32(0)
         for lead in range(lane, _LANES, lanes):
@@ -407,7 +403,7 @@ def _sweep(
                 near = _reached(bed, w, at[0], at[1], behind, ahead, lip.span)
             rank = tally(near)
             if near:
-                _put(found, count + rank[0], item)
+                put(found, count + rank[0], item)
             count += rank[1]
         _wait()
         for k in range(lane, count, lanes):
@@ -421,7 +417,7 @@ def _sweep(
                 start, end = behind, ahead
             place = 2 * _SUMS * k
             cell = _cell(bed, w, at[0], at[1], start, end, lip, commit, factors, place)
-            _put(cells, k, cell)
+            put(cells, k, cell)
         _wait()
         for q in range(lane, _SUMS * results, lanes):
             which, term = q // _SUMS, 2 * (q % _SUMS)
@@ -430,7 +426,7 @@ def _sweep(
                 place = 2 * _SUMS * k
                 if (found[k] >= own) == (which == 1) and factors[place] != wp.float64(0.0):
                     value += factors[place + term] * factors[place + term + 1]
-            _put(sums, q, value)
+            put(sums, q, value)
             if term != 0:
                 continue
             span = spans[which]
@@ -445,14 +441,15 @@ def _sweep(
                 span.reach = wp.max(span.reach, cell.reach)
                 if commit:
                     bed.uneven[w] = wp.max(bed.uneven[w], cell.uneven)
-            _put(spans, which, span)
+            put(spans, which, span)
         _wait()
 
 
 @wp.func
 def _result(sums: Any, spans: Any, which: int):
     """A finished sweep, for the lane that goes on with it."""
-    out, at = spans[which], _SUMS * which
+    out = spans[which]
+    at = _SUMS * which
     out.cut = sums[at]
     out.scoop = sums[at + 1]
     out.spill = wp.vec2d(sums[at + 2], sums[at + 3])
@@ -633,7 +630,7 @@ def _cut(
     room = wp.float64(soil.capacity) - carried
     for reading in range(lane, _TEETH, lanes):
         drag = _resistance(bed, soil, state.error, w, origin, edge, span, twist, reading)
-        _put(readings, reading, drag)
+        put(readings, reading, drag)
     _wait()
     contact = wp.spatial_vector()
     if first:
@@ -669,7 +666,8 @@ def _cut(
         charge = wp.float32(0.0)
         offset = wp.float32(0.0)
         if first:
-            actual, strip = _result(sums, spans, 0), _Sweep()
+            actual = _result(sums, spans, 0)
+            strip = _Sweep()
             if path.strip:
                 strip = _result(sums, spans, 1)
             if path.resumed:
@@ -709,7 +707,7 @@ def _cut(
                     scoop = actual.scoop
                 credit -= cost
                 advance[w].start = bucket
-            _put(cutting, 0, int(cut > wp.float64(0.0)))
+            put(cutting, 0, int(cut > wp.float64(0.0)))
         _wait()
         if cutting[0] != 0:
             _sweep(
@@ -867,8 +865,10 @@ def _dig(
     _wait()
     flight.fly_all(state, bed.height, cell, step, w, lane)
     _wait()
+    lanes = wp.block_dim()
+    flight.settle(state, bed.height, cell, bed.kg_per_m, bed.compaction, bed_change, w, lane, lanes)
+    _wait()
     if lane == 0:
-        flight.settle(state, bed.height, cell, bed.kg_per_m, bed.compaction, bed_change, w)
         _spill_work(state, pose, velocity, wrench, dt, w)
 
 

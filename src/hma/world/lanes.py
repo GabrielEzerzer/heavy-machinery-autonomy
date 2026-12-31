@@ -1,5 +1,7 @@
 """Let the 32 threads of a warp share the work of one world and wait for each other."""
 
+from typing import Any
+
 import warp as wp
 
 LANES = 32
@@ -20,6 +22,12 @@ __syncthreads();
 """)
 def wait_block():
     """Wait for every warp of the block, in a kernel that has the block to itself."""
+    ...
+
+
+@wp.func_native("tile.data(i) = value;")
+def put(tile: Any, i: int, value: Any):
+    """Write to block memory without the barrier that comes with an assignment in Warp."""
     ...
 
 
