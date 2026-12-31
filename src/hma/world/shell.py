@@ -2,6 +2,7 @@
 The tool pays for any increase in gravitational energy in addition to dissipative drag.
 """
 
+import math
 from typing import Any
 
 import numpy as np
@@ -26,10 +27,28 @@ _EXACT = 2.0**24
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _LANES = 256
 _WARP = 32
-_WARPS = _LANES // _WARP
-STEEL_BLOCK = 16
+_FINDERS = 32768
+_WARPS = 1024
+STEEL_BLOCK = STEEL_GROUP = 16
+_SEARCHERS = 32
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
 _Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
+
+
+@wp.struct
+class _Motion:
+    bucket: wp.transform
+    turn: wp.mat33
+    twist: wp.spatial_vector
+    span: wp.vec3
+    mouth: wp.vec3
+    forward: wp.vec3
+    across: wp.vec3
+    lip: wp.vec3
+    upper: float
+    start: wp.vec2i
+    width: float
+    size: int
 
 
 @wp.struct
@@ -56,26 +75,18 @@ class _Bed:
     gain: wp.array3d(dtype=int)
     has_stored: wp.array(dtype=int)
     busy: wp.array(dtype=int)
+    motion: wp.array(dtype=_Motion)
+    near: wp.array(dtype=int)
+    moved: wp.array(dtype=int)
+    felt: wp.array2d(dtype=wp.int64)
     listed: wp.array2d(dtype=int)
     count: wp.array(dtype=int)
     yielding: wp.array2d(dtype=int)
     yields: wp.array(dtype=int)
-
-
-@wp.struct
-class _Motion:
-    bucket: wp.transform
-    turn: wp.mat33
-    twist: wp.spatial_vector
-    span: wp.vec3
-    mouth: wp.vec3
-    forward: wp.vec3
-    across: wp.vec3
-    lip: wp.vec3
-    upper: float
-    start: wp.vec2i
-    width: float
-    size: int
+    sites: wp.array(dtype=int)
+    hands: wp.array(dtype=wp.vec2i)
+    probed: wp.array(dtype=wp.vec3i)
+    dealt: wp.array(dtype=int)
 
 
 @wp.struct
@@ -93,6 +104,12 @@ class Steel:
     points: wp.array(dtype=wp.vec3)
     centre: wp.array(dtype=wp.vec3)
     half: wp.array(dtype=wp.vec3)
+    group_centre: wp.array(dtype=wp.vec3)
+    group_half: wp.array(dtype=wp.vec3)
+    groups: wp.array3d(dtype=int)
+    group_count: wp.array2d(dtype=int)
+    blocks: wp.array3d(dtype=int)
+    block_count: wp.array2d(dtype=int)
 
 
 @wp.func
@@ -148,7 +165,7 @@ def _samples(model, spacing):
     return points, area[face] * weight[:, None]
 
 
-def _steel(points, device):
+def _steel(points, count, device):
     """Order the samples along a Z-shaped curve, so that a block of them lies close together."""
     place = np.floor((points - points.min(axis=0)) / 0.004).astype(np.int64)
     code = sum(((place >> bit) & 1) << (3 * bit + 2 - np.arange(3)) for bit in range(10))
@@ -160,6 +177,16 @@ def _steel(points, device):
     steel.points = wp.array(points, dtype=wp.vec3, device=device)
     steel.centre = wp.array(0.5 * (low + high), dtype=wp.vec3, device=device)
     steel.half = wp.array(0.5 * (high - low), dtype=wp.vec3, device=device)
+    first = np.arange(0, len(low), STEEL_GROUP)
+    parts = max(1, _SEARCHERS // count) if wp.get_device(device).is_cuda else 1
+    share = -(-len(first) // parts)
+    steel.blocks = wp.empty((count, parts, share * STEEL_GROUP), dtype=int, device=device)
+    steel.groups = wp.empty((count, parts, share), dtype=int, device=device)
+    low, high = np.minimum.reduceat(low, first), np.maximum.reduceat(high, first)
+    steel.group_centre = wp.array(0.5 * (low + high), dtype=wp.vec3, device=device)
+    steel.group_half = wp.array(0.5 * (high - low), dtype=wp.vec3, device=device)
+    steel.block_count = wp.zeros((count, parts), dtype=int, device=device)
+    steel.group_count = wp.zeros((count, parts), dtype=int, device=device)
     return steel
 
 
@@ -227,10 +254,6 @@ def _wait(): ...
 @wp.func_native("tile.data(i) = value;")
 def _put(tile: Any, i: int, value: Any):
     """Write to block memory without the barrier that comes with an assignment in Warp."""
-
-
-@wp.func_native("wp::atomic_or(&words.data(i), bits);")
-def _mark(words: Any, i: int, bits: wp.uint32): ...
 
 
 @wp.func_native("""
@@ -629,27 +652,33 @@ def _commit(
     return bed.weight * bed.dx * bed.dx * rise
 
 
+@wp.func
+def _gather(bed: _Bed, w: int, lane: int, felt: _Sum):
+    """Add what the lanes of a warp felt to their site. Whole numbers add up in any order."""
+    for axis in range(12):
+        value = _warp_sum(felt[axis])
+        if lane == 0 and value != wp.int64(0):
+            wp.atomic_add(bed.felt, w, axis, value)
+
+
 @wp.kernel
-def _press(
+def _approach(
     bed: _Bed,
     pose: wp.array2d(dtype=wp.transform),
     velocity: wp.array2d(dtype=wp.spatial_vector),
     lo: wp.vec3,
     hi: wp.vec3,
-    bed_change: wp.array(dtype=wp.float64),
-    wrench: wp.array2d(dtype=wp.spatial_vector),
 ):
-    """Add up what every panel feels, lane after lane, and move the soil it pushes."""
+    """List the sites whose steel may be in soil and how their buckets move."""
     w, lane = wp.tid()
+    if lane == 0:
+        bed.near[w] = 0
     if bed.busy[w] == 0:
         if lane == 0:
             bed.has_stored[w] = 0
         return
     lanes, side, n = wp.block_dim(), bed.flow.shape[1], bed.height.shape[1]
     parts = wp.tile_empty(shape=_LANES, dtype=float, storage="shared")
-    sums = wp.tile_empty(shape=13, dtype=float, storage="shared")
-    exact = wp.tile_empty(shape=(12, _WARPS), dtype=wp.int64, storage="shared")
-    words = wp.tile_empty(shape=2, dtype=wp.uint32, storage="shared")
     start = _start(pose[w, 1], bed.dx, n, side)
     peak = wp.float32(-_DEPTH)
     for k in range(lane, side * side, lanes):
@@ -657,11 +686,6 @@ def _press(
         if i >= 0 and i < n and j >= 0 and j < n:
             peak = wp.max(peak, bed.height[w, i, j])
     _put(parts, lane, peak)
-    if lane == 0:
-        bed.count[w] = 0
-        bed.yields[w] = 0
-    for k in range(lane, 2, lanes):
-        _put(words, k, wp.uint32(0))
     _wait()
     if lane < 16:
         for k in range(lane, lanes, 16):
@@ -672,75 +696,157 @@ def _press(
     _wait()
     for k in range(wp.min(16, lanes)):
         peak = wp.max(peak, parts[k])
-    _wait()
-    near = _box_min_z(pose[w, 1], lo, hi) - 1.0e-5 < peak
-    if not near and bed.has_stored[w] == 0:
-        return
-    m = _motion(bed, pose, velocity, w, peak)
-    for k in range(lane, bed.points.shape[0], lanes):
-        if not near:
+    if _box_min_z(pose[w, 1], lo, hi) - 1.0e-5 < peak:
+        for axis in range(lane, 12, lanes):
+            bed.felt[w, axis] = wp.int64(0)
+        if lane == 0:
+            bed.near[w] = 1
+            bed.moved[w] = 0
+            bed.has_stored[w] = 0
+            bed.count[w] = 0
+            bed.yields[w] = 0
+            bed.motion[w] = _motion(bed, pose, velocity, w, peak)
+            bed.sites[wp.atomic_add(bed.dealt, 0, 1)] = w
+    elif bed.has_stored[w] != 0:
+        for k in range(lane, bed.points.shape[0], lanes):
             bed.stored[w, k] = 0.0
-        elif _touches(bed, m, w, k):
+        _wait()
+        if lane == 0:
+            bed.has_stored[w] = 0
+
+
+@wp.kernel
+def _find(bed: _Bed, lanes: int):
+    """List the panels of every site that may be in soil or have energy to give back."""
+    panels = bed.points.shape[0]
+    for item in range(wp.tid(), bed.dealt[0] * panels, lanes):
+        w, k = bed.sites[item // panels], item % panels
+        if _touches(bed, bed.motion[w], w, k):
             bed.listed[w, wp.atomic_add(bed.count, w, 1)] = k
-    _wait()
-    felt = _Sum()
-    for item in range(lane, bed.count[w], lanes):
-        k = bed.listed[w, item]
-        first = bed.probes[k, 0]
-        if first[3] > 0.0 and _bites(bed, m, w, k):
-            bed.yielding[w, wp.atomic_add(bed.yields, w, 1)] = k
-        out = _react(bed, m, w, k)
-        for axis in range(6):
-            felt[axis] += wp.int64(wp.round(out.force[axis] * _EXACT))
-            felt[6 + axis] += wp.int64(wp.round(out.sweep[axis] * _EXACT))
-        if out.moved != 0:
-            _mark(words, 0, wp.uint32(1))
-        if out.stored != 0:
-            _mark(words, 1, wp.uint32(1))
-    _wait()
-    for item in range(lane, 9 * bed.yields[w], lanes):
-        probe = bed.probes[bed.yielding[w, item // 9], item % 9]
-        if probe[3] > 0.0:
-            face = _yield(bed, m, w, probe)
-            if wp.abs(face[3]) + wp.abs(face[4]) > 0.0:
-                _mark(words, 0, wp.uint32(1))
+
+
+@wp.kernel
+def _deal(bed: _Bed):
+    """Deal each site's panels in hands that a warp plays at once."""
+    w = wp.tid()
+    if bed.near[w] != 0:
+        hands = (bed.count[w] + _WARP - 1) // _WARP
+        first = wp.atomic_add(bed.dealt, 1, hands)
+        for k in range(hands):
+            bed.hands[first + k] = wp.vec2i(w, k * _WARP)
+
+
+@wp.kernel
+def _feel(bed: _Bed, blocks: int):
+    """Add up what every panel feels and deal the points of those that make soil yield."""
+    block, lane = wp.tid()
+    lanes = wp.block_dim()
+    biting = wp.tile_empty(shape=_WARP, dtype=int, storage="shared")
+    place = wp.tile_empty(shape=2, dtype=int, storage="shared")
+    for hand in range(block, bed.dealt[1], blocks):
+        w, start = bed.hands[hand][0], bed.hands[hand][1]
+        m = bed.motion[w]
+        felt = _Sum()
+        for k in range(lane, _WARP, lanes):
+            bites = wp.int32(-1)
+            if start + k < bed.count[w]:
+                panel = bed.listed[w, start + k]
+                probe = bed.probes[panel, 0]
+                if probe[3] > 0.0 and _bites(bed, m, w, panel):
+                    bites = panel
+                out = _react(bed, m, w, panel)
                 for axis in range(6):
-                    felt[6 + axis] += wp.int64(wp.round(face[axis] * _EXACT))
-    for axis in range(12):
-        value = _warp_sum(felt[axis])
-        if lane % _WARP == 0:
-            _put(exact, axis * _WARPS + lane // _WARP, value)
-    _wait()
-    moved = words[0] != wp.uint32(0)
-    if lane == 0:
-        bed.has_stored[w] = int(words[1])
-        _put(sums, 12, 0.0)
+                    felt[axis] += wp.int64(wp.round(out.force[axis] * _EXACT))
+                    felt[6 + axis] += wp.int64(wp.round(out.sweep[axis] * _EXACT))
+                if out.moved != 0:
+                    bed.moved[w] = 1
+                if out.stored != 0:
+                    bed.has_stored[w] = 1
+            _put(biting, k, bites)
+        _wait()
+        found = wp.int32(0)
+        for k in range(_WARP):
+            if biting[k] >= 0:
+                found += 1
+        if found > 0:
+            hands = (9 * found + _WARP - 1) // _WARP
+            if lane == 0:
+                _put(place, 0, wp.atomic_add(bed.yields, w, found))
+                _put(place, 1, wp.atomic_add(bed.dealt, 2, hands))
+            _wait()
+            first = place[0]
+            for k in range(lane, hands, lanes):
+                probed = wp.vec3i(w, 9 * first + k * _WARP, 9 * (first + found))
+                bed.probed[place[1] + k] = probed
+            at = wp.int32(first)
+            for k in range(_WARP):
+                if biting[k] >= 0:
+                    if k % lanes == lane:
+                        bed.yielding[w, at] = biting[k]
+                    at += 1
+        _gather(bed, w, lane, felt)
+        _wait()
+
+
+@wp.kernel
+def _dent(bed: _Bed, blocks: int):
+    """Let soil yield under the dealt points."""
+    block, lane = wp.tid()
+    lanes = wp.block_dim()
+    for hand in range(block, bed.dealt[2], blocks):
+        dealt = bed.probed[hand]
+        w = dealt[0]
+        m = bed.motion[w]
+        felt = _Sum()
+        for item in range(dealt[1] + lane, wp.min(dealt[1] + _WARP, dealt[2]), lanes):
+            probe = bed.probes[bed.yielding[w, item // 9], item % 9]
+            if probe[3] > 0.0:
+                face = _yield(bed, m, w, probe)
+                if wp.abs(face[3]) + wp.abs(face[4]) > 0.0:
+                    bed.moved[w] = 1
+                    for axis in range(6):
+                        felt[6 + axis] += wp.int64(wp.round(face[axis] * _EXACT))
+        _gather(bed, w, lane, felt)
+
+
+@wp.kernel
+def _shift(
+    bed: _Bed,
+    pose: wp.array2d(dtype=wp.transform),
+    velocity: wp.array2d(dtype=wp.spatial_vector),
+    bed_change: wp.array(dtype=wp.float64),
+    wrench: wp.array2d(dtype=wp.spatial_vector),
+):
+    """Move the soil the panels push and give the bucket what they feel."""
+    w, lane = wp.tid()
+    lanes, side = wp.block_dim(), bed.flow.shape[1]
+    parts = wp.tile_empty(shape=_LANES, dtype=float, storage="shared")
+    if w == 0:
+        for k in range(lane, 3, lanes):
+            bed.dealt[k] = 0
+    if bed.near[w] == 0:
+        return
+    moved = bed.moved[w] != 0
     if moved:
         for k in range(lane, side * side, lanes):
             _push(bed, pose, w, k // side, k % side)
         _wait()
         for k in range(lane, _LANES, lanes):
             _put(parts, k, _commit(bed, pose, bed_change, w, k))
-    _wait()
-    for part in range(lane, 12 if moved else 6, lanes):
-        value = wp.int64(0)
-        for k in range((lanes + _WARP - 1) // _WARP):
-            value += exact[part, k]
-        _put(sums, part, float(value) / _EXACT)
-    if moved and lane == lanes - 1:
+        _wait()
+    if lane != 0:
+        return
+    total, resistance = wp.spatial_vector(), wp.spatial_vector()
+    for axis in range(6):
+        total[axis] = float(bed.felt[w, axis]) / _EXACT
+        resistance[axis] = float(bed.felt[w, 6 + axis]) / _EXACT
+    if moved:
         rise = wp.float32(0.0)
         for k in range(_LANES):
             rise += parts[k]
-        _put(sums, 12, rise)
-    _wait()
-    if lane != 0:
-        return
-    total = wp.spatial_vector(sums[0], sums[1], sums[2], sums[3], sums[4], sums[5])
-    if moved:
-        resistance = wp.spatial_vector(sums[6], sums[7], sums[8], sums[9], sums[10], sums[11])
         volume = bed.dt * wp.dot(resistance, velocity[w, 1])
-        if sums[12] > 0.0 and volume > 0.0:
-            total -= (sums[12] / volume) * resistance
+        if rise > 0.0 and volume > 0.0:
+            total -= (rise / volume) * resistance
     wrench[w, 1] += total
 
 
@@ -761,7 +867,7 @@ class Shell:
         dense = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
         points, areas, spans, probes = _panels(*dense, dx / 2)
         steel = np.unique(dense[0].astype(np.float32), axis=0)
-        self.steel = _steel(steel, device)
+        self.steel = _steel(steel, count, device)
         self.probes = wp.array(probes, dtype=wp.vec4, device=device)
         self.spans = wp.array(spans, dtype=_Span, device=device)
         self.points = wp.array(points, dtype=wp.vec3, device=device)
@@ -794,17 +900,35 @@ class Shell:
         bed.listed = wp.empty(self.stored.shape, dtype=int, device=device)
         bed.yields = wp.zeros(count, dtype=int, device=device)
         bed.yielding = wp.empty(self.stored.shape, dtype=int, device=device)
-        self._lanes = _LANES if wp.get_device(device).is_cuda else 1
+        bed.motion = wp.zeros(count, dtype=_Motion, device=device)
+        bed.near = wp.zeros(count, dtype=int, device=device)
+        bed.moved = wp.zeros(count, dtype=int, device=device)
+        bed.felt = wp.zeros((count, 12), dtype=wp.int64, device=device)
+        bed.sites = wp.empty(count, dtype=int, device=device)
+        bed.dealt = wp.zeros(3, dtype=int, device=device)
+        hands = count * math.ceil(len(points) / _WARP)
+        bed.hands = wp.empty(hands, dtype=wp.vec2i, device=device)
+        bed.probed = wp.empty(9 * hands, dtype=wp.vec3i, device=device)
+        self._cuda = wp.get_device(device).is_cuda
+        self._finders = min(_FINDERS, self.stored.size) if self._cuda else 1
+        self._warps = min(_WARPS, hands) if self._cuda else 1
 
     def apply(self, height, compaction, pose, velocity, wrench):
-        bed, device = self.bed, self.stored.device
+        """Share the panels of all sites, so that one deep in soil does not keep others waiting."""
+        bed, device, warps = self.bed, self.stored.device, self._warps
         bed.height, bed.compaction = height, compaction
-        inputs = [bed, pose, velocity, self._lo, self._hi, self.change, wrench]
-        shape = {"dim": len(self.stored), "block_dim": self._lanes, "device": device}
-        wp.launch_tiled(_press, inputs=inputs, **shape)
+        site = {"dim": len(self.stored), "block_dim": _LANES if self._cuda else 1, "device": device}
+        warp = {"dim": warps, "block_dim": _WARP if self._cuda else 1, "device": device}
+        wp.launch_tiled(_approach, inputs=[bed, pose, velocity, self._lo, self._hi], **site)
+        wp.launch(_find, self._finders, [bed, self._finders], device=device)
+        wp.launch(_deal, len(self.stored), [bed], device=device)
+        wp.launch_tiled(_feel, inputs=[bed, warps], **warp)
+        wp.launch_tiled(_dent, inputs=[bed, warps], **warp)
+        wp.launch_tiled(_shift, inputs=[bed, pose, velocity, self.change, wrench], **site)
 
     def reset(self, mask=None):
         bed = self.bed
+        bed.dealt.zero_()
         if mask is None:
             self.stored.zero_()
             bed.has_stored.zero_()

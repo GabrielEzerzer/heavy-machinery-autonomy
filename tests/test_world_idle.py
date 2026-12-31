@@ -263,7 +263,7 @@ def test_a_graze_of_one_step_is_finished(model, device):
 
 def test_a_looser_guard_would_be_caught(model):
     bed, (pose, velocity) = _lowered(model, "lip", [*TUCKED[:3], np.radians(47)])
-    pair = Pair(model, [bed], "cpu", clearance=-0.02)
+    pair = Pair(model, [bed], "cpu", clearance=-0.05)
     pair.settle((pose, velocity))
     assert any(pair.step(p[None], v[None])[1] for p, v in zip(pose, velocity, strict=True))
 

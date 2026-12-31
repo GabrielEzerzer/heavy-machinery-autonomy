@@ -26,7 +26,7 @@ _NO_CONTACT = (
     "_efc_contact_update",
     "_update_gradient_JTCJ_dense",
 )
-_APART = "_overlap", "_relax_cuda", "_press"
+_APART = "_overlap", "_relax_cuda"
 
 
 @wp.struct
