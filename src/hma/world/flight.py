@@ -10,6 +10,7 @@ import math
 import warp as wp
 
 from hma.machine.mass import FRONT
+from hma.world.lanes import tally
 
 wp.set_module_options({"enable_backward": False})
 
@@ -147,18 +148,19 @@ def contact(
 
 @wp.func
 def fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k: int):
+    """Move the packet of a slot for one step. An empty slot says so."""
     mass = state.particles[w, k, 3]
     if mass == F(0.0):
-        return
+        return False
     p = wp.vec3d(state.particles[w, k, 0], state.particles[w, k, 1], state.particles[w, k, 2])
     v = state.velocity[w, k]
     if not wp.isfinite(p) or not wp.isfinite(v) or not wp.isfinite(mass) or mass < F(0.0):
         wp.atomic_max(state.error, w, 1)
-        return
+        return True
     t, result = contact(height, w, p, v, dx, dt, True)
     if result > 0:
         wp.atomic_max(state.error, w, result)
-        return
+        return True
     gravity = wp.vec3d(F(0.0), F(0.0), -_G)
     p += t * (v + (F(0.5) * t) * gravity)
     state.velocity[w, k] = v + t * gravity
@@ -167,6 +169,22 @@ def fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k:
     if result < 0:
         index = wp.atomic_add(state.count, w, 1)
         state.hits[w, index] = k
+    return True
+
+
+@wp.func
+def fly_all(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, lane: int):
+    """Move the packets of a site from the newest slot back, until all that are live have moved."""
+    slots, live = state.particles.shape[1], state.live[w]
+    newest = state.cursor[w] - 1
+    done = wp.int32(0)
+    seen = wp.int32(0)
+    while seen < live and done < slots:
+        flew = wp.bool(False)
+        if done + lane < slots:
+            flew = fly(state, height, dx, dt, w, (newest - done - lane + slots) % slots)
+        seen += tally(flew)
+        done += wp.block_dim()
 
 
 @wp.kernel

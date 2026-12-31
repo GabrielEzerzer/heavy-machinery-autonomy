@@ -27,7 +27,7 @@ _TIE = 2e-6
 _SIDE = 4
 _SAMPLES = _SIDE**2
 _TEETH = 34
-_LANES = 256
+_LANES = 128
 
 
 @wp.struct
@@ -741,9 +741,7 @@ def _dig(
             lane,
         )
     _wait()
-    if state.live[w] != 0:
-        for k in range(lane, state.particles.shape[1], wp.block_dim()):
-            flight.fly(state, bed.height, cell, step, w, k)
+    flight.fly_all(state, bed.height, cell, step, w, lane)
     _wait()
     if lane == 0:
         flight.settle(state, bed.height, cell, bed.kg_per_m, bed.compaction, bed_change, w)

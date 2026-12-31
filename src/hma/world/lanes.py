@@ -128,3 +128,23 @@ def product(a: float, b: float) -> float: ...
 def dot(a: wp.vec3, b: wp.vec3):
     """A scalar product whose rounding does not depend on what is around it."""
     return fused(a[2], b[2], fused(a[1], b[1], product(a[0], b[0])))
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+__shared__ int counts[32];
+int warp = threadIdx.x >> 5, warps = (blockDim.x + 31) >> 5;
+counts[warp] = __popc(__ballot_sync(0xffffffffu, flag));
+__syncthreads();
+int total = 0;
+for (int i = 0; i < warps; ++i)
+    total += counts[i];
+__syncthreads();
+return total;
+#else
+return flag ? 1 : 0;
+#endif
+""")
+def tally(flag: wp.bool) -> int:
+    """How many lanes of the block raise the flag."""
+    ...
