@@ -116,9 +116,10 @@ def _steep(s: _Slope, w: int, i: int, j: int):
 
 
 @wp.kernel
-def _prep_ceiling(s: _Slope, pose: wp.array2d(dtype=wp.transform)):
-    w, lane = wp.tid()
-    lanes = wp.block_dim()
+def _prep_ceiling(s: _Slope, pose: wp.array2d(dtype=wp.transform), parts: int):
+    w, part, lane = wp.tid()
+    lanes = parts * wp.block_dim()
+    lane += part * wp.block_dim()
     if s.clock[w] != 0 or s.busy[w] == 0:
         return
     side = s.ceiling.shape[1]
@@ -127,9 +128,15 @@ def _prep_ceiling(s: _Slope, pose: wp.array2d(dtype=wp.transform)):
             s.ceiling[w, k // side, k % side] = wp.inf
     n = s.height.shape[1]
     origin = _start(pose[w, 1], s.dx, n, side)
+    lo, hi = _aabb_world(pose[w, 1], s.lo, s.hi)
+    u0 = wp.max(0, int(wp.floor(lo[0] / s.dx + 0.5 * float(n))) - 2 - origin[0])
+    u1 = wp.min(side - 1, int(wp.floor(hi[0] / s.dx + 0.5 * float(n))) + 2 - origin[0])
+    v0 = wp.max(0, int(wp.floor(lo[1] / s.dx + 0.5 * float(n))) - 2 - origin[1])
+    v1 = wp.min(side - 1, int(wp.floor(hi[1] / s.dx + 0.5 * float(n))) + 2 - origin[1])
+    cols = v1 - v0 + 1
     top = wp.float32(-wp.inf)
-    for k in range(lane, side * side, lanes):
-        u, v = k // side, k % side
+    for k in range(lane, (u1 - u0 + 1) * cols, lanes):
+        u, v = u0 + k // cols, v0 + k % cols
         levels = _steep(s, w, origin[0] + u, origin[1] + v)
         s.levels[w, u, v] = levels
         top = wp.max(top, levels[0])
@@ -195,8 +202,8 @@ def _reaches(
 @wp.kernel
 def _steel(s: _Slope, pose: wp.array2d(dtype=wp.transform), steel: Steel):
     """Hold back soil with one point of every group of steel, then all that may reach lower."""
-    w, lane = wp.tid()
-    lanes = wp.block_dim()
+    w, part, lane = wp.tid()
+    parts, lanes = steel.group_count.shape[1], wp.block_dim()
     if s.clock[w] != 0:
         return
     bucket = pose[w, 1]
@@ -207,31 +214,32 @@ def _steel(s: _Slope, pose: wp.array2d(dtype=wp.transform), steel: Steel):
     rows = int(wp.ceil(0.4 / s.dx))
     cols = int(wp.ceil(2.0 * _WIDTH / s.dx))
     if lane == 0:
-        steel.group_count[w] = 0
-        steel.block_count[w] = 0
+        steel.group_count[w, part] = 0
+        steel.block_count[w, part] = 0
     hit = wp.int32(0)
-    for k in range(lane, (rows + 1) * (cols + 1), lanes):
+    for k in range(part * lanes + lane, (rows + 1) * (cols + 1), parts * lanes):
         t = float(k // (cols + 1)) / float(rows)
         y = _WIDTH * (float(k % (cols + 1)) / float(cols) - 0.5)
         point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
         hit |= _hold(s, w, wp.transform_point(bucket, point), origin)
     groups, blocks = steel.group_centre.shape[0], steel.centre.shape[0]
-    for g in range(lane, groups, lanes):
+    for g in range(part + parts * lane, groups, parts * lanes):
         point = steel.points[g * STEEL_GROUP * STEEL_BLOCK]
         hit |= _hold(s, w, wp.transform_point(bucket, point), origin)
     wait_block()
     turn = wp.quat_to_matrix(wp.transform_get_rotation(bucket))
-    for g in range(lane, groups, lanes):
+    for g in range(part + parts * lane, groups, parts * lanes):
         if _reaches(s, w, bucket, turn, steel.group_centre[g], steel.group_half[g], origin):
-            steel.groups[w, wp.atomic_add(steel.group_count, w, 1)] = g
+            steel.groups[w, part, wp.atomic_add(steel.group_count, w, part, 1)] = g
     wait_block()
-    for k in range(lane, STEEL_GROUP * steel.group_count[w], lanes):
-        b = steel.groups[w, k // STEEL_GROUP] * STEEL_GROUP + k % STEEL_GROUP
+    for k in range(lane, STEEL_GROUP * steel.group_count[w, part], lanes):
+        b = steel.groups[w, part, k // STEEL_GROUP] * STEEL_GROUP + k % STEEL_GROUP
         if b < blocks and _reaches(s, w, bucket, turn, steel.centre[b], steel.half[b], origin):
-            steel.blocks[w, wp.atomic_add(steel.block_count, w, 1)] = b
+            steel.blocks[w, part, wp.atomic_add(steel.block_count, w, part, 1)] = b
     wait_block()
-    for k in range(lane, STEEL_BLOCK * steel.block_count[w], lanes):
-        point = steel.points[steel.blocks[w, k // STEEL_BLOCK] * STEEL_BLOCK + k % STEEL_BLOCK]
+    for k in range(lane, STEEL_BLOCK * steel.block_count[w, part], lanes):
+        b = steel.blocks[w, part, k // STEEL_BLOCK]
+        point = steel.points[b * STEEL_BLOCK + k % STEEL_BLOCK]
         hit |= _hold(s, w, wp.transform_point(bucket, point), origin)
     if hit != 0:
         s.has_ceiling[w] = 1
@@ -488,8 +496,9 @@ class Avalanche:
     def steel(self, height, pose, steel):
         """Hold back the soil under the bucket's steel."""
         self._slope.height, self._slope.busy = height, self.busy
-        shape = {"dim": len(self.clock), "block_dim": self._lanes, "device": self.device}
-        wp.launch_tiled(_prep_ceiling, inputs=[self._slope, pose], **shape)
+        shape = {"dim": steel.group_count.shape, "block_dim": self._lanes, "device": self.device}
+        parts = steel.group_count.shape[1]
+        wp.launch_tiled(_prep_ceiling, inputs=[self._slope, pose, parts], **shape)
         wp.launch_tiled(_steel, inputs=[self._slope, pose, steel], **shape)
 
     def relax(self, height, compaction, pose=None):

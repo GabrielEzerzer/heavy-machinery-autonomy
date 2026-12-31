@@ -28,6 +28,7 @@ _LANES = 256
 _WARP = 32
 _WARPS = _LANES // _WARP
 STEEL_BLOCK = STEEL_GROUP = 16
+_SEARCHERS = 32
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
 _Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
@@ -95,10 +96,10 @@ class Steel:
     half: wp.array(dtype=wp.vec3)
     group_centre: wp.array(dtype=wp.vec3)
     group_half: wp.array(dtype=wp.vec3)
-    groups: wp.array2d(dtype=int)
-    group_count: wp.array(dtype=int)
-    blocks: wp.array2d(dtype=int)
-    block_count: wp.array(dtype=int)
+    groups: wp.array3d(dtype=int)
+    group_count: wp.array2d(dtype=int)
+    blocks: wp.array3d(dtype=int)
+    block_count: wp.array2d(dtype=int)
 
 
 @wp.func
@@ -167,13 +168,15 @@ def _steel(points, count, device):
     steel.centre = wp.array(0.5 * (low + high), dtype=wp.vec3, device=device)
     steel.half = wp.array(0.5 * (high - low), dtype=wp.vec3, device=device)
     first = np.arange(0, len(low), STEEL_GROUP)
-    steel.blocks = wp.empty((count, len(low)), dtype=int, device=device)
-    steel.groups = wp.empty((count, len(first)), dtype=int, device=device)
+    parts = max(1, _SEARCHERS // count) if wp.get_device(device).is_cuda else 1
+    share = -(-len(first) // parts)
+    steel.blocks = wp.empty((count, parts, share * STEEL_GROUP), dtype=int, device=device)
+    steel.groups = wp.empty((count, parts, share), dtype=int, device=device)
     low, high = np.minimum.reduceat(low, first), np.maximum.reduceat(high, first)
     steel.group_centre = wp.array(0.5 * (low + high), dtype=wp.vec3, device=device)
     steel.group_half = wp.array(0.5 * (high - low), dtype=wp.vec3, device=device)
-    steel.block_count = wp.zeros(count, dtype=int, device=device)
-    steel.group_count = wp.zeros(count, dtype=int, device=device)
+    steel.block_count = wp.zeros((count, parts), dtype=int, device=device)
+    steel.group_count = wp.zeros((count, parts), dtype=int, device=device)
     return steel
 
 
