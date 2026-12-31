@@ -58,3 +58,11 @@ def test_wall_and_reversal_clear_both_cheeks_at_every_substep():
         ("peak_force_n", 0, "peak_force_n"),
     ):
         assert _compare({**push, key: value}, push)[1] == [flag]
+
+
+def test_steel_work_on_flat_ground_matches_the_finest_grid():
+    from hma.world.refinement import sweep
+
+    model = articulated_model(tracks=True, soil_dx=0.025)
+    passes = sweep(model, 0.025, trench=False)
+    assert [row["work_j"] for row in passes] == pytest.approx([1819, 1119, 1896], rel=0.025)

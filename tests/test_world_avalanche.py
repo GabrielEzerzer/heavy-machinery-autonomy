@@ -42,21 +42,58 @@ class Bed:
 
 
 def test_slope_stays_behind_blade_until_withdrawal(device):
+    from hma.world.shell import _steel
+
     h = np.zeros((1, 200, 200), dtype=np.float32)
     h[:, :100] = 0.2
     bed = Bed(device, h)
     pose = np.zeros((1, 2, 7), dtype=np.float32)
     pose[:, :, 6] = 1
-    points = wp.zeros(1, dtype=wp.vec3, device=device)
+    steel = _steel(np.zeros((1, 3), dtype=np.float32), device)
     for z in (-1.24, 1.0):
         pose[0, 1, 2] = z
         tool = wp.array(pose, dtype=wp.transform, device=device)
         for _ in range(bed.flow.period):
-            bed.flow.apply(bed.h, bed.c, tool, points)
+            bed.flow.apply(bed.h, bed.c, tool, steel)
         surface = bed.h.numpy()
         assert surface[0, 100, 110] > 0
         assert (surface[0, 100, 100] > 0) == (z > 0)
         np.testing.assert_allclose(bed.mass(), bed.initial, atol=0.001, rtol=0)
+
+
+def test_steel_in_soil_blocks_every_column_it_stands_in(device):
+    """Blocks of steel are skipped only where they change nothing, also at a trench's edge."""
+    from hma.world.articulation import articulated_model
+    from hma.world.avalanche import Avalanche
+    from hma.world.shell import Shell
+
+    dx, n = 0.05, 80
+    steel = Shell(articulated_model(tracks=True, soil_dx=dx), 1, dx, 1 / 256, device).steel
+    points = steel.points.numpy()
+    axis = (np.arange(n) - (n - 1) / 2) * dx
+    ground = np.zeros((1, n, n), dtype=np.float32)
+    ground[:] = -0.18 * np.clip(0.5 + (0.5 - np.abs(axis + 0.009)) / dx, 0, 1)
+    s = np.sqrt(0.5)
+    poses = [[0.017, 0.041, 0.75, 0, -s, 0, s], [0.3, -0.2, 0.5, 0.1, -0.7, 0.2, 0.6]]
+    boxes = steel.half.numpy()
+    found = []
+    for half in (boxes, np.full_like(boxes, 9)):
+        steel.half.assign(half)
+        for pose in np.array(poses, dtype=np.float32):
+            pose[3:] /= np.linalg.norm(pose[3:])
+            slopes = Avalanche(
+                1, dx, 1 / 256, device, bounds=(points.min(axis=0), points.max(axis=0))
+            )
+            slopes.clock.fill_(slopes.period - 1)
+            h = wp.array(ground, dtype=float, device=device)
+            tool = wp.array([[pose, pose]], dtype=wp.transform, device=device)
+            slopes.apply(h, wp.zeros_like(h), tool, steel)
+            found.append((slopes.ceiling.numpy(), h.numpy()))
+    for few, every in zip(found[:2], found[2:], strict=True):
+        assert np.isfinite(every[0]).any()
+        np.testing.assert_array_equal(few[0], every[0])
+        np.testing.assert_array_equal(few[1], every[1])
+    assert found[0][1][0, 35, 49] <= ground[0, 35, 49]
 
 
 def test_cohesion_supports_a_steeper_slope(device):
@@ -174,10 +211,12 @@ def test_reset_forgets_the_bucket_of_an_interrupted_pass(device, monkeypatch, ma
     def tiled(*args, **kwargs):
         raise KeyboardInterrupt
 
+    from hma.world.shell import _steel
+
     h = np.zeros((2, 200, 200), dtype=np.float32)
     h[:, :100] = 0.2
     used, fresh = Bed(device, h), Bed(device, h)
-    points = wp.zeros(1, dtype=wp.vec3, device=device)
+    steel = _steel(np.zeros((1, 3), dtype=np.float32), device)
 
     def sweep(bed, z, steps):
         pose = np.zeros((2, 2, 7), dtype=np.float32)
@@ -185,7 +224,7 @@ def test_reset_forgets_the_bucket_of_an_interrupted_pass(device, monkeypatch, ma
         pose[:, 1, 2] = z
         tool = wp.array(pose, dtype=wp.transform, device=device)
         for _ in range(steps):
-            bed.flow.apply(bed.h, bed.c, tool, points)
+            bed.flow.apply(bed.h, bed.c, tool, steel)
 
     period = used.flow.period
     for bed in (used, fresh):
