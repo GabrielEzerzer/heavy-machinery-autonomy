@@ -27,7 +27,7 @@ _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _LANES = 256
 _WARP = 32
 _WARPS = _LANES // _WARP
-STEEL_BLOCK = 16
+STEEL_BLOCK = STEEL_GROUP = 16
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
 _Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
@@ -93,6 +93,12 @@ class Steel:
     points: wp.array(dtype=wp.vec3)
     centre: wp.array(dtype=wp.vec3)
     half: wp.array(dtype=wp.vec3)
+    group_centre: wp.array(dtype=wp.vec3)
+    group_half: wp.array(dtype=wp.vec3)
+    groups: wp.array2d(dtype=int)
+    group_count: wp.array(dtype=int)
+    blocks: wp.array2d(dtype=int)
+    block_count: wp.array(dtype=int)
 
 
 @wp.func
@@ -148,7 +154,7 @@ def _samples(model, spacing):
     return points, area[face] * weight[:, None]
 
 
-def _steel(points, device):
+def _steel(points, count, device):
     """Order the samples along a Z-shaped curve, so that a block of them lies close together."""
     place = np.floor((points - points.min(axis=0)) / 0.004).astype(np.int64)
     code = sum(((place >> bit) & 1) << (3 * bit + 2 - np.arange(3)) for bit in range(10))
@@ -160,6 +166,14 @@ def _steel(points, device):
     steel.points = wp.array(points, dtype=wp.vec3, device=device)
     steel.centre = wp.array(0.5 * (low + high), dtype=wp.vec3, device=device)
     steel.half = wp.array(0.5 * (high - low), dtype=wp.vec3, device=device)
+    first = np.arange(0, len(low), STEEL_GROUP)
+    steel.blocks = wp.empty((count, len(low)), dtype=int, device=device)
+    steel.groups = wp.empty((count, len(first)), dtype=int, device=device)
+    low, high = np.minimum.reduceat(low, first), np.maximum.reduceat(high, first)
+    steel.group_centre = wp.array(0.5 * (low + high), dtype=wp.vec3, device=device)
+    steel.group_half = wp.array(0.5 * (high - low), dtype=wp.vec3, device=device)
+    steel.block_count = wp.zeros(count, dtype=int, device=device)
+    steel.group_count = wp.zeros(count, dtype=int, device=device)
     return steel
 
 
@@ -761,7 +775,7 @@ class Shell:
         dense = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
         points, areas, spans, probes = _panels(*dense, dx / 2)
         steel = np.unique(dense[0].astype(np.float32), axis=0)
-        self.steel = _steel(steel, device)
+        self.steel = _steel(steel, count, device)
         self.probes = wp.array(probes, dtype=wp.vec4, device=device)
         self.spans = wp.array(spans, dtype=_Span, device=device)
         self.points = wp.array(points, dtype=wp.vec3, device=device)

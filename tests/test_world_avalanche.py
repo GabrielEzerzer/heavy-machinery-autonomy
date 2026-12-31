@@ -49,7 +49,7 @@ def test_slope_stays_behind_blade_until_withdrawal(device):
     bed = Bed(device, h)
     pose = np.zeros((1, 2, 7), dtype=np.float32)
     pose[:, :, 6] = 1
-    steel = _steel(np.zeros((1, 3), dtype=np.float32), device)
+    steel = _steel(np.zeros((1, 3), dtype=np.float32), len(h), device)
     for z in (-1.24, 1.0):
         pose[0, 1, 2] = z
         tool = wp.array(pose, dtype=wp.transform, device=device)
@@ -75,10 +75,11 @@ def test_steel_in_soil_blocks_every_column_it_stands_in(device):
     ground[:] = -0.18 * np.clip(0.5 + (0.5 - np.abs(axis + 0.009)) / dx, 0, 1)
     s = np.sqrt(0.5)
     poses = [[0.017, 0.041, 0.75, 0, -s, 0, s], [0.3, -0.2, 0.5, 0.1, -0.7, 0.2, 0.6]]
-    boxes = steel.half.numpy()
+    boxes, groups = steel.half.numpy(), steel.group_half.numpy()
     found = []
-    for half in (boxes, np.full_like(boxes, 9)):
+    for half, group in ((boxes, groups), (np.full_like(boxes, 9), np.full_like(groups, 9))):
         steel.half.assign(half)
+        steel.group_half.assign(group)
         for pose in np.array(poses, dtype=np.float32):
             pose[3:] /= np.linalg.norm(pose[3:])
             slopes = Avalanche(
@@ -201,22 +202,24 @@ def test_masked_reset_preserves_neighbour_phase_and_full_reset_repeats(device):
 def test_reset_forgets_the_bucket_of_an_interrupted_pass(device, monkeypatch, mask):
     from hma.world import avalanche
 
-    launch = wp.launch
+    launch, launch_tiled = wp.launch, wp.launch_tiled
 
     def interrupted(kernel, *args, **kwargs):
         if kernel is avalanche._relax_cpu:
             raise KeyboardInterrupt
         return launch(kernel, *args, **kwargs)
 
-    def tiled(*args, **kwargs):
-        raise KeyboardInterrupt
+    def tiled(kernel, *args, **kwargs):
+        if kernel is avalanche._relax_cuda:
+            raise KeyboardInterrupt
+        return launch_tiled(kernel, *args, **kwargs)
 
     from hma.world.shell import _steel
 
     h = np.zeros((2, 200, 200), dtype=np.float32)
     h[:, :100] = 0.2
     used, fresh = Bed(device, h), Bed(device, h)
-    steel = _steel(np.zeros((1, 3), dtype=np.float32), device)
+    steel = _steel(np.zeros((1, 3), dtype=np.float32), len(h), device)
 
     def sweep(bed, z, steps):
         pose = np.zeros((2, 2, 7), dtype=np.float32)
