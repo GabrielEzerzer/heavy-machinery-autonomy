@@ -249,6 +249,30 @@ def test_reset_forgets_the_bucket_of_an_interrupted_pass(device, monkeypatch, ma
         assert a.numpy()[0].tobytes() == b.numpy()[0].tobytes()
 
 
+@pytest.mark.parametrize("dx", [0.1, 0.05, 0.025])
+def test_a_bucket_that_is_nowhere_leaves_the_other_sites_alone(device, dx):
+    from hma.world.shell import _steel
+
+    n = round(20 / dx)
+    h = np.zeros((3, n, n), dtype=np.float32)
+    h[:, : n // 2] = 0.2
+    bed = Bed(device, h, dx=dx)
+    pose = np.zeros((3, 2, 7), dtype=np.float32)
+    pose[:, :, 6] = 1
+    pose[1] = np.nan
+    flow = bed.flow
+    around = wp.full((9, *flow.ceiling.shape[1:]), wp.vec2(7.0), dtype=wp.vec2, device=device)
+    flow._slope.levels = around[3:6]
+    flow.steel(
+        bed.h,
+        wp.array(pose, dtype=wp.transform, device=device),
+        _steel(np.zeros((1, 3), dtype=np.float32), len(h), device),
+    )
+    levels = around.numpy()
+    assert (levels[3] != 7).any() and levels[3].tobytes() == levels[5].tobytes()
+    assert (levels[[0, 1, 2, 6, 7, 8]] == 7).all()
+
+
 @pytest.mark.cuda
 def test_cuda_graph_matches_cpu_on_full_grid():
     h = np.zeros((2, 400, 400), dtype=np.float32)

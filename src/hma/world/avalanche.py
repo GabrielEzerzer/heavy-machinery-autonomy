@@ -133,9 +133,9 @@ def _prep_ceiling(s: _Slope, pose: wp.array2d(dtype=wp.transform), parts: int):
     u1 = wp.min(side - 1, int(wp.floor(hi[0] / s.dx + 0.5 * float(n))) + 2 - origin[0])
     v0 = wp.max(0, int(wp.floor(lo[1] / s.dx + 0.5 * float(n))) - 2 - origin[1])
     v1 = wp.min(side - 1, int(wp.floor(hi[1] / s.dx + 0.5 * float(n))) + 2 - origin[1])
-    cols = v1 - v0 + 1
+    rows, cols = wp.max(0, u1 - u0 + 1), wp.max(0, v1 - v0 + 1)
     top = wp.float32(-wp.inf)
-    for k in range(lane, (u1 - u0 + 1) * cols, lanes):
+    for k in range(lane, rows * cols, lanes):
         u, v = u0 + k // cols, v0 + k % cols
         levels = _steep(s, w, origin[0] + u, origin[1] + v)
         s.levels[w, u, v] = levels
