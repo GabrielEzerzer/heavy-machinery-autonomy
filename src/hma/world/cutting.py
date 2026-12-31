@@ -12,6 +12,7 @@ from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world import flight
 from hma.world.balance import PAYLOAD_CENTRE
 from hma.world.faults import MachineFault
+from hma.world.lanes import product, tally
 from hma.world.material import SAND
 
 wp.set_module_options({"enable_backward": False})
@@ -86,6 +87,8 @@ class _Sweep:
     spill: wp.vec2d
     extra: wp.vec2d
     samples: int
+    reach: float
+    last: float
     coverage: float
 
 
@@ -258,10 +261,6 @@ def _cell(
     if top <= -2.0:
         return out
     point = wp.vec3(x, y, 0.0)
-    a = wp.cross(point - old_edge, old_span)[2]
-    b = wp.cross(point - edge, span)[2]
-    if wp.min(a, b) > dx or wp.max(a, b) < -dx:
-        return out
     depth = wp.float64(0.0)
     scoop = wp.float64(0.0)
     total = wp.float64(0.0)
@@ -332,37 +331,95 @@ def _cell(
 
 
 @wp.func
+def _reached(
+    bed: _Bed, w: int, i: int, j: int, previous: wp.transform, edge: wp.vec3, span: wp.vec3
+):
+    """Whether the lip came near a cell. Soil that is not sound counts, so that it is reported."""
+    top, shortening = bed.height[w, i, j], bed.compaction[w, i, j]
+    if not wp.isfinite(top) or not wp.isfinite(shortening) or shortening < 0.0:
+        return True
+    dx, n = bed.dx, bed.height.shape[1]
+    old_edge = wp.transform_point(previous, _TIP)
+    old_span = wp.transform_vector(previous, wp.vec3(0.0, 1.0, 0.0))
+    x = product(float(i) + 0.5 - 0.5 * float(n), dx)
+    y = product(float(j) + 0.5 - 0.5 * float(n), dx)
+    point = wp.vec3(x, y, 0.0)
+    a = _moment(point - old_edge, old_span)[2]
+    b = _moment(point - edge, span)[2]
+    return top > -2.0 and wp.min(a, b) <= dx and wp.max(a, b) >= -dx
+
+
+@wp.func
+def _place(box: wp.vec4i, item: int):
+    return wp.vec2i(box[0] + item // box[3], box[1] + item % box[3])
+
+
+@wp.func
 def _sweep(
     bed: _Bed,
     error: wp.array(dtype=int),
+    found: Any,
     cells: Any,
+    sums: Any,
     w: int,
     lane: int,
     previous: wp.transform,
     edge: wp.vec3,
+    second: wp.bool,
+    behind: wp.transform,
+    ahead: wp.vec3,
     lip: _Lip,
     commit: bool,
 ):
-    """Work out the cells side by side. The first lane adds them in order and has the result."""
-    box = _box(previous, edge, lip.span, bed.dx, bed.height.shape[1])
-    total = box[2] * box[3]
-    result = _Sweep()
-    reach = wp.float32(0.0)
-    last = wp.float32(0.0)
-    for first in range(0, total, _LANES):
-        count = wp.min(_LANES, total - first)
-        for item in range(lane, count, wp.block_dim()):
-            i, j = box[0] + (first + item) // box[3], box[1] + (first + item) % box[3]
-            _put(cells, item, _cell(bed, w, i, j, previous, edge, lip, commit))
+    """Work out the cells of one or two sweeps side by side. One lane a sweep adds them in order."""
+    n, lanes = bed.height.shape[1], wp.block_dim()
+    box = _box(previous, edge, lip.span, bed.dx, n)
+    other = _box(behind, ahead, lip.span, bed.dx, n)
+    own = box[2] * box[3]
+    total = own
+    if second:
+        total += other[2] * other[3]
+    results = 2 if second else 1
+    for k in range(lane, results, lanes):
+        _put(sums, k, _Sweep())
+    for begin in range(0, total, _LANES):
+        count = wp.int32(0)
+        for lead in range(lane, _LANES, lanes):
+            item = begin + lead
+            near = wp.bool(False)
+            if item < own:
+                at = _place(box, item)
+                near = _reached(bed, w, at[0], at[1], previous, edge, lip.span)
+            elif item < total:
+                at = _place(other, item - own)
+                near = _reached(bed, w, at[0], at[1], behind, ahead, lip.span)
+            rank = tally(near)
+            if near:
+                _put(found, count + rank[0], item)
+            count += rank[1]
         _wait()
-        if lane == 0:
-            for item in range(count):
-                cell = cells[item]
+        for k in range(lane, count, lanes):
+            item = found[k]
+            start, end = previous, edge
+            at = wp.vec2i()
+            if item < own:
+                at = _place(box, item)
+            else:
+                at = _place(other, item - own)
+                start, end = behind, ahead
+            _put(cells, k, _cell(bed, w, at[0], at[1], start, end, lip, commit))
+        _wait()
+        for which in range(lane, results, lanes):
+            result = sums[which]
+            for k in range(count):
+                if (found[k] >= own) != (which == 1):
+                    continue
+                cell = cells[k]
                 if cell.invalid != 0:
                     error[w] = 1
                 result.samples += cell.samples
-                last = wp.max(last, cell.last)
-                reach = wp.max(reach, cell.reach)
+                result.last = wp.max(result.last, cell.last)
+                result.reach = wp.max(result.reach, cell.reach)
                 if commit:
                     bed.uneven[w] = wp.max(bed.uneven[w], cell.uneven)
                 if cell.amount != wp.float64(0.0):
@@ -370,9 +427,9 @@ def _sweep(
                     result.scoop += cell.amount * cell.captured
                     result.spill += cell.spill * cell.share
                     result.extra += cell.extra * cell.share
+            result.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (result.last - result.reach))
+            _put(sums, which, result)
         _wait()
-    result.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (last - reach))
-    return result
 
 
 @wp.kernel
@@ -500,7 +557,9 @@ def _cut(
 ):
     """Cut along the lip. One lane decides, and all of them read and change the soil."""
     lanes, first = wp.block_dim(), lane == 0
+    found = wp.tile_empty(shape=_LANES, dtype=int, storage="shared")
     cells = wp.tile_empty(shape=_LANES, dtype=_Cell, storage="shared")
+    sums = wp.tile_empty(shape=2, dtype=_Sweep, storage="shared")
     readings = wp.tile_empty(shape=_TEETH, dtype=wp.spatial_vector, storage="shared")
     cutting = wp.tile_empty(shape=1, dtype=int, storage="shared")
     dx, kg_per_m = bed.dx, bed.kg_per_m
@@ -556,15 +615,30 @@ def _cut(
         prior = advance[w]
         available = room / kg_per_m if slide <= 0.0 else wp.float64(0.0)
         normal, step, start = path.normal, path.step, path.start
-        actual = _sweep(bed, state.error, cells, w, lane, start, edge, lip, False)
-        strip = _Sweep()
-        if path.strip:
-            strip = _sweep(bed, state.error, cells, w, lane, previous[w], path.ahead, lip, False)
+        _sweep(
+            bed,
+            state.error,
+            found,
+            cells,
+            sums,
+            w,
+            lane,
+            start,
+            edge,
+            path.strip,
+            previous[w],
+            path.ahead,
+            lip,
+            False,
+        )
         credit = wp.float32(0.0)
         reserved = wp.float64(0.0)
         charge = wp.float32(0.0)
         offset = wp.float32(0.0)
         if first:
+            actual, strip = sums[0], _Sweep()
+            if path.strip:
+                strip = sums[1]
             if path.resumed:
                 credit = prior.work
                 reserved = wp.min(prior.reserved, available)
@@ -605,9 +679,24 @@ def _cut(
             _put(cutting, 0, int(cut > wp.float64(0.0)))
         _wait()
         if cutting[0] != 0:
-            removed = _sweep(bed, state.error, cells, w, lane, start, edge, lip, True)
+            _sweep(
+                bed,
+                state.error,
+                found,
+                cells,
+                sums,
+                w,
+                lane,
+                start,
+                edge,
+                False,
+                start,
+                edge,
+                lip,
+                True,
+            )
             if first and bed_change:
-                bed_change[w] -= removed.cut
+                bed_change[w] -= sums[0].cut
         if first and path.moving and (charge > 0.0 or (path.local and not path.aligned)):
             advance[w].direction = path.direction
             limit = charge * dx / step

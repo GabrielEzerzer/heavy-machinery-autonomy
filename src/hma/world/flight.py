@@ -183,7 +183,7 @@ def fly_all(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int
         flew = wp.bool(False)
         if done + lane < slots:
             flew = fly(state, height, dx, dt, w, (newest - done - lane + slots) % slots)
-        seen += tally(flew)
+        seen += tally(flew)[1]
         done += wp.block_dim()
 
 

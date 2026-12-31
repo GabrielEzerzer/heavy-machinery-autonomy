@@ -134,17 +134,21 @@ def dot(a: wp.vec3, b: wp.vec3):
 #if defined(__CUDA_ARCH__)
 __shared__ int counts[32];
 int warp = threadIdx.x >> 5, warps = (blockDim.x + 31) >> 5;
-counts[warp] = __popc(__ballot_sync(0xffffffffu, flag));
+unsigned raised = __ballot_sync(0xffffffffu, flag);
+counts[warp] = __popc(raised);
 __syncthreads();
-int total = 0;
-for (int i = 0; i < warps; ++i)
+int before = __popc(raised & ((1u << (threadIdx.x & 31)) - 1u)), total = 0;
+for (int i = 0; i < warps; ++i) {
+    if (i < warp)
+        before += counts[i];
     total += counts[i];
+}
 __syncthreads();
-return total;
+return wp::vec2i(before, total);
 #else
-return flag ? 1 : 0;
+return wp::vec2i(0, flag ? 1 : 0);
 #endif
 """)
-def tally(flag: wp.bool) -> int:
-    """How many lanes of the block raise the flag."""
+def tally(flag: wp.bool) -> wp.vec2i:
+    """How many lanes before this one raise the flag, and how many of the whole block."""
     ...
