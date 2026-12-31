@@ -28,6 +28,9 @@ _SIDE = 4
 _SAMPLES = _SIDE**2
 _TEETH = 34
 _LANES = 256
+_ROUND = 32
+_LIST = _LANES + 1
+_HITS = _ROUND * _SAMPLES
 
 
 @wp.struct
@@ -90,6 +93,26 @@ class _Sweep:
 
 
 @wp.struct
+class _Column:
+    """A cell between the old lip and the new one, before the sweep touches it."""
+
+    i: int
+    j: int
+    top: float
+    mean: float
+    shortening: float
+
+
+@wp.struct
+class _Hit:
+    local: float
+    floor: float
+    offset: float
+    t: float
+    kind: int
+
+
+@wp.struct
 class _Cell:
     amount: wp.float64
     share: wp.float64
@@ -99,7 +122,6 @@ class _Cell:
     samples: int
     reach: float
     last: float
-    invalid: int
     uneven: float
 
 
@@ -231,81 +253,130 @@ def _box(previous: wp.transform, edge: wp.vec3, span: wp.vec3, dx: float, n: int
 
 
 @wp.func
-def _cell(
+def _column(
     bed: _Bed,
+    error: wp.array(dtype=int),
     w: int,
     i: int,
     j: int,
-    previous: wp.transform,
+    old_edge: wp.vec3,
+    old_span: wp.vec3,
     edge: wp.vec3,
-    lip: _Lip,
-    commit: bool,
+    span: wp.vec3,
 ):
-    out = _Cell()
-    dx = bed.dx
-    span = lip.span
-    old_edge = wp.transform_point(previous, _TIP)
-    old_span = wp.transform_vector(previous, wp.vec3(0.0, 1.0, 0.0))
-    n = bed.height.shape[1]
-    x = (float(i) + 0.5 - 0.5 * float(n)) * dx
-    y = (float(j) + 0.5 - 0.5 * float(n)) * dx
+    """Read a cell. One the lip cannot reach comes back with its floor as its top."""
+    out = _Column()
+    out.i = i
+    out.j = j
+    out.top = -2.0
+    dx, n = bed.dx, bed.height.shape[1]
     top = bed.height[w, i, j]
-    mean = bed.subcells[w, i, j, _SAMPLES]
     shortening = bed.compaction[w, i, j]
     if not wp.isfinite(top) or not wp.isfinite(shortening) or shortening < 0.0:
-        out.invalid = 1
+        error[w] = 1
         return out
-    if top <= -2.0:
-        return out
+    x = (float(i) + 0.5 - 0.5 * float(n)) * dx
+    y = (float(j) + 0.5 - 0.5 * float(n)) * dx
     point = wp.vec3(x, y, 0.0)
     a = wp.cross(point - old_edge, old_span)[2]
     b = wp.cross(point - edge, span)[2]
     if wp.min(a, b) > dx or wp.max(a, b) < -dx:
         return out
+    out.top = top
+    out.mean = bed.subcells[w, i, j, _SAMPLES]
+    out.shortening = shortening
+    return out
+
+
+@wp.func
+def _strike(
+    bed: _Bed,
+    w: int,
+    column: _Column,
+    k: int,
+    old_edge: wp.vec3,
+    old_span: wp.vec3,
+    edge: wp.vec3,
+    lip: _Lip,
+    commit: bool,
+):
+    """Find where the lip passed one sample of a cell, and how deep below its soil."""
+    out = _Hit()
+    dx, n, span = bed.dx, bed.height.shape[1], lip.span
+    i = wp.int32(column.i)
+    j = wp.int32(column.j)
+    top = wp.float32(column.top)
+    mean = wp.float32(column.mean)
+    x = (float(i) + 0.5 - 0.5 * float(n)) * dx
+    y = (float(j) + 0.5 - 0.5 * float(n)) * dx
+    point = wp.vec3(x, y, 0.0)
+    local = bed.subcells[w, i, j, k]
+    if top != mean:
+        local = _surface(local, mean, top)
+        if commit:
+            bed.subcells[w, i, j, k] = local
+    out.local = local
+    sample = _sample(point, dx, k)
+    start = wp.cross(sample - old_edge, old_span)[2]
+    end = wp.cross(sample - edge, span)[2]
+    if (start > _TIE) == (end > _TIE):
+        return out
+    t = wp.clamp(start / (start - end), 0.0, 1.0)
+    centre = wp.lerp(old_edge, edge, t)
+    across = wp.lerp(old_span, span, t)
+    horizontal = wp.vec3(across[0], across[1], 0.0)
+    norm = wp.max(wp.length_sq(horizontal), 1e-8)
+    offset = wp.dot(sample - centre, horizontal) / norm
+    if offset < -0.5 * _WIDTH - _TIE or offset >= 0.5 * _WIDTH - _TIE:
+        return out
+    out.kind = 1
+    out.t = t
+    out.floor = wp.max(-2.0, centre[2] + offset * across[2])
+    out.offset = offset
+    if local <= out.floor:
+        return out
+    if commit:
+        bed.subcells[w, i, j, k] = out.floor
+    sweep = edge - old_edge + offset * (span - old_span)
+    out.kind = 3 if _entering(sweep, across, lip.mouth) else 2
+    return out
+
+
+@wp.func
+def _cell(bed: _Bed, w: int, column: _Column, hits: Any, first: int, lip: _Lip, commit: bool):
+    """Add up the samples of a cell."""
+    out = _Cell()
+    i = wp.int32(column.i)
+    j = wp.int32(column.j)
+    top = wp.float32(column.top)
+    shortening = wp.float32(column.shortening)
     depth = wp.float64(0.0)
     scoop = wp.float64(0.0)
     total = wp.float64(0.0)
     peak = wp.float32(-2.0)
     spill = wp.vec2d()
     extra = wp.vec2d()
-    for k in range(bed.subcells.shape[3] - 1):
-        local = bed.subcells[w, i, j, k]
-        if top != mean:
-            local = _surface(local, mean, top)
-            if commit:
-                bed.subcells[w, i, j, k] = local
+    for k in range(_SAMPLES):
+        hit = hits[first + k]
+        local = wp.float32(hit.local)
+        floor = wp.float32(hit.floor)
         total += wp.float64(local)
         peak = wp.max(peak, local)
-        sample = _sample(point, dx, k)
-        start = wp.cross(sample - old_edge, old_span)[2]
-        end = wp.cross(sample - edge, span)[2]
-        if (start > _TIE) == (end > _TIE):
-            continue
-        t = wp.clamp(start / (start - end), 0.0, 1.0)
-        centre = wp.lerp(old_edge, edge, t)
-        across = wp.lerp(old_span, span, t)
-        horizontal = wp.vec3(across[0], across[1], 0.0)
-        norm = wp.max(wp.length_sq(horizontal), 1e-8)
-        offset = wp.dot(sample - centre, horizontal) / norm
-        if offset < -0.5 * _WIDTH - _TIE or offset >= 0.5 * _WIDTH - _TIE:
+        if hit.kind == 0:
             continue
         out.samples += 1
-        out.last = wp.max(out.last, t)
-        floor = wp.max(-2.0, centre[2] + offset * across[2])
+        out.last = wp.max(out.last, hit.t)
         if top - floor > _TIE:
-            out.reach = wp.max(out.reach, t)
-        if local <= floor:
+            out.reach = wp.max(out.reach, hit.t)
+        if hit.kind == 1:
             continue
-        if commit:
-            bed.subcells[w, i, j, k] = floor
         delta = wp.float64(local) - wp.float64(floor)
         depth += delta
         source = 0.5 * (local + floor)
         rise = wp.max(0.0, lip.spill_z - source)
-        moment = wp.vec2d(delta, delta * wp.float64(offset))
+        moment = wp.vec2d(delta, delta * wp.float64(hit.offset))
         spill += moment * wp.float64(rise)
-        sweep = edge - old_edge + offset * (span - old_span)
-        if _entering(sweep, across, lip.mouth):
+        if hit.kind == 3:
             scoop += delta
             extra += moment * wp.float64(wp.max(0.0, lip.load_z - source) - rise)
     if commit:
@@ -335,6 +406,9 @@ def _cell(
 def _sweep(
     bed: _Bed,
     error: wp.array(dtype=int),
+    reached: Any,
+    columns: Any,
+    hits: Any,
     cells: Any,
     w: int,
     lane: int,
@@ -343,34 +417,56 @@ def _sweep(
     lip: _Lip,
     commit: bool,
 ):
-    """Work out the cells side by side. The first lane adds them in order and has the result."""
-    box = _box(previous, edge, lip.span, bed.dx, bed.height.shape[1])
+    """Work out the samples side by side, then the cells. The first lane adds the cells in order
+    and has the result."""
+    span, lanes = lip.span, wp.block_dim()
+    box = _box(previous, edge, span, bed.dx, bed.height.shape[1])
+    old_edge = wp.transform_point(previous, _TIP)
+    old_span = wp.transform_vector(previous, wp.vec3(0.0, 1.0, 0.0))
     total = box[2] * box[3]
     result = _Sweep()
     reach = wp.float32(0.0)
     last = wp.float32(0.0)
-    for first in range(0, total, _LANES):
-        count = wp.min(_LANES, total - first)
-        for item in range(lane, count, wp.block_dim()):
-            i, j = box[0] + (first + item) // box[3], box[1] + (first + item) % box[3]
-            _put(cells, item, _cell(bed, w, i, j, previous, edge, lip, commit))
+    for begin in range(0, total, _LANES):
+        for item in range(lane, wp.min(_LANES, total - begin), lanes):
+            i, j = box[0] + (begin + item) // box[3], box[1] + (begin + item) % box[3]
+            column = _column(bed, error, w, i, j, old_edge, old_span, edge, span)
+            _put(columns, item, column)
         _wait()
         if lane == 0:
-            for item in range(count):
-                cell = cells[item]
-                if cell.invalid != 0:
-                    error[w] = 1
-                result.samples += cell.samples
-                last = wp.max(last, cell.last)
-                reach = wp.max(reach, cell.reach)
-                if commit:
-                    bed.uneven[w] = wp.max(bed.uneven[w], cell.uneven)
-                if cell.amount != wp.float64(0.0):
-                    result.cut += cell.amount
-                    result.scoop += cell.amount * cell.captured
-                    result.spill += cell.spill * cell.share
-                    result.extra += cell.extra * cell.share
+            found = wp.int32(0)
+            for item in range(wp.min(_LANES, total - begin)):
+                if columns[item].top > -2.0:
+                    _put(reached, 1 + found, item)
+                    found += 1
+            _put(reached, 0, found)
         _wait()
+        for start in range(0, reached[0], _ROUND):
+            count = wp.min(_ROUND, reached[0] - start)
+            for item in range(lane, count * _SAMPLES, lanes):
+                column = columns[reached[1 + start + item // _SAMPLES]]
+                k = item % _SAMPLES
+                hit = _strike(bed, w, column, k, old_edge, old_span, edge, lip, commit)
+                _put(hits, item, hit)
+            _wait()
+            for item in range(lane, count, lanes):
+                column = columns[reached[1 + start + item]]
+                _put(cells, item, _cell(bed, w, column, hits, item * _SAMPLES, lip, commit))
+            _wait()
+            if lane == 0:
+                for item in range(count):
+                    cell = cells[item]
+                    result.samples += cell.samples
+                    last = wp.max(last, cell.last)
+                    reach = wp.max(reach, cell.reach)
+                    if commit:
+                        bed.uneven[w] = wp.max(bed.uneven[w], cell.uneven)
+                    if cell.amount != wp.float64(0.0):
+                        result.cut += cell.amount
+                        result.scoop += cell.amount * cell.captured
+                        result.spill += cell.spill * cell.share
+                        result.extra += cell.extra * cell.share
+            _wait()
     result.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (last - reach))
     return result
 
@@ -500,7 +596,10 @@ def _cut(
 ):
     """Cut along the lip. One lane decides, and all of them read and change the soil."""
     lanes, first = wp.block_dim(), lane == 0
-    cells = wp.tile_empty(shape=_LANES, dtype=_Cell, storage="shared")
+    reached = wp.tile_empty(shape=_LIST, dtype=int, storage="shared")
+    columns = wp.tile_empty(shape=_LANES, dtype=_Column, storage="shared")
+    hits = wp.tile_empty(shape=_HITS, dtype=_Hit, storage="shared")
+    cells = wp.tile_empty(shape=_ROUND, dtype=_Cell, storage="shared")
     readings = wp.tile_empty(shape=_TEETH, dtype=wp.spatial_vector, storage="shared")
     cutting = wp.tile_empty(shape=1, dtype=int, storage="shared")
     dx, kg_per_m = bed.dx, bed.kg_per_m
@@ -556,10 +655,25 @@ def _cut(
         prior = advance[w]
         available = room / kg_per_m if slide <= 0.0 else wp.float64(0.0)
         normal, step, start = path.normal, path.step, path.start
-        actual = _sweep(bed, state.error, cells, w, lane, start, edge, lip, False)
+        actual = _sweep(
+            bed, state.error, reached, columns, hits, cells, w, lane, start, edge, lip, False
+        )
         strip = _Sweep()
         if path.strip:
-            strip = _sweep(bed, state.error, cells, w, lane, previous[w], path.ahead, lip, False)
+            strip = _sweep(
+                bed,
+                state.error,
+                reached,
+                columns,
+                hits,
+                cells,
+                w,
+                lane,
+                previous[w],
+                path.ahead,
+                lip,
+                False,
+            )
         credit = wp.float32(0.0)
         reserved = wp.float64(0.0)
         charge = wp.float32(0.0)
@@ -605,7 +719,9 @@ def _cut(
             _put(cutting, 0, int(cut > wp.float64(0.0)))
         _wait()
         if cutting[0] != 0:
-            removed = _sweep(bed, state.error, cells, w, lane, start, edge, lip, True)
+            removed = _sweep(
+                bed, state.error, reached, columns, hits, cells, w, lane, start, edge, lip, True
+            )
             if first and bed_change:
                 bed_change[w] -= removed.cut
         if first and path.moving and (charge > 0.0 or (path.local and not path.aligned)):
