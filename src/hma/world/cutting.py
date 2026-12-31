@@ -29,6 +29,9 @@ _SIDE = 4
 _SAMPLES = _SIDE**2
 _TEETH = 34
 _LANES = 128
+_SUMS = 6
+_FACTORS = 2 * _SUMS * _LANES
+_RESULTS = 2 * _SUMS
 
 
 @wp.struct
@@ -94,11 +97,6 @@ class _Sweep:
 
 @wp.struct
 class _Cell:
-    amount: wp.float64
-    share: wp.float64
-    captured: wp.float64
-    spill: wp.vec2d
-    extra: wp.vec2d
     samples: int
     reach: float
     last: float
@@ -243,8 +241,13 @@ def _cell(
     edge: wp.vec3,
     lip: _Lip,
     commit: bool,
+    factors: Any,
+    place: int,
 ):
+    """Sweep the samples of a cell. Six products of its factors are what it adds to the sweep."""
     out = _Cell()
+    for q in range(2 * _SUMS):
+        _put(factors, place + q, wp.float64(0.0))
     dx = bed.dx
     span = lip.span
     old_edge = wp.transform_point(previous, _TIP)
@@ -322,11 +325,16 @@ def _cell(
     amount += wp.float64(shortening) - wp.float64(left)
     if commit and bed.cut_kg:
         bed.cut_kg[w, i, j] += amount * bed.kg_per_m
-    out.amount = amount
-    out.share = amount / depth
-    out.captured = scoop / depth
-    out.spill = spill
-    out.extra = extra
+    share = amount / depth
+    _put(factors, place, amount)
+    _put(factors, place + 1, wp.float64(1.0))
+    _put(factors, place + 2, amount)
+    _put(factors, place + 3, scoop / depth)
+    for axis in range(2):
+        _put(factors, place + 4 + 2 * axis, spill[axis])
+        _put(factors, place + 5 + 2 * axis, share)
+        _put(factors, place + 8 + 2 * axis, extra[axis])
+        _put(factors, place + 9 + 2 * axis, share)
     return out
 
 
@@ -360,7 +368,9 @@ def _sweep(
     error: wp.array(dtype=int),
     found: Any,
     cells: Any,
+    factors: Any,
     sums: Any,
+    spans: Any,
     w: int,
     lane: int,
     previous: wp.transform,
@@ -371,7 +381,8 @@ def _sweep(
     lip: _Lip,
     commit: bool,
 ):
-    """Work out the cells of one or two sweeps side by side. One lane a sweep adds them in order."""
+    """Work out the cells of one or two sweeps side by side, then add them. One lane has each sum
+    to itself, so it is added in the order of the cells."""
     n, lanes = bed.height.shape[1], wp.block_dim()
     box = _box(previous, edge, lip.span, bed.dx, n)
     other = _box(behind, ahead, lip.span, bed.dx, n)
@@ -380,8 +391,9 @@ def _sweep(
     if second:
         total += other[2] * other[3]
     results = 2 if second else 1
-    for k in range(lane, results, lanes):
-        _put(sums, k, _Sweep())
+    for q in range(lane, _SUMS * results, lanes):
+        _put(sums, q, wp.float64(0.0))
+        _put(spans, q // _SUMS, _Sweep())
     for begin in range(0, total, _LANES):
         count = wp.int32(0)
         for lead in range(lane, _LANES, lanes):
@@ -407,29 +419,46 @@ def _sweep(
             else:
                 at = _place(other, item - own)
                 start, end = behind, ahead
-            _put(cells, k, _cell(bed, w, at[0], at[1], start, end, lip, commit))
+            place = 2 * _SUMS * k
+            cell = _cell(bed, w, at[0], at[1], start, end, lip, commit, factors, place)
+            _put(cells, k, cell)
         _wait()
-        for which in range(lane, results, lanes):
-            result = sums[which]
+        for q in range(lane, _SUMS * results, lanes):
+            which, term = q // _SUMS, 2 * (q % _SUMS)
+            value = sums[q]
+            for k in range(count):
+                place = 2 * _SUMS * k
+                if (found[k] >= own) == (which == 1) and factors[place] != wp.float64(0.0):
+                    value += factors[place + term] * factors[place + term + 1]
+            _put(sums, q, value)
+            if term != 0:
+                continue
+            span = spans[which]
             for k in range(count):
                 if (found[k] >= own) != (which == 1):
                     continue
                 cell = cells[k]
                 if cell.invalid != 0:
                     error[w] = 1
-                result.samples += cell.samples
-                result.last = wp.max(result.last, cell.last)
-                result.reach = wp.max(result.reach, cell.reach)
+                span.samples += cell.samples
+                span.last = wp.max(span.last, cell.last)
+                span.reach = wp.max(span.reach, cell.reach)
                 if commit:
                     bed.uneven[w] = wp.max(bed.uneven[w], cell.uneven)
-                if cell.amount != wp.float64(0.0):
-                    result.cut += cell.amount
-                    result.scoop += cell.amount * cell.captured
-                    result.spill += cell.spill * cell.share
-                    result.extra += cell.extra * cell.share
-            result.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (result.last - result.reach))
-            _put(sums, which, result)
+            _put(spans, which, span)
         _wait()
+
+
+@wp.func
+def _result(sums: Any, spans: Any, which: int):
+    """A finished sweep, for the lane that goes on with it."""
+    out, at = spans[which], _SUMS * which
+    out.cut = sums[at]
+    out.scoop = sums[at + 1]
+    out.spill = wp.vec2d(sums[at + 2], sums[at + 3])
+    out.extra = wp.vec2d(sums[at + 4], sums[at + 5])
+    out.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (out.last - out.reach))
+    return out
 
 
 @wp.kernel
@@ -559,7 +588,9 @@ def _cut(
     lanes, first = wp.block_dim(), lane == 0
     found = wp.tile_empty(shape=_LANES, dtype=int, storage="shared")
     cells = wp.tile_empty(shape=_LANES, dtype=_Cell, storage="shared")
-    sums = wp.tile_empty(shape=2, dtype=_Sweep, storage="shared")
+    factors = wp.tile_empty(shape=_FACTORS, dtype=wp.float64, storage="shared")
+    sums = wp.tile_empty(shape=_RESULTS, dtype=wp.float64, storage="shared")
+    spans = wp.tile_empty(shape=2, dtype=_Sweep, storage="shared")
     readings = wp.tile_empty(shape=_TEETH, dtype=wp.spatial_vector, storage="shared")
     cutting = wp.tile_empty(shape=1, dtype=int, storage="shared")
     dx, kg_per_m = bed.dx, bed.kg_per_m
@@ -620,7 +651,9 @@ def _cut(
             state.error,
             found,
             cells,
+            factors,
             sums,
+            spans,
             w,
             lane,
             start,
@@ -636,9 +669,9 @@ def _cut(
         charge = wp.float32(0.0)
         offset = wp.float32(0.0)
         if first:
-            actual, strip = sums[0], _Sweep()
+            actual, strip = _result(sums, spans, 0), _Sweep()
             if path.strip:
-                strip = sums[1]
+                strip = _result(sums, spans, 1)
             if path.resumed:
                 credit = prior.work
                 reserved = wp.min(prior.reserved, available)
@@ -684,7 +717,9 @@ def _cut(
                 state.error,
                 found,
                 cells,
+                factors,
                 sums,
+                spans,
                 w,
                 lane,
                 start,
@@ -696,7 +731,7 @@ def _cut(
                 True,
             )
             if first and bed_change:
-                bed_change[w] -= sums[0].cut
+                bed_change[w] -= sums[0]
         if first and path.moving and (charge > 0.0 or (path.local and not path.aligned)):
             advance[w].direction = path.direction
             limit = charge * dx / step
