@@ -22,12 +22,13 @@ def grid(request):
 
 
 class Bed:
-    def __init__(self, grid, count=1, device="cpu", soil=SAND, lanes=None):
+    def __init__(self, grid, count=1, device="cpu", soil=SAND, workers=None):
         from hma.world.shell import Shell
 
         model, dx = grid
         self.shell = Shell(model, count, dx, model.opt.timestep, device, soil)
-        self.shell._lanes = lanes or self.shell._lanes
+        if workers is not None:
+            self.shell._finders = self.shell._warps = workers
         n = round(20 / dx)
         self.h = wp.zeros((count, n, n), dtype=float, device=device)
         self.c = wp.zeros_like(self.h)
@@ -497,8 +498,8 @@ def test_cuda_graph_matches_cpu(grid):
 
 
 @pytest.mark.cuda
-def test_cuda_contact_does_not_depend_on_its_lanes(grid):
-    beds = [Bed(grid, 8, "cuda:0", lanes=lanes) for lanes in (256, 256, 64)]
+def test_cuda_contact_does_not_depend_on_who_does_the_work(grid):
+    beds = [Bed(grid, 8, "cuda:0", workers=workers) for workers in (None, None, 3)]
     rng = np.random.default_rng(5)
     ground = rng.uniform(-0.1, 0.1, beds[0].h.shape)
     pose = np.zeros((8, 2, 7))
