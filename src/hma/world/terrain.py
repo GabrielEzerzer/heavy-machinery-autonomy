@@ -48,7 +48,7 @@ def _guard_pose(
 @wp.kernel(module="unique", module_options={"fuse_fp": False})
 def _resistance(
     wrench: wp.array2d[wp.spatial_vector],
-    inventory: wp.array2d[wp.float64],
+    inventory: wp.array2d[wp.float32],
     resistance: wp.array[float],
 ):
     """Round the weight as in cutting before adding it back to the vertical force."""

@@ -13,7 +13,7 @@ from hma.machine.mass import FRONT
 
 wp.set_module_options({"enable_backward": False})
 
-F = wp.float64
+F = wp.float32
 _G = wp.constant(F(9.81))
 _TIE = 2e-6
 _PUSH = wp.constant(F(0.02 * 0.5 * FRONT["bucket"]))
@@ -24,21 +24,21 @@ STREAMS = 10
 @wp.struct
 class Launch:
     dumped: F
-    momentum: wp.vec3d
-    angular: wp.vec3d
+    momentum: wp.vec3f
+    angular: wp.vec3f
     spill_end: int
     spill_work: F
     late_work: F
-    cutter: wp.vec3d
-    side: wp.vec3d
-    speed: wp.vec3d
+    cutter: wp.vec3f
+    side: wp.vec3f
+    speed: wp.vec3f
 
 
 @wp.struct
 class Flight:
     launch: wp.array(dtype=Launch)
     particles: wp.array3d(dtype=F)
-    velocity: wp.array2d(dtype=wp.vec3d)
+    velocity: wp.array2d(dtype=wp.vec3f)
     outward: wp.array2d(dtype=wp.vec2)
     airborne: wp.array(dtype=F)
     required_work: wp.array(dtype=F)
@@ -55,7 +55,7 @@ def allocate(count, dt, device):
     state = Flight()
     state.launch = wp.zeros(count, dtype=Launch, device=device)
     state.particles = wp.zeros((count, slots, 4), dtype=F, device=device)
-    state.velocity = wp.zeros((count, slots), dtype=wp.vec3d, device=device)
+    state.velocity = wp.zeros((count, slots), dtype=wp.vec3f, device=device)
     state.outward = wp.zeros((count, slots), dtype=wp.vec2, device=device)
     state.airborne = wp.zeros(count, dtype=F, device=device)
     state.required_work = wp.zeros_like(state.airborne)
@@ -73,8 +73,8 @@ def emit(
     state: Flight,
     w: int,
     lane: int,
-    point: wp.vec3d,
-    speed: wp.vec3d,
+    point: wp.vec3f,
+    speed: wp.vec3f,
     mass: F,
     outward: wp.vec3,
 ):
@@ -110,7 +110,7 @@ def _crossing(x: F, v: F, i: int, n: int, dx: F, dt: F):
 
 @wp.func
 def contact(
-    height: wp.array3d(dtype=float), w: int, p: wp.vec3d, v: wp.vec3d, dx: F, dt: F, ballistic: bool
+    height: wp.array3d(dtype=float), w: int, p: wp.vec3f, v: wp.vec3f, dx: F, dt: F, ballistic: bool
 ):
     n = height.shape[1]
     half = F(0.5) * F(n)
@@ -150,7 +150,7 @@ def fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k:
     mass = state.particles[w, k, 3]
     if mass == F(0.0):
         return
-    p = wp.vec3d(state.particles[w, k, 0], state.particles[w, k, 1], state.particles[w, k, 2])
+    p = wp.vec3f(state.particles[w, k, 0], state.particles[w, k, 1], state.particles[w, k, 2])
     v = state.velocity[w, k]
     if not wp.isfinite(p) or not wp.isfinite(v) or not wp.isfinite(mass) or mass < F(0.0):
         wp.atomic_max(state.error, w, 1)
@@ -159,7 +159,7 @@ def fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k:
     if result > 0:
         wp.atomic_max(state.error, w, result)
         return
-    gravity = wp.vec3d(F(0.0), F(0.0), -_G)
+    gravity = wp.vec3f(F(0.0), F(0.0), -_G)
     p += t * (v + (F(0.5) * t) * gravity)
     state.velocity[w, k] = v + t * gravity
     for axis in range(3):
@@ -179,7 +179,7 @@ def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, lanes:
 
 
 @wp.func
-def _pushed(launch: Launch, lane: int, point: wp.vec3d, velocity: wp.vec3d, cost: F):
+def _pushed(launch: Launch, lane: int, point: wp.vec3f, velocity: wp.vec3f, cost: F):
     if lane > 1 or wp.dot(launch.speed, velocity) <= F(0.0):
         return False
     release = launch.cutter + F(2 * lane - 1) * launch.side
@@ -203,7 +203,7 @@ def _deposit(
     compaction: wp.array3d(dtype=float),
     dx: F,
     kg_per_m: F,
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
 ):
     n = height.shape[1]
     x = float(state.particles[w, k, 0] / dx) + 0.5 * float(n - 1)
@@ -269,7 +269,7 @@ def _deposit(
                 if k >= end - 2 and k < end:
                     state.launch[w].spill_work += cost
                 elif cost > F(0.0):
-                    point = wp.vec3d(
+                    point = wp.vec3f(
                         state.particles[w, k, 0], state.particles[w, k, 1], state.particles[w, k, 2]
                     )
                     speed = state.velocity[w, k]
@@ -308,7 +308,7 @@ def settle(
     dx: F,
     kg_per_m: F,
     compaction: wp.array3d(dtype=float),
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
     w: int,
 ):
     """Land what reached the ground in this step, in slot order."""
@@ -342,7 +342,7 @@ def land(
     dx: F,
     kg_per_m: F,
     compaction: wp.array3d(dtype=float),
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
 ):
     settle(state, height, dx, kg_per_m, compaction, bed_change, wp.tid())
 
@@ -353,7 +353,7 @@ def clear(mask: wp.array(dtype=wp.bool), state: Flight):
     if mask[w]:
         for axis in range(4):
             state.particles[w, k, axis] = F(0.0)
-        state.velocity[w, k] = wp.vec3d()
+        state.velocity[w, k] = wp.vec3f()
         state.outward[w, k] = wp.vec2()
         if k == 0:
             state.launch[w] = Launch()

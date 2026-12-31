@@ -16,11 +16,11 @@ from hma.world.material import SAND
 
 wp.set_module_options({"enable_backward": False})
 
-F = wp.float64
+F = wp.float32
 _TIP = wp.vec3(0.0, 0.0, BUCKET_LENGTH)
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _WIDTH = 0.85
-_PHASE_STEP = wp.constant(wp.float64((math.sqrt(5.0) - 1.0) / 2.0))
+_PHASE_STEP = wp.constant(wp.float32((math.sqrt(5.0) - 1.0) / 2.0))
 _TOOTH = 0.13
 _G = 9.81
 _TIE = 2e-6
@@ -68,7 +68,7 @@ class _Advance:
     start: wp.transform
     direction: wp.vec3
     work: float
-    reserved: wp.float64
+    reserved: wp.float32
 
 
 @wp.struct
@@ -81,21 +81,21 @@ class _Lip:
 
 @wp.struct
 class _Sweep:
-    cut: wp.float64
-    scoop: wp.float64
-    spill: wp.vec2d
-    extra: wp.vec2d
+    cut: wp.float32
+    scoop: wp.float32
+    spill: wp.vec2f
+    extra: wp.vec2f
     samples: int
     coverage: float
 
 
 @wp.struct
 class _Cell:
-    amount: wp.float64
-    share: wp.float64
-    captured: wp.float64
-    spill: wp.vec2d
-    extra: wp.vec2d
+    amount: wp.float32
+    share: wp.float32
+    captured: wp.float32
+    spill: wp.vec2f
+    extra: wp.vec2f
     samples: int
     reach: float
     last: float
@@ -108,9 +108,9 @@ class _Bed:
     height: wp.array3d(dtype=float)
     compaction: wp.array3d(dtype=float)
     subcells: wp.array4d(dtype=float)
-    cut_kg: wp.array3d(dtype=wp.float64)
+    cut_kg: wp.array3d(dtype=wp.float32)
     uneven: wp.array(dtype=float)
-    kg_per_m: wp.float64
+    kg_per_m: wp.float32
     dx: float
 
 
@@ -138,7 +138,7 @@ class _Path:
 
 
 @wp.func
-def _rise(sweep: _Sweep, room: wp.float64, scale: wp.float64):
+def _rise(sweep: _Sweep, room: wp.float32, scale: wp.float32):
     share = scale
     if sweep.scoop * scale > room:
         share = room / sweep.scoop
@@ -262,19 +262,19 @@ def _cell(
     b = wp.cross(point - edge, span)[2]
     if wp.min(a, b) > dx or wp.max(a, b) < -dx:
         return out
-    depth = wp.float64(0.0)
-    scoop = wp.float64(0.0)
-    total = wp.float64(0.0)
+    depth = wp.float32(0.0)
+    scoop = wp.float32(0.0)
+    total = wp.float32(0.0)
     peak = wp.float32(-2.0)
-    spill = wp.vec2d()
-    extra = wp.vec2d()
+    spill = wp.vec2f()
+    extra = wp.vec2f()
     for k in range(bed.subcells.shape[3] - 1):
         local = bed.subcells[w, i, j, k]
         if top != mean:
             local = _surface(local, mean, top)
             if commit:
                 bed.subcells[w, i, j, k] = local
-        total += wp.float64(local)
+        total += wp.float32(local)
         peak = wp.max(peak, local)
         sample = _sample(point, dx, k)
         start = wp.cross(sample - old_edge, old_span)[2]
@@ -298,29 +298,29 @@ def _cell(
             continue
         if commit:
             bed.subcells[w, i, j, k] = floor
-        delta = wp.float64(local) - wp.float64(floor)
+        delta = wp.float32(local) - wp.float32(floor)
         depth += delta
         source = 0.5 * (local + floor)
         rise = wp.max(0.0, lip.spill_z - source)
-        moment = wp.vec2d(delta, delta * wp.float64(offset))
-        spill += moment * wp.float64(rise)
+        moment = wp.vec2f(delta, delta * wp.float32(offset))
+        spill += moment * wp.float32(rise)
         sweep = edge - old_edge + offset * (span - old_span)
         if _entering(sweep, across, lip.mouth):
             scoop += delta
-            extra += moment * wp.float64(wp.max(0.0, lip.load_z - source) - rise)
+            extra += moment * wp.float32(wp.max(0.0, lip.load_z - source) - rise)
     if commit:
         bed.subcells[w, i, j, _SAMPLES] = top
-    if depth == wp.float64(0.0):
+    if depth == wp.float32(0.0):
         return out
-    level = wp.clamp(float((total - depth) / wp.float64(_SAMPLES)), -2.0, top)
+    level = wp.clamp(float((total - depth) / wp.float32(_SAMPLES)), -2.0, top)
     left = shortening * ((level + 2.0) / (top + 2.0))
     if commit:
         bed.height[w, i, j] = level
         bed.subcells[w, i, j, _SAMPLES] = level
         bed.compaction[w, i, j] = left
         out.uneven = peak - level
-    amount = wp.float64(top) - wp.float64(level)
-    amount += wp.float64(shortening) - wp.float64(left)
+    amount = wp.float32(top) - wp.float32(level)
+    amount += wp.float32(shortening) - wp.float32(left)
     if commit and bed.cut_kg:
         bed.cut_kg[w, i, j] += amount * bed.kg_per_m
     out.amount = amount
@@ -365,7 +365,7 @@ def _sweep(
                 reach = wp.max(reach, cell.reach)
                 if commit:
                     bed.uneven[w] = wp.max(bed.uneven[w], cell.uneven)
-                if cell.amount != wp.float64(0.0):
+                if cell.amount != wp.float32(0.0):
                     result.cut += cell.amount
                     result.scoop += cell.amount * cell.captured
                     result.spill += cell.spill * cell.share
@@ -443,10 +443,10 @@ def _aim(
 def _pour(
     state: flight.Flight,
     w: int,
-    opening: wp.vec3d,
-    width: wp.vec3d,
-    speed: wp.vec3d,
-    omega: wp.vec3d,
+    opening: wp.vec3f,
+    width: wp.vec3f,
+    speed: wp.vec3f,
+    omega: wp.vec3f,
     mass: F,
 ):
     t = state.phase[w] + _PHASE_STEP
@@ -459,7 +459,7 @@ def _pour(
     low = F(1.0) + inner * inner
     high = F(9.0) + outer * outer
     fraction = (high - F(16.0) / F(3.0)) / (high - low)
-    radii = wp.vec4d(F(1.0) - inner, F(1.0) + inner, F(3.0) - outer, F(3.0) + outer)
+    radii = wp.vec4f(F(1.0) - inner, F(1.0) + inner, F(3.0) - outer, F(3.0) + outer)
     for pair in range(4):
         share = fraction if pair < 2 else F(1.0) - fraction
         packet = mass * share / F(4.0)
@@ -486,15 +486,15 @@ def _cut(
     pose: wp.array2d(dtype=wp.transform),
     velocity: wp.array2d(dtype=wp.spatial_vector),
     wrench: wp.array2d(dtype=wp.spatial_vector),
-    inventory: wp.array2d(dtype=wp.float64),
+    inventory: wp.array2d(dtype=wp.float32),
     previous: wp.array(dtype=wp.transform),
     advance: wp.array(dtype=_Advance),
-    cell: wp.float64,
+    cell: wp.float32,
     dt: float,
     soil: _Soil,
     state: flight.Flight,
     paths: wp.array(dtype=_Path),
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
     w: int,
     lane: int,
 ):
@@ -522,9 +522,9 @@ def _cut(
     path = paths[w]
     tip_speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), edge - origin)
     if first:
-        state.launch[w].cutter = wp.vec3d(path.cutter)
-        state.launch[w].side = wp.vec3d(0.485 * span)
-        state.launch[w].speed = wp.vec3d(tip_speed)
+        state.launch[w].cutter = wp.vec3f(path.cutter)
+        state.launch[w].side = wp.vec3f(0.485 * span)
+        state.launch[w].speed = wp.vec3f(tip_speed)
     centre = path.centre
     outlet = wp.transform_vector(bucket, _TIP - _CENTRE)
     opening = edge
@@ -540,7 +540,7 @@ def _cut(
         mass = wp.max(1.0e-6, float(carried))
         area_fraction = wp.pow(mass / soil.capacity, 2.0 / 3.0)
         slide -= slope * soil.hold_force * area_fraction / mass
-    room = wp.float64(soil.capacity) - carried
+    room = wp.float32(soil.capacity) - carried
     for reading in range(lane, _TEETH, lanes):
         drag = _resistance(bed, soil, state.error, w, origin, edge, span, twist, reading)
         _put(readings, reading, drag)
@@ -549,37 +549,37 @@ def _cut(
     if first:
         for reading in range(_TEETH):
             contact += readings[reading]
-    cut = wp.float64(0.0)
-    scoop = wp.float64(0.0)
+    cut = wp.float32(0.0)
+    scoop = wp.float32(0.0)
     if path.has_previous and path.swept:
         lip = path.lip
         prior = advance[w]
-        available = room / kg_per_m if slide <= 0.0 else wp.float64(0.0)
+        available = room / kg_per_m if slide <= 0.0 else wp.float32(0.0)
         normal, step, start = path.normal, path.step, path.start
         actual = _sweep(bed, state.error, cells, w, lane, start, edge, lip, False)
         strip = _Sweep()
         if path.strip:
             strip = _sweep(bed, state.error, cells, w, lane, previous[w], path.ahead, lip, False)
         credit = wp.float32(0.0)
-        reserved = wp.float64(0.0)
+        reserved = wp.float32(0.0)
         charge = wp.float32(0.0)
         offset = wp.float32(0.0)
         if first:
             if path.resumed:
                 credit = prior.work
                 reserved = wp.min(prior.reserved, available)
-            rise = _rise(actual, available, wp.float64(1.0))
+            rise = _rise(actual, available, wp.float32(1.0))
             cost = float(kg_per_m * rise[0]) * _G
             forecast = wp.float32(0.0)
             area = _WIDTH * wp.length(wp.vec3(span[1], -span[0], 0.0)) * step
             if strip.samples > 0:
                 sampled = float(strip.samples) * dx * dx * strip.coverage / float(_SAMPLES)
-                scale = wp.float64(area / sampled)
-                space = available if _entering(path.travel, span, mouth) else wp.float64(0.0)
+                scale = wp.float32(area / sampled)
+                space = available if _entering(path.travel, span, mouth) else wp.float32(0.0)
                 reserved = wp.min(space, reserved)
                 prediction = _rise(strip, space - reserved, scale)
                 reserved = wp.min(space, reserved + strip.scoop * scale)
-                if prediction[0] > wp.float64(0.0):
+                if prediction[0] > wp.float32(0.0):
                     forecast = float(kg_per_m * prediction[0]) * _G
                     offset = float(prediction[1] / prediction[0])
             passive = wp.max(0.0, -wp.dot(contact, twist) * dt)
@@ -597,12 +597,12 @@ def _cut(
             if charge < due:
                 advance[w].start = start
             else:
-                if actual.cut > wp.float64(0.0):
+                if actual.cut > wp.float32(0.0):
                     cut = actual.cut
                     scoop = actual.scoop
                 credit -= cost
                 advance[w].start = bucket
-            _put(cutting, 0, int(cut > wp.float64(0.0)))
+            _put(cutting, 0, int(cut > wp.float32(0.0)))
         _wait()
         if cutting[0] != 0:
             removed = _sweep(bed, state.error, cells, w, lane, start, edge, lip, True)
@@ -614,7 +614,7 @@ def _cut(
             if path.local and not path.aligned:
                 limit = wp.max(credit, limit)
             advance[w].work = wp.clamp(credit + charge, 0.0, limit)
-            advance[w].reserved = wp.max(wp.float64(0.0), reserved - scoop)
+            advance[w].reserved = wp.max(wp.float32(0.0), reserved - scoop)
         if first and charge > 0.0:
             r = edge + offset * span - origin
             axis = wp.cross(span, normal)
@@ -634,47 +634,47 @@ def _cut(
         return
     if not path.has_previous or path.swept:
         previous[w] = bucket
-    dumped = wp.float64(0.0)
-    width = wp.float64(_WIDTH) * wp.vec3d(span)
+    dumped = wp.float32(0.0)
+    width = wp.float32(_WIDTH) * wp.vec3f(span)
     if slide > 0.0:
-        scoop = wp.float64(0.0)
-    if slide > 0.0 and carried > wp.float64(0.0):
+        scoop = wp.float32(0.0)
+    if slide > 0.0 and carried > wp.float32(0.0):
         omega = wp.spatial_top(twist)
         centre_speed = wp.spatial_bottom(twist) + wp.cross(omega, centre)
         change = wp.cross(omega, outlet)
         kinetic = wp.dot(centre_speed + 0.5 * change, change)
         slide = wp.max(0.0, slide + wp.min(0.0, kinetic) / wp.length(outlet))
-        left = wp.vec3d(opening) - wp.float64(0.5) * width
-        _, obstruction = flight.contact(bed.height, w, left, width, cell, wp.float64(1.0), False)
+        left = wp.vec3f(opening) - wp.float32(0.5) * width
+        _, obstruction = flight.contact(bed.height, w, left, width, cell, wp.float32(1.0), False)
         if obstruction != 0:
             slide = 0.0
             if obstruction > 0:
                 state.error[w] = obstruction
         flow = soil.capacity * wp.sqrt(0.5 * slide / wp.length(outlet))
-        dumped = wp.min(carried, wp.float64(flow * dt))
+        dumped = wp.min(carried, wp.float32(flow * dt))
     taken, captured, spill = _share(kg_per_m, cut, scoop, room)
     carried += captured - dumped
-    if spill > wp.float64(0.0):
+    if spill > wp.float32(0.0):
         for side in range(2):
             outward = (float(side) * 2.0 - 1.0) * span
             point = path.cutter + 0.485 * outward
             speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), point - origin)
-            half = spill / wp.float64(2.0)
-            flight.emit(state, w, side, wp.vec3d(point), wp.vec3d(speed), half, outward)
-    if dumped > wp.float64(0.0):
+            half = spill / wp.float32(2.0)
+            flight.emit(state, w, side, wp.vec3f(point), wp.vec3f(speed), half, outward)
+    if dumped > wp.float32(0.0):
         exit_speed = wp.sqrt(2.0 * slide * wp.length(outlet))
         speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), opening - origin)
         speed += exit_speed * wp.normalize(outlet)
-        spin = wp.vec3d(wp.spatial_top(twist))
-        _pour(state, w, wp.vec3d(opening), width, wp.vec3d(speed), spin, dumped)
-    if spill + dumped > wp.float64(0.0):
+        spin = wp.vec3f(wp.spatial_top(twist))
+        _pour(state, w, wp.vec3f(opening), width, wp.vec3f(speed), spin, dumped)
+    if spill + dumped > wp.float32(0.0):
         state.cursor[w] = (state.cursor[w] + flight.STREAMS) % state.particles.shape[1]
     inventory[w, 0] += taken
     inventory[w, 1] = carried
     inventory[w, 2] += spill
     inventory[w, 3] += dumped
     for i in range(4):
-        if not wp.isfinite(inventory[w, i]) or inventory[w, i] < wp.float64(0.0):
+        if not wp.isfinite(inventory[w, i]) or inventory[w, i] < wp.float32(0.0):
             state.error[w] = 1
     weight = wp.vec3(0.0, 0.0, -_G * float(carried))
     wrench[w, 1] = contact + wp.spatial_vector(wp.cross(centre, weight), weight)
@@ -690,7 +690,7 @@ def _spill_work(
     w: int,
 ):
     cost = state.launch[w].spill_work
-    if cost > wp.float64(0.0):
+    if cost > wp.float32(0.0):
         arm = wp.transform_vector(pose[w, 1], _TIP)
         twist = velocity[w, 1]
         speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), arm)
@@ -708,17 +708,17 @@ def _dig(
     pose: wp.array2d(dtype=wp.transform),
     velocity: wp.array2d(dtype=wp.spatial_vector),
     wrench: wp.array2d(dtype=wp.spatial_vector),
-    inventory: wp.array2d(dtype=wp.float64),
+    inventory: wp.array2d(dtype=wp.float32),
     previous: wp.array(dtype=wp.transform),
     advance: wp.array(dtype=_Advance),
-    cell: wp.float64,
+    cell: wp.float32,
     dt: float,
-    step: wp.float64,
+    step: wp.float32,
     soil: _Soil,
     state: flight.Flight,
     busy: wp.array(dtype=int),
     paths: wp.array(dtype=_Path),
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
 ):
     """Cut, then move the soil in the air, land it and charge the bucket for what it lifted."""
     w, lane = wp.tid()
@@ -753,7 +753,7 @@ def _dig(
 @wp.kernel
 def _reset(
     mask: wp.array(dtype=wp.bool),
-    inventory: wp.array2d(dtype=wp.float64),
+    inventory: wp.array2d(dtype=wp.float32),
     previous: wp.array(dtype=wp.transform),
     advance: wp.array(dtype=_Advance),
     uneven: wp.array(dtype=float),
@@ -762,26 +762,26 @@ def _reset(
     if mask[w]:
         uneven[w] = 0.0
         for i in range(4):
-            inventory[w, i] = wp.float64(0.0)
+            inventory[w, i] = wp.float32(0.0)
         previous[w] = wp.transform(wp.vec3(), wp.quat(0.0, 0.0, 0.0, 0.0))
         advance[w] = _Advance()
 
 
 @wp.kernel
-def _count_packets(particles: wp.array3d(dtype=wp.float64), count: wp.array(dtype=int)):
+def _count_packets(particles: wp.array3d(dtype=wp.float32), count: wp.array(dtype=int)):
     w, k = wp.tid()
     for axis in range(4):
-        if particles[w, k, axis] != wp.float64(0.0):
+        if particles[w, k, axis] != wp.float32(0.0):
             wp.atomic_add(count, w, 1)
             return
 
 
 @wp.kernel
-def _count_cut(cut_kg: wp.array3d(dtype=wp.float64), count: wp.array(dtype=int)):
+def _count_cut(cut_kg: wp.array3d(dtype=wp.float32), count: wp.array(dtype=int)):
     w, i = wp.tid()
     cells = wp.int32(0)
     for j in range(cut_kg.shape[2]):
-        if cut_kg[w, i, j] != wp.float64(0.0):
+        if cut_kg[w, i, j] != wp.float32(0.0):
             cells += 1
     if cells > 0:
         wp.atomic_add(count, w, cells)
@@ -796,7 +796,7 @@ class Cutting:
         self.count = count
         self.dx = dx
         self.dt = dt
-        self._kg_per_m = wp.float64(soil.density * dx**2)
+        self._kg_per_m = wp.float32(soil.density * dx**2)
         self._soil = _Soil()
         self._soil.density = soil.density
         self._soil.passive_weight = soil.passive * soil.density * _G
@@ -810,7 +810,7 @@ class Cutting:
         section = 0.5 * (soil.capacity / soil.density) / length
         self._soil.hold_force = soil.adhesion * contact + soil.cohesion * section
         self.device = wp.get_device(device)
-        self.inventory = wp.zeros((count, 4), dtype=wp.float64, device=self.device)
+        self.inventory = wp.zeros((count, 4), dtype=wp.float32, device=self.device)
         self._previous = wp.zeros(count, dtype=wp.transform, device=self.device)
         self._advance = wp.zeros(count, dtype=_Advance, device=self.device)
         n = round(20 / dx)
@@ -830,7 +830,7 @@ class Cutting:
 
     def record_cuts(self, enabled):
         self.cut_kg = (
-            wp.zeros(self._subcells.shape[:3], dtype=wp.float64, device=self.device)
+            wp.zeros(self._subcells.shape[:3], dtype=wp.float32, device=self.device)
             if enabled
             else None
         )
@@ -864,9 +864,9 @@ class Cutting:
                 self.inventory,
                 self._previous,
                 self._advance,
-                wp.float64(self.dx),
+                wp.float32(self.dx),
                 self.dt,
-                wp.float64(self.dt),
+                wp.float32(self.dt),
                 self._soil,
                 self._flight,
                 self.busy,

@@ -36,7 +36,7 @@ class Report:
     v: wp.types.vector(_NV, float)
     pressure: gpu.Ports
     peak: wp.vec2
-    sin_half_tilt_sq: wp.float64
+    sin_half_tilt_sq: wp.float32
     longest: int
 
 
@@ -70,9 +70,9 @@ def _collect(
 
 
 @wp.kernel
-def _add_velocity(v: wp.array2d[float], total: wp.array2d[wp.float64]):
+def _add_velocity(v: wp.array2d[float], total: wp.array2d[wp.float32]):
     w, i = wp.tid()
-    total[w, i] += wp.float64(v[w, i])
+    total[w, i] += wp.float32(v[w, i])
 
 
 class Batch:
@@ -128,14 +128,14 @@ class Batch:
             self._inertia = wp.empty_like(self.d.qvel)
             self._measured_inertia = wp.empty_like(self.d.qvel)
             self._history = wp.empty(count, dtype=gpu.Observer)
-            self._position = wp.empty((count, 6), dtype=wp.float64)
+            self._position = wp.empty((count, 6), dtype=wp.float32)
             self._predicted = wp.empty_like(self._position)
-            self._known = wp.full((count, 4), wp.vec3d(np.nan), dtype=wp.vec3d)
+            self._known = wp.full((count, 4), wp.vec3f(np.nan), dtype=wp.vec3f)
             self._speed = wp.empty_like(self.d.qvel)
-            self._lag = wp.zeros(count, dtype=wp.float64)
+            self._lag = wp.zeros(count, dtype=wp.float32)
             self._samples = wp.empty(count, dtype=gpu.Sample)
-            packed = wp.types.vector(hydraulic.SAMPLE.itemsize // 8, wp.float64)
-            self.oil = self._samples.view(packed).view(wp.float64)
+            packed = wp.types.vector(hydraulic.SAMPLE.itemsize // 8, wp.float32)
+            self.oil = self._samples.view(packed).view(wp.float32)
             self.monitor = Monitor(terrain) if isinstance(terrain, Terrain) else None
             self._report = wp.empty(count, dtype=Report)
             self._commands = self._end = self._copied = None
@@ -200,7 +200,7 @@ class Batch:
             self.terrain.tool.record_cuts(enabled)
             with wp.ScopedStream(self._stream):
                 shape = self.count, _NV
-                self._velocity_sum = wp.zeros(shape, dtype=wp.float64) if enabled else None
+                self._velocity_sum = wp.zeros(shape, dtype=wp.float32) if enabled else None
 
     def take_velocity(self, steps):
         """Average the velocities of the physics steps since the last call or reset."""
@@ -363,7 +363,7 @@ class Batch:
         with wp.ScopedStream(self._stream):
             buffer = self._commands
             if buffer is None or buffer.shape[2] != data.shape[2] or buffer.shape[0] < len(data):
-                buffer = wp.empty(data.shape, dtype=wp.float64)
+                buffer = wp.empty(data.shape, dtype=wp.float32)
                 self._graph = self._capture(buffer)
                 self._commands = buffer
             self._running = True

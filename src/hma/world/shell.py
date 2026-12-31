@@ -592,11 +592,11 @@ def _push(bed: _Bed, pose: wp.array2d(dtype=wp.transform), w: int, u: int, v: in
 def _commit(
     bed: _Bed,
     pose: wp.array2d(dtype=wp.transform),
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
     w: int,
     lane: int,
 ):
-    pushed = wp.float64(0.0)
+    pushed = wp.float32(0.0)
     side = bed.flow.shape[1]
     start = _start(pose[w, 1], bed.dx, bed.height.shape[1], side)
     rise = wp.float32(0.0)
@@ -622,9 +622,9 @@ def _commit(
         rise += 0.5 * (dm * (2.0 * h + dm) + released * (_DEPTH + h + dm) + dh * c)
         bed.height[w, i, j] = wp.max(-_DEPTH, h + dh)
         bed.compaction[w, i, j] = c - released
-        pushed += wp.float64(bed.height[w, i, j]) - wp.float64(h)
-        pushed += wp.float64(bed.compaction[w, i, j]) - wp.float64(c)
-    if bed_change and pushed != wp.float64(0.0):
+        pushed += wp.float32(bed.height[w, i, j]) - wp.float32(h)
+        pushed += wp.float32(bed.compaction[w, i, j]) - wp.float32(c)
+    if bed_change and pushed != wp.float32(0.0):
         wp.atomic_add(bed_change, w, pushed)
     return bed.weight * bed.dx * bed.dx * rise
 
@@ -636,7 +636,7 @@ def _press(
     velocity: wp.array2d(dtype=wp.spatial_vector),
     lo: wp.vec3,
     hi: wp.vec3,
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
     wrench: wp.array2d(dtype=wp.spatial_vector),
 ):
     """Add up what every panel feels, lane after lane, and move the soil it pushes."""

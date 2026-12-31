@@ -293,23 +293,23 @@ def _store(
     step: wp.vec2i,
     with_pose: int,
     lanes: int,
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
 ):
     """Write the moved soil back once every column has been compared."""
     if lane == 0 and with_pose != 0:
         s.dirty_ceiling[w] = s.has_ceiling[w]
-    slid = wp.float64(0.0)
+    slid = wp.float32(0.0)
     for k in range(lane, s.strip_count[w], lanes):
         strip = s.strips[w, k]
         for bit in range(_BLOCK):
             if (strip[2] & (1 << bit)) != 0:
                 i, j = strip[0] + bit * step[0], strip[1] + bit * step[1]
                 updated = s.surface[w, i, j]
-                slid += wp.float64(updated[0]) - wp.float64(s.height[w, i, j])
-                slid += wp.float64(updated[1]) - wp.float64(s.compaction[w, i, j])
+                slid += wp.float32(updated[0]) - wp.float32(s.height[w, i, j])
+                slid += wp.float32(updated[1]) - wp.float32(s.compaction[w, i, j])
                 s.height[w, i, j] = updated[0]
                 s.compaction[w, i, j] = updated[1]
-    if bed_change and slid != wp.float64(0.0):
+    if bed_change and slid != wp.float32(0.0):
         wp.atomic_add(bed_change, w, slid)
 
 
@@ -318,7 +318,7 @@ def _relax_cuda(
     s: _Slope,
     pose: wp.array2d(dtype=wp.transform),
     with_pose: int,
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
 ):
     w, lane = wp.tid()
     if s.clock[w] != 0:
@@ -383,7 +383,7 @@ def _relax_cpu(s: _Slope, pose: wp.array2d(dtype=wp.transform)):
 
 
 @wp.kernel
-def _commit(s: _Slope, with_pose: int, bed_change: wp.array(dtype=wp.float64)):
+def _commit(s: _Slope, with_pose: int, bed_change: wp.array(dtype=wp.float32)):
     w = wp.tid()
     if s.clock[w] == 0:
         _store(s, w, 0, wp.vec2i(0, 1), with_pose, 1, bed_change)

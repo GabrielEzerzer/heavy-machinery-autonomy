@@ -117,7 +117,7 @@ def _press(
     iy: int,
     at: wp.vec2i,
     history: wp.array3d(dtype=wp.vec4),
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
 ):
     """Load one column. A column under no track has no area, the right track a negative one."""
     dx, dt, modulus, hardening = bed.dx, bed.dt, bed.modulus, bed.hardening
@@ -170,9 +170,9 @@ def _press(
     bed.height[w, ix, iy] = surface
     packed = c + (h - surface)
     bed.compaction[w, ix, iy] = packed
-    settled = wp.float64(surface) - wp.float64(h)
-    settled += wp.float64(packed) - wp.float64(c)
-    if bed_change and settled != wp.float64(0.0):
+    settled = wp.float32(surface) - wp.float32(h)
+    settled += wp.float32(packed) - wp.float32(c)
+    if bed_change and settled != wp.float32(0.0):
         wp.atomic_add(bed_change, w, settled)
     depth -= sink * axis[2]
     tangent = wp.cross(lateral, axis)
@@ -219,7 +219,7 @@ def _support(
     todo: wp.array2d(dtype=int),
     count: wp.array(dtype=int),
     cells: wp.array3d(dtype=_Cell),
-    bed_change: wp.array(dtype=wp.float64),
+    bed_change: wp.array(dtype=wp.float32),
     loads: wp.array2d(dtype=float),
     forces: wp.array2d(dtype=float),
 ):

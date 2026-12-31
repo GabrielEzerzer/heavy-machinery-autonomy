@@ -40,26 +40,26 @@ for (int step = 16; step > 0; step /= 2)
 #endif
 return value;
 """)
-def summed(value: wp.float64) -> wp.float64:
+def summed(value: wp.float32) -> wp.float32:
     """The sum over the lanes."""
     ...
 
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
-return __dmul_rn(a, b);
+return __fmul_rn(a, b);
 #else
 return a * b;
 #endif
 """)
-def rounded(a: wp.float64, b: wp.float64) -> wp.float64:
+def rounded(a: wp.float32, b: wp.float32) -> wp.float32:
     """A product that is never fused into the sum it goes into."""
     ...
 
 
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
-__shared__ double slots[140];
+__shared__ float slots[140];
 if (write)
     slots[k] = value;
 return slots[k];
@@ -67,18 +67,18 @@ return slots[k];
 return value;
 #endif
 """)
-def _slot(k: int, value: wp.float64, write: wp.bool) -> wp.float64: ...
+def _slot(k: int, value: wp.float32, write: wp.bool) -> wp.float32: ...
 
 
 @wp.func
-def keep(k: int, value: wp.float64):
+def keep(k: int, value: wp.float32):
     """Leave a value where the other lanes of the block can read it after they have waited."""
     _slot(k, value, True)
 
 
 @wp.func
 def kept(k: int):
-    return _slot(k, wp.float64(0.0), False)
+    return _slot(k, wp.float32(0.0), False)
 
 
 @wp.func_native("""

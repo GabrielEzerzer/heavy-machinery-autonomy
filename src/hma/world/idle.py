@@ -73,7 +73,7 @@ def _judge(
     uneven: wp.array(dtype=float),
     placed: wp.array(dtype=wp.transform),
     advance: wp.array(dtype=_Advance),
-    inventory: wp.array2d(dtype=wp.float64),
+    inventory: wp.array2d(dtype=wp.float32),
     state: flight.Flight,
     stored: wp.array(dtype=int),
     ceiling: wp.array(dtype=int),
@@ -84,9 +84,9 @@ def _judge(
 ):
     w = wp.tid()
     bucket, before, prior = pose[w, 1], placed[w], advance[w]
-    empty = inventory[w, 1] == wp.float64(0.0) and state.airborne[w] == wp.float64(0.0)
+    empty = inventory[w, 1] == wp.float32(0.0) and state.airborne[w] == wp.float32(0.0)
     for i in range(4):
-        empty = empty and wp.isfinite(inventory[w, i]) and inventory[w, i] >= wp.float64(0.0)
+        empty = empty and wp.isfinite(inventory[w, i]) and inventory[w, i] >= wp.float32(0.0)
     settled = prior.work == 0.0 and wp.length_sq(prior.direction) == 0.0
     settled = settled and stored[w] == 0 and ceiling[w] == 0
     settled = settled and state.live[w] == 0 and state.error[w] == 0

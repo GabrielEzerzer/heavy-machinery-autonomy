@@ -159,16 +159,16 @@ def _drop(dx, dt):
     air.airborne.fill_(packet[3])
     duration = (velocity[2] + np.sqrt(velocity[2] ** 2 + 2 * _G * packet[2])) / _G
     trace = np.empty((int(np.ceil(duration / dt)) + 1, 7))
-    args = [air, height, wp.float64(dx)]
+    args = [air, height, wp.float32(dx)]
     for i, row in enumerate(trace):
         if i:
-            wp.launch(flight.advance, (1, 1), [*args, wp.float64(dt), 1])
+            wp.launch(flight.advance, (1, 1), [*args, wp.float32(dt), 1])
         row[:3], row[3:6], row[6] = packet[:3], velocity, packet[3]
         if air.error.numpy()[0] or air.count.numpy()[0] != int(i == len(trace) - 1):
             raise RuntimeError(f"Unexpected flight termination at step {i}")
     incoming = packet[3] * (0.5 * (velocity @ velocity) + _G * packet[2])
     absorbed = packet[3] * velocity
-    wp.launch(flight.land, 1, [*args, wp.float64(scale), wp.zeros_like(height), None])
+    wp.launch(flight.land, 1, [*args, wp.float32(scale), wp.zeros_like(height), None])
     if air.error.numpy()[0] or air.live.numpy()[0] or air.airborne.numpy()[0] or packet[3]:
         raise RuntimeError("Incomplete impact")
     h = height.numpy().astype(float)

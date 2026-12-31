@@ -21,7 +21,7 @@ class _Load:
 def _apply(
     pose: wp.array2d(dtype=wp.transform),
     velocity: wp.array2d(dtype=wp.spatial_vector),
-    inventory: wp.array2d(dtype=wp.float64),
+    inventory: wp.array2d(dtype=wp.float32),
     wrench: wp.array2d(dtype=wp.spatial_vector),
     loads: wp.array(dtype=_Load),
     launches: wp.array(dtype=Launch),
@@ -32,12 +32,12 @@ def _apply(
     load = loads[w]
     if launches:
         launch = launches[w]
-        origin = wp.vec3d(wp.transform_get_translation(pose[w, 1]))
-        incoming = launch.dumped * wp.vec3d(load.velocity)
+        origin = wp.vec3f(wp.transform_get_translation(pose[w, 1]))
+        incoming = launch.dumped * wp.vec3f(load.velocity)
         outgoing_moment = launch.angular - wp.cross(origin, launch.momentum)
-        moment = wp.cross(wp.vec3d(r), incoming) - outgoing_moment
-        torque = wp.vec3(moment / wp.float64(dt))
-        reaction = wp.vec3((incoming - launch.momentum) / wp.float64(dt))
+        moment = wp.cross(wp.vec3f(r), incoming) - outgoing_moment
+        torque = wp.vec3(moment / wp.float32(dt))
+        reaction = wp.vec3((incoming - launch.momentum) / wp.float32(dt))
         wrench[w, 1] += wp.spatial_vector(torque, reaction)
         launches[w] = Launch()
 

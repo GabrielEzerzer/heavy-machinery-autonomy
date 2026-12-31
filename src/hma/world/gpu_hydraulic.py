@@ -11,13 +11,13 @@ from hma.world.lanes import any_lane, keep, kept, rounded, wait
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 
-F = wp.float64
+F = wp.float32
 Six = wp.types.vector(6, F)
 Ports = wp.types.vector(12, F)
-SPEED = wp.constant(wp.vec4d(*articulation._SPEED))
-ACCEL = wp.constant(wp.vec4d(*articulation._ACCELERATION))
-DAMPING = wp.constant(wp.vec4d(*articulation._VISCOUS_DAMPING))
-LOAD_LIMIT = wp.constant(wp.vec4d(*hydraulic.LOAD_LIMIT))
+SPEED = wp.constant(wp.vec4f(*articulation._SPEED))
+ACCEL = wp.constant(wp.vec4f(*articulation._ACCELERATION))
+DAMPING = wp.constant(wp.vec4f(*articulation._VISCOUS_DAMPING))
+LOAD_LIMIT = wp.constant(wp.vec4f(*hydraulic.LOAD_LIMIT))
 LOAD_FILTER = wp.constant(F(hydraulic.LOAD_FILTER))
 TRAVEL_GAIN = wp.constant(F(hydraulic.TRAVEL_GAIN))
 BRAKE_GAIN = wp.constant(F(hydraulic.BRAKE_GAIN))
@@ -38,16 +38,16 @@ AUXILIARY = wp.constant(F(pumps.AUXILIARY))
 EFFICIENCY = wp.constant(F(pumps.EFFICIENCY))
 MAX_FLOW = wp.constant(F(pumps.MAX_FLOW))
 
-BOOM = wp.constant(wp.vec2d(*pins.BOOM_PIVOT))
-ARM = wp.constant(wp.vec2d(*pins.ARM_PIVOT))
-BUCKET = wp.constant(wp.vec2d(*pins.BUCKET_PIVOT))
-FOOT = wp.constant(wp.vec2d(*pins.xz("boom_foot")))
-BOOM_ROD = wp.constant(wp.vec2d(*pins.xz("boom_rod")))
-ARM_HEAD = wp.constant(wp.vec2d(*pins.xz("arm_head")))
-ARM_ROD = wp.constant(wp.vec2d(*pins.xz("arm_rod")))
-BUCKET_HEAD = wp.constant(wp.vec2d(*pins.xz("bucket_head")))
-SIDE = wp.constant(wp.vec2d(*pins.xz("side_link")))
-PIN = wp.constant(wp.vec2d(*pins.xz("link_pin")))
+BOOM = wp.constant(wp.vec2f(*pins.BOOM_PIVOT))
+ARM = wp.constant(wp.vec2f(*pins.ARM_PIVOT))
+BUCKET = wp.constant(wp.vec2f(*pins.BUCKET_PIVOT))
+FOOT = wp.constant(wp.vec2f(*pins.xz("boom_foot")))
+BOOM_ROD = wp.constant(wp.vec2f(*pins.xz("boom_rod")))
+ARM_HEAD = wp.constant(wp.vec2f(*pins.xz("arm_head")))
+ARM_ROD = wp.constant(wp.vec2f(*pins.xz("arm_rod")))
+BUCKET_HEAD = wp.constant(wp.vec2f(*pins.xz("bucket_head")))
+SIDE = wp.constant(wp.vec2f(*pins.xz("side_link")))
+PIN = wp.constant(wp.vec2f(*pins.xz("link_pin")))
 TURN = wp.constant(F(pins.BOOM_TURN))
 SIDE_SQ = wp.constant(F(pins.SIDE_LINK**2))
 LINK_SQ = wp.constant(F(pins.H_LINK**2))
@@ -56,10 +56,10 @@ LINK_SQ = wp.constant(F(pins.H_LINK**2))
 @wp.struct
 class Observer:
     ready: bool
-    speed: wp.vec4d
-    torque: wp.vec4d
-    compensation: wp.vec4d
-    brake: wp.vec2d
+    speed: wp.vec4f
+    torque: wp.vec4f
+    compensation: wp.vec4f
+    brake: wp.vec2f
 
 
 @wp.struct
@@ -92,12 +92,12 @@ def exact_rate(dt):
 
 
 @wp.func
-def _perp(a: wp.vec2d):
-    return wp.vec2d(-a[1], a[0])
+def _perp(a: wp.vec2f):
+    return wp.vec2f(-a[1], a[0])
 
 
 @wp.func
-def _pin(pivot: wp.vec2d, q: F, point: wp.vec2d):
+def _pin(pivot: wp.vec2f, q: F, point: wp.vec2f):
     arm = wp.cos(q) * point - wp.sin(q) * _perp(point)
     return pivot + arm, -_perp(arm)
 
@@ -143,7 +143,7 @@ def _geometry(q: wp.array2d[float], w: int, j: int):
 
 
 @wp.func
-def _known(q: wp.array2d[float], w: int, j: int, known: wp.array2d[wp.vec3d]):
+def _known(q: wp.array2d[float], w: int, j: int, known: wp.array2d[wp.vec3f]):
     """The geometry of a joint, worked out again only when its angle has changed."""
     if j == 0 or j > 3:
         return _geometry(q, w, j)
@@ -210,11 +210,11 @@ def _over(x: F, dt: F, rate: F):
 
 
 @wp.func
-def _shares(priority: int, power: F, rail: F, totals: wp.vec2d):
+def _shares(priority: int, power: F, rail: F, totals: wp.vec2f):
     capacity = wp.min(MAX_FLOW, (power - AUXILIARY) * EFFICIENCY / rail)
     first = wp.min(capacity, totals[0])
     rest = wp.min(capacity - first, totals[1])
-    factors = wp.vec2d(F(1.0), F(1.0))
+    factors = wp.vec2f(F(1.0), F(1.0))
     if first < totals[0]:
         factors[0] = first / totals[0]
     if rest < totals[1]:
@@ -274,7 +274,7 @@ def apply(
     measured_inertia: wp.array2d[float],
     inertia: wp.array2d[float],
     oil: wp.array2d[F],
-    known: wp.array2d[wp.vec3d],
+    known: wp.array2d[wp.vec3f],
     position: wp.array2d[F],
     predicted: wp.array2d[F],
     ctrl: wp.array2d[float],
@@ -352,7 +352,7 @@ def apply(
         keep(12 + i, need)
     wait()
     rail = F(0.0)
-    totals = wp.vec2d()
+    totals = wp.vec2f()
     for n in range(12):
         group = 0 if (priority & (1 << n)) != 0 else 1
         totals[group] += kept(n)
@@ -424,7 +424,7 @@ def settle(
     per_second: F,
     position: wp.array2d[F],
     predicted: wp.array2d[F],
-    known: wp.array2d[wp.vec3d],
+    known: wp.array2d[wp.vec3f],
     before: wp.array2d[float],
     q: wp.array2d[float],
     v: wp.array2d[float],
@@ -439,7 +439,7 @@ def settle(
         j = i // 2
         length, slope = _geometry(q, w, j)
         if i % 2 == 0 and j > 0 and j < 4:
-            known[w, j] = wp.vec3d(F(q[w, 7 + j]), length, slope)
+            known[w, j] = wp.vec3f(F(q[w, 7 + j]), length, slope)
         c = COMPLIANCE[j]
         old = oil[w, PRESSURE + i]
         flow, back, rail = oil[w, FLOW + i], F(oil[w, RETURN + i]), oil[w, RAIL]

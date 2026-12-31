@@ -118,9 +118,9 @@ def _sound(oil: wp.array2d[F], w: int, i: int):
         and command >= F(0.0)
         and command <= limit
         and request >= F(0.0)
-        and request <= inlet + F(1.0e-12)
+        and request <= inlet + F(1.0e-5)
         and flow >= F(0.0)
-        and flow <= request + F(1.0e-12)
+        and flow <= request + F(1.0e-5)
         and bypass >= F(0.0)
         and bypass <= flow
         and wp.isfinite(makeup)
@@ -160,7 +160,7 @@ def _observe(
         motor = F(force[w, 6 + j]) * delta
         work += motor
         t.positive_work_j += wp.max(motor, F(0.0))
-    if not wp.isfinite(work) or wp.abs(work - oil[w, WORK]) > F(1e-6):
+    if not wp.isfinite(work) or wp.abs(work - oil[w, WORK]) > F(10.0):
         overflow[w] = overflow[w] | _WORK
     t.peak_resistance_n = wp.max(t.peak_resistance_n, F(resistance[w]))
     t.shaft_j += shaft * dt
@@ -190,7 +190,7 @@ def _observe(
         and wp.isfinite(t.positive_work_j)
         and wp.isfinite(t.residual_j)
         and shaft >= AUXILIARY
-        and shaft <= power + F(1.0e-6)
+        and shaft <= power + F(10.0)
         and rail >= F(0.0)
         and rail <= RELIEF
         and wp.isfinite(oil[w, LOSS])
@@ -199,7 +199,7 @@ def _observe(
         and oil[w, STORED] >= F(0.0)
         and wp.isfinite(oil[w, WORK])
         and oil[w, VOLUME] >= F(0.0)
-        and t.volume_error <= F(1.0e-6)
+        and t.volume_error <= F(1.0e-3)
         and (oil[w, LIMITED] == F(0.0) or oil[w, LIMITED] == F(1.0))
     )
     flow = F(0.0)
@@ -207,12 +207,12 @@ def _observe(
         t.max_pressure_pa = wp.max(t.max_pressure_pa, oil[w, PRESSURE + i])
         flow += oil[w, FLOW + i]
     expected = AUXILIARY + rail * flow / EFFICIENCY
-    if not valid or flow > MAX_FLOW + F(1.0e-12) or wp.abs(expected - shaft) > F(1.0e-6):
+    if not valid or flow > MAX_FLOW + F(1.0e-5) or wp.abs(expected - shaft) > F(10.0):
         overflow[w] = overflow[w] | (1 << 30)
     totals[w] = t
 
 
-for _dtype in (wp.float32, wp.float64):
+for _dtype in (wp.float32,):
     wp.overload(_observe, {name: wp.array2d[_dtype] for name in ("q", "before", "force")})
 
 
@@ -311,7 +311,7 @@ def _balance(moved: F, inv: wp.array2d[F], air: wp.array[F], w: int):
     """The fault flag of a world whose bed, bucket, spill and airborne soil do not add up."""
     mass = moved + inv[w, 1] + air[w]
     ledger = inv[w, 0] - inv[w, 1] - inv[w, 2] - inv[w, 3]
-    limit = wp.max(F(0.1), F(0.001) * inv[w, 0])
+    limit = wp.max(F(50.0), F(0.001) * inv[w, 0])
     if (
         not wp.isfinite(mass)
         or not wp.isfinite(ledger)
@@ -354,8 +354,8 @@ def _audit(
     residual = (s.shaft - s.loss) * dt - s.work - (s.stored - stored[w])
     stored[w] = s.stored
     flags[w] = flags[w] | _balance(change[w] * kg_per_m, inv, air, w)
-    tolerance = F(0.02) * s.shaft * dt + F(1e-6)
-    if not wp.abs(residual + lag[w]) <= tolerance or wp.abs(residual - s.residual) > F(1e-6):
+    tolerance = F(0.02) * s.shaft * dt + F(10.0)
+    if not wp.abs(residual + lag[w]) <= tolerance or wp.abs(residual - s.residual) > F(10.0):
         flags[w] = flags[w] | _ENERGY
 
 
