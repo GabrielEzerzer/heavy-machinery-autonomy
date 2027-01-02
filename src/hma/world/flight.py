@@ -1,4 +1,4 @@
-"""Packet positions track mass centres. Side spill deposits in layers as new contacts occur.
+"""Packet positions track mass centres. Side spill follows the rising post-cut surface.
 Side spills can draw the work missing from a level fill from the bucket. Later landings can do so
 only close to the outlet they left, while moving within 90 degrees of the lip's direction, and
 together for a small part of the bucket's kinetic energy per step. The reach and the share are
@@ -49,9 +49,6 @@ class Flight:
     count: wp.array(dtype=int)
     error: wp.array(dtype=int)
     spill: wp.array(dtype=int)
-    began: wp.array2d(dtype=F)
-    credit: wp.array2d(dtype=F)
-    layers: wp.array2d(dtype=int)
 
 
 def allocate(count, dt, device):
@@ -70,9 +67,6 @@ def allocate(count, dt, device):
     state.count = wp.zeros_like(state.cursor)
     state.error = wp.zeros_like(state.cursor)
     state.spill = wp.zeros_like(state.error)
-    state.credit = wp.zeros((count, slots), dtype=F, device=device)
-    state.began = wp.empty((count, slots), dtype=F, device=device)
-    state.layers = wp.empty_like(state.hits)
     return state
 
 
@@ -213,7 +207,6 @@ def _deposit(
     dx: F,
     kg_per_m: F,
     bed_change: wp.array(dtype=wp.float64),
-    portions: int,
 ):
     n = height.shape[1]
     x = float(state.particles[w, k, 0] / dx) + 0.5 * float(n - 1)
@@ -245,10 +238,9 @@ def _deposit(
     if not wp.isfinite(bottom):
         state.error[w] = 1
         return
-    mass = state.particles[w, k, 3] / F(portions)
+    mass = state.particles[w, k, 3]
     scale = mass / (kg_per_m * weight)
     head = state.particles[w, k, 2] + wp.length_sq(state.velocity[w, k]) / (F(2.0) * _G)
-    head += state.credit[w, k] / (mass * _G)
     excess = (moment + F(0.5) * scale * squared) / weight - head
     spread = F(1.0)
     level = F(0.0)
@@ -293,7 +285,6 @@ def _deposit(
                 if shortfall < F(0.0):
                     spread = -shortfall / (excess - shortfall)
                 break
-    energy = mass * _G * head
     for i in range(i0, i1):
         for j in range(j0, j1):
             offset = wp.vec2(float(i) - x, float(j) - y)
@@ -304,32 +295,15 @@ def _deposit(
                     h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
                     depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
                 before = F(height[w, i, j])
-                if portions > 1:
-                    energy -= (
-                        _G * kg_per_m * depth * (before + F(0.5) * (F(compaction[w, i, j]) + depth))
-                    )
                 height[w, i, j] += float(depth)
                 if bed_change:
                     bed_change[w] += F(height[w, i, j]) - before
-    state.credit[w, k] = wp.max(F(0.0), energy) if portions > 1 else F(0.0)
     state.airborne[w] -= mass
-    if portions > 1:
-        state.particles[w, k, 3] -= mass
-        return
     state.live[w] -= 1
     if k % STREAMS < 2 and state.spill[w] > 0:
         state.spill[w] -= 1
     for axis in range(4):
         state.particles[w, k, axis] = F(0.0)
-
-
-@wp.func
-def _move(state: Flight, w: int, k: int, t: F):
-    gravity = wp.vec3d(F(0.0), F(0.0), -_G)
-    delta = t * (state.velocity[w, k] + F(0.5) * t * gravity)
-    for c in range(3):
-        state.particles[w, k, c] += delta[c]
-    state.velocity[w, k] += t * gravity
 
 
 @wp.func
@@ -342,17 +316,13 @@ def resolve(
     kg: F,
     change: wp.array(dtype=F),
     w: int,
-    layers: int,
 ):
-    """Integrate uniform deposition from contact to step end by midpoint quadrature."""
+    """Advance to first contact, then retest against the bed as it rises from below."""
     n = state.count[w]
     state.count[w] = 0
     if n != state.live[w]:
         state.error[w] = 1
         return
-    for j in range(n):
-        state.layers[w, state.hits[w, j]] = 0
-        state.credit[w, state.hits[w, j]] = F(0.0)
     g = wp.vec3d(F(0.0), F(0.0), -_G)
     clock = F(0.0)
     while n > 0 and state.error[w] == 0:
@@ -370,42 +340,32 @@ def resolve(
             if not wp.isfinite(x) or not wp.isfinite(v) or not wp.isfinite(m) or m <= F(0.0):
                 state.error[w] = 1
                 return
-            left = state.layers[w, k]
-            if left == 0:
-                p = x + clock * (v + F(0.5) * clock * g)
-                delay, flag = contact(height, w, p, v + clock * g, dx, dt - clock, True)
-                if flag > 0:
-                    state.error[w] = flag
-                    return
-                if flag == 0:
-                    continue
+            p = x + clock * (v + F(0.5) * clock * g)
+            delay, flag = contact(height, w, p, v + clock * g, dx, dt - clock, True)
+            if flag > 0:
+                state.error[w] = flag
+                return
+            if flag < 0:
                 t = wp.clamp(clock + delay, clock, dt)
                 z = x[2] + t * (v[2] - F(0.5) * t * _G)
-            else:
-                start = state.began[w, k]
-                t = start + (dt - start) * (F(layers - left) + F(0.5)) / F(layers)
-                z = x[2]
-            if t < at or (t == at and (z < low or (z == low and k < selected))):
-                at = t
-                low = z
-                index = j
-                selected = k
+                if t < at or (t == at and (z < low or (z == low and k < selected))):
+                    at = t
+                    low = z
+                    index = j
+                    selected = k
+        for j in range(n):
+            if index == state.particles.shape[1] or index == j:
+                k = state.hits[w, j]
+                delta = at * (state.velocity[w, k] + F(0.5) * at * g)
+                for c in range(3):
+                    state.particles[w, k, c] += delta[c]
+                state.velocity[w, k] += at * g
         if index == state.particles.shape[1]:
-            for j in range(n):
-                _move(state, w, state.hits[w, j], dt)
             break
         clock = at
-        parts = state.layers[w, selected]
-        if parts == 0:
-            _move(state, w, selected, at)
-            state.began[w, selected] = at
-            state.layers[w, selected] = layers
-        else:
-            _deposit(state, w, selected, height, compaction, dx, kg, change, parts)
-            state.layers[w, selected] -= 1
-            if parts == 1:
-                n -= 1
-                state.hits[w, index] = state.hits[w, n]
+        _deposit(state, w, selected, height, compaction, dx, kg, change)
+        n -= 1
+        state.hits[w, index] = state.hits[w, n]
     state.launch[w].spill_end = 0
     if state.live[w] == 0:
         state.airborne[w] = F(0.0)
@@ -437,7 +397,7 @@ def settle(
             j -= 1
         state.hits[w, j] = k
     for i in range(count):
-        _deposit(state, w, state.hits[w, i], height, compaction, dx, kg_per_m, bed_change, 1)
+        _deposit(state, w, state.hits[w, i], height, compaction, dx, kg_per_m, bed_change)
         if state.error[w] != 0:
             return
     state.launch[w].spill_end = 0
@@ -463,7 +423,6 @@ def clear(mask: wp.array(dtype=wp.bool), state: Flight):
     if mask[w]:
         for axis in range(4):
             state.particles[w, k, axis] = F(0.0)
-        state.credit[w, k] = F(0.0)
         state.velocity[w, k] = wp.vec3d()
         state.outward[w, k] = wp.vec2()
         if k == 0:

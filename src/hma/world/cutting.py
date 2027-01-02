@@ -752,7 +752,7 @@ def _dig(
     if lane == 0:
         if state.spill[w] != 0:
             flight.resolve(
-                state, bed.height, bed.compaction, cell, step, bed.kg_per_m, bed_change, w, 4
+                state, bed.height, bed.compaction, cell, step, bed.kg_per_m, bed_change, w
             )
         else:
             flight.settle(state, bed.height, cell, bed.kg_per_m, bed.compaction, bed_change, w)
