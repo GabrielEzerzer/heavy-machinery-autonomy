@@ -528,9 +528,19 @@ def _level(s: _Slope, f: _Fine, w: int, row: int, col: int):
     return ground(s.height, f.subcells, SIDE, w, row, col)
 
 
+@wp.func
+def _amount(s: _Slope, f: _Fine, w: int, low: wp.vec2i, drop: float, diagonal: bool):
+    """What slides down between two contact cells in a sweep, into the column at low."""
+    excess = drop - f.rise * wp.where(diagonal, _DIAGONAL, 1.0)
+    if excess <= 0.0:
+        return 0
+    excess = wp.min(excess, wp.max(0.0, drop - 0.5 * s.compaction[w, low[0], low[1]]))
+    return _WHOLE * int(wp.round(excess * f.rate * wp.where(diagonal, 0.5, 1.0)))
+
+
 @wp.kernel
 def _find(s: _Slope, f: _Fine):
-    """Mark the columns with a contact cell above repose."""
+    """Mark the columns with a contact cell steep enough for soil to slide."""
     w, i, j = wp.tid()
     if s.clock[w] != 0:
         return
@@ -549,9 +559,11 @@ def _find(s: _Slope, f: _Fine):
             u, v = row + q // 3 - 1, col + q % 3 - 1
             if q == 4 or u < 0 or v < 0 or u >= n * SIDE or v >= n * SIDE:
                 continue
-            rise = f.rise * wp.where(q % 2 == 0, _DIAGONAL, 1.0)
-            if wp.abs(_level(s, f, w, u, v) - local) > rise:
-                if _free(s, f, w, i, j, u // SIDE, v // SIDE):
+            other = _level(s, f, w, u, v)
+            x, y = u // SIDE, v // SIDE
+            low = wp.where(other < local, wp.vec2i(x, y), wp.vec2i(i, j))
+            if _amount(s, f, w, low, wp.abs(other - local), q % 2 == 0) > 0:
+                if _free(s, f, w, i, j, x, y):
                     f.steep[w, i, j] = 1
                     return
 
@@ -590,20 +602,11 @@ def _compare(s: _Slope, f: _Fine, lanes: int):
                 if q == 4 or u < 0 or v < 0 or u >= n * SIDE or v >= n * SIDE:
                     continue
                 other = _level(s, f, w, u, v)
-                drop = wp.abs(other - h)
-                diagonal = q % 2 == 0
-                excess = drop - f.rise * wp.where(diagonal, _DIAGONAL, 1.0)
-                if excess <= 0.0:
-                    continue
                 x, y = u // SIDE, v // SIDE
-                if f.listed[w, x, y] < 0 or not _free(s, f, w, i, j, x, y):
+                low = wp.where(other < h, wp.vec2i(x, y), wp.vec2i(i, j))
+                amount = _amount(s, f, w, low, wp.abs(other - h), q % 2 == 0)
+                if amount == 0 or f.listed[w, x, y] < 0 or not _free(s, f, w, i, j, x, y):
                     continue
-                if other < h:
-                    receiver = s.compaction[w, x, y]
-                else:
-                    receiver = s.compaction[w, i, j]
-                excess = wp.min(excess, wp.max(0.0, drop - 0.5 * receiver))
-                amount = _WHOLE * int(wp.round(excess * f.rate * wp.where(diagonal, 0.5, 1.0)))
                 if other < h:
                     outgoing += amount
                 else:
