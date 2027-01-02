@@ -10,12 +10,15 @@ on purpose, so every array the engine fills holds the same bits. Another kind of
 import mujoco
 import numpy as np
 import warp as wp
-from mujoco_warp._src.types import vec10
+
+from hma.world.fuse import native
 
 REPLACED = (
     "_compute_body_matrices _compute_body_inertial_frames _subtree_com _subtree_com_world _cinert"
     " _cdof _crb_subtree _M _comvel_root _comvel_branch _spring_damper_dof_passive _gravity_force"
     " _qfrc_passive_kernel _cacc_world _cacc_branch _cfrc _cfrc_subtree _cfrc_world _qfrc_bias"
+    " _light_local_to_global _friction_dof _actuator_force _qfrc_actuator"
+    " _qfrc_actuator_gravcomp_limits _next_activation"
 ).split()
 
 _FREE, _HINGE = mujoco.mjtJoint.mjJNT_FREE, mujoco.mjtJoint.mjJNT_HINGE
@@ -293,7 +296,8 @@ _STEP = """
     if (lane < 6) {
         float sum = 0.0f;
         WP_PRAGMA_UNROLL
-        for (int k = 1; k < B; k = k == 1 ? JOINTS + 1 : k + 1) sum = ADD(sum, CFRC_INT[k * 6 + lane]);
+        for (int k = 1; k < B; k = k == 1 ? JOINTS + 1 : k + 1)
+            sum = ADD(sum, CFRC_INT[k * 6 + lane]);
         CFRC_INT[lane] = sum;
     }
     if (dof) {
@@ -333,6 +337,21 @@ _STEP = """
 #undef SUM
 """
 
+_DRIVE = """
+    if (lane >= V) return;
+    const int at = w * V + lane, motor = lane - 6;
+    float push = 0.0f;
+    if (motor >= 0 && motor < MOTORS) {
+        push = __fadd_rn(ctrl.data[w * MOTORS + motor], 0.0f);
+        if (LIMITED >> motor & 1u) push = wp::clamp(push, RANGE[0][lane], RANGE[1][lane]);
+        force.data[w * MOTORS + motor] = push;
+    }
+    actuator.data[at] = push;
+    friction.data[at] = -1;
+    const float rest = __fadd_rn(passive.data[at], -bias.data[at]);
+    smooth.data[at] = __fadd_rn(__fadd_rn(rest, push), applied.data[at]);
+"""
+
 
 def _table(name, values, space="__constant__"):
     values = np.asarray(values, np.float32)
@@ -364,14 +383,20 @@ def _check(model, gpu):
     starts = np.cumsum([0, *map(len, rows)])
     unused = (
         "jnt_pos jnt_stiffness jnt_stiffnesspoly dof_dampingpoly body_gravcomp"
-        " actuator_armature actuator_damping actuator_dampingpoly"
+        " actuator_armature actuator_damping actuator_dampingpoly dof_frictionloss"
+        " light_bodyid light_mode actuator_trntype actuator_dyntype actuator_gaintype"
+        " actuator_biastype actuator_ctrllimited jnt_actfrclimited jnt_actgravcomp"
     )
+    motor = np.eye(1, 10)
     fits = (
         max(m.nbody, m.nv) <= 32
-        and m.ntendon == m.nflex == m.nplugin == m.opt.disableflags == 0
+        and m.na == m.nhistory == m.ntendon == m.nflex == m.nplugin == m.opt.disableflags == 0
         and m.opt.density == m.opt.viscosity == 0
         and not any(getattr(m, name).any() for name in unused.split())
         and m.body_jntnum.tolist() == [0, *[1] * joints, *[0] * free]
+        and m.actuator_trnid[:, 0].tolist() == list(range(1, joints))
+        and (m.actuator_gainprm == motor).all()
+        and (m.actuator_gear == motor[:, :6]).all()
         and m.jnt_type.tolist() == [_FREE, *[_HINGE] * (joints - 1)]
         and below[1:arm] == tree
         and all(path[b] == [1, b] for b in range(arm, joints + 1))
@@ -425,7 +450,7 @@ def _code(model, gpu, data):
     take, send, at = [], [], 0
     for name, size in sizes.items():
         label = "MASSES" if name == "M" else name.upper()
-        where = f"(float*)((char*){name}.data + w * {name}.strides[0])"
+        where = f"(float*){name}.data + w * {size}"
         if name in _INPUTS:
             code += f"    const float* {label} = {where};\n"
             continue
@@ -439,107 +464,38 @@ def _code(model, gpu, data):
         at += size
     send = "".join([f"    float line[{len(take)}];\n", *take, *send])
     code += _MATHS + _STEP.replace("    SEND\n", send)
-    return "#if defined(__CUDA_ARCH__)\n" + code + "\n#endif\n"
+    return code
 
 
-def build(model, gpu, data):
-    """One kernel and its arguments, in place of the launches named in REPLACED."""
-
-    @wp.func_native(_code(model, gpu, data))
-    def run(
-        w: int,
-        lane: int,
-        qpos: wp.array2d[float],
-        qvel: wp.array2d[float],
-        mocap_pos: wp.array2d[wp.vec3],
-        mocap_quat: wp.array2d[wp.quat],
-        xpos: wp.array2d[wp.vec3],
-        xquat: wp.array2d[wp.quat],
-        xanchor: wp.array2d[wp.vec3],
-        xaxis: wp.array2d[wp.vec3],
-        xmat: wp.array2d[wp.mat33],
-        xipos: wp.array2d[wp.vec3],
-        ximat: wp.array2d[wp.mat33],
-        subtree_com: wp.array2d[wp.vec3],
-        cinert: wp.array2d[vec10],
-        cdof: wp.array2d[wp.spatial_vector],
-        crb: wp.array2d[vec10],
-        M: wp.array2d[float],
-        cvel: wp.array2d[wp.spatial_vector],
-        cdof_dot: wp.array2d[wp.spatial_vector],
-        qfrc_spring: wp.array2d[float],
-        qfrc_damper: wp.array2d[float],
-        qfrc_gravcomp: wp.array2d[float],
-        qfrc_passive: wp.array2d[float],
-        cacc: wp.array2d[wp.spatial_vector],
-        cfrc_int: wp.array2d[wp.spatial_vector],
-        qfrc_bias: wp.array2d[float],
-    ): ...
-
-    @wp.kernel(module="unique", enable_backward=False)
-    def move_steel(
-        qpos: wp.array2d[float],
-        qvel: wp.array2d[float],
-        mocap_pos: wp.array2d[wp.vec3],
-        mocap_quat: wp.array2d[wp.quat],
-        xpos: wp.array2d[wp.vec3],
-        xquat: wp.array2d[wp.quat],
-        xanchor: wp.array2d[wp.vec3],
-        xaxis: wp.array2d[wp.vec3],
-        xmat: wp.array2d[wp.mat33],
-        xipos: wp.array2d[wp.vec3],
-        ximat: wp.array2d[wp.mat33],
-        subtree_com: wp.array2d[wp.vec3],
-        cinert: wp.array2d[vec10],
-        cdof: wp.array2d[wp.spatial_vector],
-        crb: wp.array2d[vec10],
-        M: wp.array2d[float],
-        cvel: wp.array2d[wp.spatial_vector],
-        cdof_dot: wp.array2d[wp.spatial_vector],
-        qfrc_spring: wp.array2d[float],
-        qfrc_damper: wp.array2d[float],
-        qfrc_gravcomp: wp.array2d[float],
-        qfrc_passive: wp.array2d[float],
-        cacc: wp.array2d[wp.spatial_vector],
-        cfrc_int: wp.array2d[wp.spatial_vector],
-        qfrc_bias: wp.array2d[float],
-    ):
-        w, lane = wp.tid()
-        run(
-            w,
-            lane,
-            qpos,
-            qvel,
-            mocap_pos,
-            mocap_quat,
-            xpos,
-            xquat,
-            xanchor,
-            xaxis,
-            xmat,
-            xipos,
-            ximat,
-            subtree_com,
-            cinert,
-            cdof,
-            crb,
-            M,
-            cvel,
-            cdof_dot,
-            qfrc_spring,
-            qfrc_damper,
-            qfrc_gravcomp,
-            qfrc_passive,
-            cacc,
-            cfrc_int,
-            qfrc_bias,
-        )
-
-    run.reads = _INPUTS
-    return move_steel, [getattr(data, name) for name in _INPUTS + _OUTPUTS]
+def _drive(model, gpu):
+    """Torques of the motors and the sum of all forces but the constraints'."""
+    limits = gpu.actuator_forcerange.numpy()[0].T
+    limited = sum(1 << int(u) for u in np.flatnonzero(model.actuator_forcelimited))
+    code = f"    constexpr int V = {model.nv}, MOTORS = {model.nu};\n"
+    code += f"    constexpr unsigned LIMITED = {limited}u;\n"
+    code += _table("RANGE", np.pad(limits, ((0, 0), (6, 26 - model.nu)))) + _DRIVE
+    kinds = dict.fromkeys(
+        "ctrl passive bias applied force actuator smooth".split(), wp.array2d[float]
+    )
+    kinds["friction"] = wp.array2d[int]
+    return native("drive_joints", kinds, code, "ctrl passive bias applied".split())
 
 
 def table(model, gpu, data):
-    """What to launch in place of the engine's kernels when they are joined."""
-    step = build(model, gpu, data)
-    return {**dict.fromkeys(REPLACED, lambda _: ()), "_kinematics_branch": lambda _: step}
+    """What to launch in place of the engine's kernels when they are joined.
+
+    Motors without a state leave nothing to do for some of its kernels. Lights that stand in the
+    world stay where a reset has put them.
+    """
+    names = _INPUTS + _OUTPUTS
+    arrays = [getattr(data, name) for name in names]
+    kinds = {name: wp.array2d(dtype=a.dtype) for name, a in zip(names, arrays, strict=True)}
+    step = native("move_steel", kinds, _code(model, gpu, data), _INPUTS), arrays
+    d, drive = data, _drive(model, gpu)
+    forces = [d.ctrl, d.qfrc_passive, d.qfrc_bias, d.qfrc_applied]
+    forces += [d.actuator_force, d.qfrc_actuator, d.qfrc_smooth, d.dof_frictionadr]
+    return {
+        **dict.fromkeys(REPLACED, lambda _: ()),
+        "_kinematics_branch": lambda _: step,
+        "_qfrc_smooth": lambda _: (drive, forces),
+    }

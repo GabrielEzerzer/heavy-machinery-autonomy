@@ -173,9 +173,7 @@ return reinterpret_cast<const {kind}*>(words)[{flat}];
     exec(source, scope)
     source = "@wp.func_native('')\n" + source
     scope[key].__annotations__ = {**dict.fromkeys(names, int), "return": array.dtype}
-    return wp.Function(
-        scope[key], key, "", module=module, native_snippet=snippet, source=source
-    )
+    return wp.Function(scope[key], key, "", module=module, native_snippet=snippet, source=source)
 
 
 @dataclass
@@ -305,7 +303,7 @@ class Fused:
         return array.reshape((self.count, array.size // self.count))
 
     def _copy(self, dest, src, **_):
-        if src.size:
+        if src.size and self.replace.get("copy", lambda _: None)((dest, src)) != ():
             a, b = self._flat(dest), self._flat(src)
             self._stages.append(_Stage("copy", a.shape[1], "copy", (a, b), [_span(b)], [_span(a)]))
 

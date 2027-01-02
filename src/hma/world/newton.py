@@ -120,14 +120,18 @@ _SOLVE = (
 _DAMPED = (
     _MATRIX
     + """
-    if (lane < N) U[lane * 32 + N] = b.data[w * N + lane];
+    __syncwarp();
+    if (lane < N) {
+        U[lane * 33] = fmaf(step.data[0], damping.data[lane], U[lane * 33]);
+        U[lane * 32 + N] = b.data[w * N + lane];
+    }
 """
     + _COLUMN
     + _ELIMINATE.replace("KEEP", "")
     + "    float y = U[min(lane, N - 1) * 32 + N];"
     + _BACK
     + """
-    if (lane < N) out.data[w * N + lane] = x;
+    if (lane < N) speed.data[w * N + lane] = fmaf(x, step.data[0], speed.data[w * N + lane]);
 """
 )
 
@@ -382,7 +386,11 @@ def _kernel(name, sizes):
     code, kinds, reads = dict(
         factor_inertia=(_FACTOR, dict(places=_I, M=_F2, L=_F2), "places M"),
         solve_inertia=(_SOLVE, dict(L=_F2, b=_F2, out=_F2), "L b"),
-        solve_damped=(_DAMPED, dict(places=_I, M=_F2, b=_F2, out=_F2), "places M b"),
+        solve_damped=(
+            _DAMPED,
+            dict(places=_I, M=_F2, b=_F2, damping=_F2, step=_F, speed=_F2),
+            "places M b damping step",
+        ),
         times_inertia=(
             _TIMES,
             dict(places=_I, M=_F2, vector=_F2, skip=_B, out=_F2),
@@ -444,7 +452,9 @@ class Newton:
         return {
             "_tile_cholesky_factorize_block": self._factor,
             "_tile_cholesky_solve_block": self._solve,
-            "_tile_cholesky_factorize_solve_block": self._damped,
+            "_tile_cholesky_factorize_solve_block": self._note("damped"),
+            "_next_velocity": self._damped,
+            "copy": lambda args: () if args[1].ptr == self.data.M.ptr else None,
             "_solve_init_dof": self._begin,
             "_linesearch_iterative_kernel": self._searched,
             "mul_m_kernel": self._times,
@@ -452,6 +462,8 @@ class Newton:
             **{
                 name: self._note(name)
                 for name in (
+                    "_compute_damping_deriv",
+                    "_euler_damp_qfrc",
                     "_inertia_scale",
                     "_solve_init_jaref_kernel",
                     "_update_constraint_efc",
@@ -480,7 +492,12 @@ class Newton:
         return self._kernel("solve_inertia"), [args[2], args[3], args[4]]
 
     def _damped(self, args):
-        return self._kernel("solve_damped"), [self.places, args[1], args[4], args[5]]
+        """Solve with implicit damping and add the acceleration to the velocity."""
+        m, d = self.model, self.data
+        if args[2].ptr != self.notes["damped"][5].ptr or args[1].ptr != d.qvel.ptr:
+            raise ValueError("Expected the velocity to follow from the damped acceleration")
+        known = [self.notes["damped"][4], m.dof_damping, m.opt.timestep, d.qvel]
+        return self._kernel("solve_damped"), [self.places, d.M, *known]
 
     def _begin(self, args):
         self.notes, self.start = {"_solve_init_dof": args}, True
