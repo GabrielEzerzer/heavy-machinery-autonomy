@@ -743,19 +743,12 @@ def _dig(
     _wait()
     if state.live[w] != 0:
         for k in range(lane, state.particles.shape[1], wp.block_dim()):
-            if state.spill[w] == 0:
-                flight.fly(state, bed.height, cell, step, w, k)
-            elif state.particles[w, k, 3] != F(0.0):
+            if state.particles[w, k, 3] != F(0.0):
                 slot = wp.atomic_add(state.count, w, 1)
                 state.hits[w, slot] = k
     _wait()
     if lane == 0:
-        if state.spill[w] != 0:
-            flight.resolve(
-                state, bed.height, bed.compaction, cell, step, bed.kg_per_m, bed_change, w
-            )
-        else:
-            flight.settle(state, bed.height, cell, bed.kg_per_m, bed.compaction, bed_change, w)
+        flight.resolve(state, bed.height, bed.compaction, cell, step, bed.kg_per_m, bed_change, w)
         _spill_work(state, pose, velocity, wrench, dt, w)
 
 

@@ -1,4 +1,4 @@
-"""Packet positions track mass centres. Side spill follows the rising post-cut surface.
+"""Packet positions track mass centres. Impacts follow the rising post-cut surface.
 Side spills can draw the work missing from a level fill from the bucket. Later landings can do so
 only close to the outlet they left, while moving within 90 degrees of the lip's direction, and
 together for a small part of the bucket's kinetic energy per step. The reach and the share are
@@ -48,7 +48,6 @@ class Flight:
     hits: wp.array2d(dtype=int)
     count: wp.array(dtype=int)
     error: wp.array(dtype=int)
-    spill: wp.array(dtype=int)
 
 
 def allocate(count, dt, device):
@@ -66,7 +65,6 @@ def allocate(count, dt, device):
     state.hits = wp.empty((count, slots), dtype=int, device=device)
     state.count = wp.zeros_like(state.cursor)
     state.error = wp.zeros_like(state.cursor)
-    state.spill = wp.zeros_like(state.error)
     return state
 
 
@@ -95,7 +93,6 @@ def emit(
     if lane >= 2:
         launch.dumped += mass
     else:
-        state.spill[w] += 1
         launch.spill_end = state.cursor[w] + 2
     momentum = mass * speed
     launch.momentum += momentum
@@ -300,8 +297,6 @@ def _deposit(
                     bed_change[w] += F(height[w, i, j]) - before
     state.airborne[w] -= mass
     state.live[w] -= 1
-    if k % STREAMS < 2 and state.spill[w] > 0:
-        state.spill[w] -= 1
     for axis in range(4):
         state.particles[w, k, axis] = F(0.0)
 
@@ -431,7 +426,6 @@ def clear(mask: wp.array(dtype=wp.bool), state: Flight):
             state.required_work[w] = F(0.0)
             state.phase[w] = F(0.0)
             state.cursor[w] = 0
-            state.spill[w] = 0
             state.live[w] = 0
             state.count[w] = 0
             state.error[w] = 0
