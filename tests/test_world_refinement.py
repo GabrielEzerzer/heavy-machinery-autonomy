@@ -66,3 +66,12 @@ def test_steel_work_on_flat_ground_matches_the_finest_grid():
     model = articulated_model(tracks=True, soil_dx=0.025)
     passes = sweep(model, 0.025, trench=False)
     assert [row["work_j"] for row in passes] == pytest.approx([1819, 1119, 1896], rel=0.025)
+
+
+def test_wide_cells_push_a_wall_as_their_contact_cells_do():
+    from hma.world.refinement import sweep
+
+    model = articulated_model(tracks=True, soil_dx=0.025)
+    fine, wide = (next(sweep(model, dx)) for dx in (0.025, 0.1))
+    for key in ("moved_kg", "work_j", "peak_force_n", "interpolated_mm"):
+        assert wide[key] == pytest.approx(fine[key], rel=0.02)

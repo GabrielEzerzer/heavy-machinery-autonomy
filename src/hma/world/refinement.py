@@ -9,6 +9,7 @@ import warp as wp
 
 from hma.world.articulation import articulated_model
 from hma.world.balance import _triangles
+from hma.world.column import SIDE, spread
 from hma.world.material import SAND
 from hma.world.shell import Shell
 
@@ -118,10 +119,24 @@ def draw(dx, *, offset=(0, 0), yaw=0, hz=256):
         }
 
 
+def _cells(height, bed):
+    """The bed and the width of its cells as the steel meets them."""
+    h = height.numpy()[0]
+    if bed.parts == 1:
+        return h, bed.dx
+    n = len(h)
+    parts = spread(height, bed.subcells).reshape(n, n, SIDE, SIDE)
+    return parts.swapaxes(1, 2).reshape(SIDE * n, SIDE * n), bed.dx / SIDE
+
+
 def sweep(model, dx, *, trench=True, offset=(0, 0), yaw=0, hz=256):
-    """Repeat the same 250 mm push, then reverse through the start to the opposite wall."""
+    """Repeat the same 250 mm push, then reverse through the start to the opposite wall.
+
+    No soil slides on any grid, so the walls stand until the steel moves them.
+    """
     dt = 1 / hz
     shell = Shell(model, 1, dx, dt, "cpu")
+    shell.bed.slides = 0
     bed, forward, angle = _bed(dx, yaw)
     height, _, pose, velocity, wrench = bed
     side = np.array([-forward[1], forward[0]])
@@ -159,9 +174,10 @@ def sweep(model, dx, *, trench=True, offset=(0, 0), yaw=0, hz=256):
             mass_error = max(mass_error, abs((after - initial).sum()) * kg)
             peak_force = max(peak_force, np.linalg.norm(force))
             before = after
-            stop = z.searchsorted(h.max())
+            cells, width = _cells(height, shell.bed)
+            stop = z.searchsorted(cells.max())
             sample = xy[:stop] + p[:2] + dt * direction
-            depth = _surface(h, dx, sample) - z[:stop]
+            depth = _surface(cells, width, sample) - z[:stop]
             current = depth.max(axis=1, initial=0)
             step_at_peak[current > peak] = step + 1
             peak = np.maximum(peak, current)
