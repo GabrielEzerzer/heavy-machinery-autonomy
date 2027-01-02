@@ -17,7 +17,7 @@ from hma.world.column import parts as _parts
 from hma.world.column import surface as _surface
 from hma.world.cutting import _TIP, _TOOTH, _WIDTH
 from hma.world.footprint import _DAMPING, _DEPTH
-from hma.world.lanes import put
+from hma.world.lanes import put, wait
 from hma.world.material import SAND
 
 wp.set_module_options({"enable_backward": False})
@@ -905,7 +905,7 @@ def _peaks(bed: _Bed, m: _Motion, w: int, lane: int, lanes: int):
 def _slide(bed: _Bed, zone: wp.vec4i, start: wp.vec2i, w: int, row: int, col: int):
     """Exchange soil above repose with the contact cells around one unless steel stands between."""
     u, v = row - start[0], col - start[1]
-    h, steel = _ground(bed, w, row, col), bed.steel[w, u, v]
+    h, steel = bed.soil[w, u, v], bed.steel[w, u, v]
     incoming, outgoing = wp.int32(0), wp.int32(0)
     for k in range(9):
         x, y = row + k // 3 - 1, col + k % 3 - 1
@@ -914,7 +914,7 @@ def _slide(bed: _Bed, zone: wp.vec4i, start: wp.vec2i, w: int, row: int, col: in
         if k == 4 or not inside or i >= zone[2] or j >= zone[3]:
             continue
         diagonal = x != row and y != col
-        other = _ground(bed, w, x, y)
+        other = bed.soil[w, x - start[0], y - start[1]]
         drop = wp.abs(other - h)
         excess = drop - bed.rise * wp.where(diagonal, _ROOT2, 1.0)
         if excess <= 0.0:
@@ -1047,13 +1047,16 @@ def _feel(bed: _Bed, blocks: int):
         w, start = bed.hands[hand][0], bed.hands[hand][1]
         m = bed.motion[w]
         felt = _Sum()
+        count = wp.min(_WARP, bed.count[w] - start)
         for k in range(lane, _WARP, lanes):
             bites = wp.int32(-1)
-            if start + k < bed.count[w]:
-                panel = bed.listed[w, start + k]
-                if _bites(bed, m, w, panel):
-                    bites = panel
-                out = _react(bed, m, w, panel)
+            if k < count and _bites(bed, m, w, bed.listed[w, start + k]):
+                bites = bed.listed[w, start + k]
+            put(biting, k, bites)
+        wait()
+        for k in range(lane, _WARP, lanes):
+            if k < count:
+                out = _react(bed, m, w, bed.listed[w, start + k])
                 for axis in range(6):
                     felt[axis] += wp.int64(wp.round(out.force[axis] * _EXACT))
                     felt[6 + axis] += wp.int64(wp.round(out.sweep[axis] * _EXACT))
@@ -1061,7 +1064,6 @@ def _feel(bed: _Bed, blocks: int):
                     bed.moved[w] = 1
                 if out.stored != 0:
                     bed.has_stored[w] = 1
-            put(biting, k, bites)
         _wait()
         found = wp.int32(0)
         for k in range(_WARP):
@@ -1164,6 +1166,10 @@ def _shift(
         row, col = zone[0] * bed.parts, zone[1] * bed.parts
         rows, cols = zone[2] * bed.parts - row, zone[3] * bed.parts - col
         for _ in range(bed.slides):
+            for k in range(lane, rows * cols, lanes):
+                i, j = row + k // cols, col + k % cols
+                bed.soil[w, i - start[0], j - start[1]] = _ground(bed, w, i, j)
+            _wait()
             for k in range(lane, rows * cols, lanes):
                 _slide(bed, zone, start, w, row + k // cols, col + k % cols)
             _wait()
