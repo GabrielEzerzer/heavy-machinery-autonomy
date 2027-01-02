@@ -301,12 +301,13 @@ def _press(mode, device, clumps, *, away=(0, 0, 0), speed=0.2, drift=None, fresh
             dx: wp.float64,
             dt: wp.float64,
             kg: wp.float64,
+            change: wp.array(dtype=wp.float64),
         ):
-            flight.resolve(air, h, c, dx, dt, kg, None, wp.tid())
+            flight.resolve(air, h, c, dx, dt, kg, change, wp.tid())
 
         state.count.fill_(len(clumps))
         state.hits[0, : len(clumps)].assign(np.array([p[0] for p in clumps], np.int32))
-        inputs = [state, height, wp.zeros_like(height), DX, 1 / 256, KG_PER_M]
+        inputs = [state, height, wp.zeros_like(height), DX, 1 / 256, KG_PER_M, None]
         wp.launch(land_step, 1, inputs, device=device)
     paid = state.launch.numpy()["spill_work"][0]
     pose = wp.zeros((1, 2), dtype=wp.transform, device=device)
