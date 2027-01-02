@@ -236,7 +236,12 @@ def _standing_cuts(w, lips=None):
         return
     n, dx = len(w.height), w._dx
     k = np.arange(_SAMPLES)
-    lattice = (np.column_stack((k, k % 4 * 4 + 3 - k // 4)) - (_SAMPLES - 1) / 2) * dx / _SAMPLES
+    if w.ground is not None:
+        lattice = (np.column_stack(np.divmod(k, 4)) - 1.5) * dx / 4
+    else:
+        lattice = (
+            np.column_stack((k, k % 4 * 4 + 3 - k // 4)) - (_SAMPLES - 1) / 2
+        ) * dx / _SAMPLES
     height = np.zeros(n * n) if w.job is None else w.job.bed(dx).ravel().astype(float)
     compaction, mean, moved = np.zeros((3, n * n))
     samples = np.zeros((n * n, _SAMPLES))

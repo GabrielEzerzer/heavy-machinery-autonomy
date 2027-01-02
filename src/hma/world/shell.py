@@ -434,7 +434,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     at = _place(bed, m, r)
     if _off(bed, at):
         return wp.spatial_vector()
-    n, width, size = _cells(bed), 1.0, 2
+    n, width, size = _cells(bed), m.width, m.size
     x = wp.clamp(at[0], 0.0, float(n - 1))
     y = wp.clamp(at[1], 0.0, float(n - 1))
     floor = wp.max(-_DEPTH, at[2])
