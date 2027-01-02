@@ -178,7 +178,7 @@ def _pushed(launch: Launch, lane: int, point: wp.vec3d, velocity: wp.vec3d, cost
 
 @wp.func
 def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie: float):
-    """The share of a packet a cell takes. Each product rounds the same way wherever this is used."""
+    """The share of a packet a cell takes. Products round the same way wherever this is used."""
     apart = fused(offset[1], offset[1], product(offset[0], offset[0]))
     taper = wp.max(0.0, radius - wp.sqrt(apart))
     ahead = fused(outward[1], offset[1], product(outward[0], offset[0]))
