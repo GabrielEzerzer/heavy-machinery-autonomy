@@ -1,10 +1,9 @@
 """Surface soil above repose diffuses downhill with an assumed 50 mm mobile layer.
 Each pair exchanges loose mass in float32 height increments for a two-metre bed.
 
-Where wide columns keep contact cells, those slide instead, at the same diffusivity. The step
-between two level columns is ground the grid does not resolve, so it stays until it is above repose
-over a whole column. Around a bucket that reaches below the soil the shell moves the contact cells,
-because only it knows their steel.
+Wide columns exchange soil at contact-cell spacing. A continuing hillside can account for
+part of the rise at a column edge. Around a bucket that reaches below the soil the shell
+moves the contact cells, because only it knows their steel.
 """
 
 import math
@@ -62,7 +61,7 @@ class _Slope:
 class _Fine:
     """The columns in which contact cells slide, listed at every pass."""
 
-    rough: wp.array3d(dtype=int)
+    relief: wp.array3d(dtype=float)
     subcells: wp.array4d(dtype=float)
     uneven: wp.array(dtype=float)
     steep: wp.array3d(dtype=int)
@@ -501,24 +500,44 @@ def _survey(s: _Slope, f: _Fine):
     w, i, j = wp.tid()
     if s.clock[w] != 0:
         return
-    first = f.subcells[w, i, j, 0]
-    rough = wp.int32(0)
-    for k in range(1, SAMPLES):
-        if f.subcells[w, i, j, k] != first:
-            rough = 1
-            break
-    f.rough[w, i, j] = rough
+    low, high = wp.float32(wp.inf), wp.float32(-wp.inf)
+    for k in range(SAMPLES):
+        h = f.subcells[w, i, j, k]
+        low, high = wp.min(low, h), wp.max(high, h)
+    f.relief[w, i, j] = high - low
     f.steep[w, i, j] = 0
     f.listed[w, i, j] = -1
 
 
 @wp.func
-def _free(s: _Slope, f: _Fine, w: int, i: int, j: int, x: int, y: int):
-    """Whether the contact cells of two columns may slide here."""
-    if f.rough[w, i, j] == 0 and f.rough[w, x, y] == 0:
-        rise = s.rise * wp.where(x != i and y != j, _DIAGONAL, 1.0)
-        if wp.abs(s.height[w, x, y] - s.height[w, i, j]) <= rise:
-            return False
+def _background(s: _Slope, f: _Fine, w: int, high: wp.vec2i, low: wp.vec2i):
+    """Unresolved rise between centres along a continuing slope.
+
+    Limit the gradient to the smaller rise on either side of the edge. The two outer
+    contact cells are one cell apart, so only the remaining distance can hide a slope.
+    Subtract relief already resolved within either column.
+    """
+    i, j, x, y = high[0], high[1], low[0], low[1]
+    if i == x and j == y:
+        return 0.0
+    limit = (s.rise - f.rise) * wp.where(i != x and j != y, _DIAGONAL, 1.0)
+    relief = wp.max(f.relief[w, i, j], f.relief[w, x, y])
+    if relief >= limit:
+        return 0.0
+    a, b = s.height[w, i, j], s.height[w, x, y]
+    slope = a - b
+    u, v = 2 * i - x, 2 * j - y
+    n = s.height.shape[1]
+    if u >= 0 and v >= 0 and u < n and v < n:
+        slope = wp.min(slope, s.height[w, u, v] - a)
+    u, v = 2 * x - i, 2 * y - j
+    if u >= 0 and v >= 0 and u < n and v < n:
+        slope = wp.min(slope, b - s.height[w, u, v])
+    return wp.max(0.0, wp.min(limit, slope * (1.0 - 1.0 / float(SIDE))) - relief)
+
+
+@wp.func
+def _free(s: _Slope, w: int, i: int, j: int, x: int, y: int):
     zone = s.zone[w]
     return not (s.busy[w] != 0 and _within(zone, i, j) and _within(zone, x, y))
 
@@ -529,9 +548,14 @@ def _level(s: _Slope, f: _Fine, w: int, row: int, col: int):
 
 
 @wp.func
-def _amount(s: _Slope, f: _Fine, w: int, low: wp.vec2i, drop: float, diagonal: bool):
+def _amount(
+    s: _Slope, f: _Fine, w: int, high: wp.vec2i, low: wp.vec2i, drop: float, diagonal: bool
+):
     """What slides down between two contact cells in a sweep, into the column at low."""
     excess = drop - f.rise * wp.where(diagonal, _DIAGONAL, 1.0)
+    if excess <= 0.0:
+        return 0
+    excess -= _background(s, f, w, high, low)
     if excess <= 0.0:
         return 0
     excess = wp.min(excess, wp.max(0.0, drop - 0.5 * s.compaction[w, low[0], low[1]]))
@@ -546,10 +570,10 @@ def _find(s: _Slope, f: _Fine):
         return
     n = s.height.shape[1]
     h = s.height[w, i, j]
-    near = f.rough[w, i, j] != 0
+    near = f.relief[w, i, j] > 0.0
     for x in range(wp.max(0, i - 1), wp.min(i + 2, n)):
         for y in range(wp.max(0, j - 1), wp.min(j + 2, n)):
-            near = near or f.rough[w, x, y] != 0 or wp.abs(s.height[w, x, y] - h) > s.rise
+            near = near or f.relief[w, x, y] > 0.0 or wp.abs(s.height[w, x, y] - h) > f.rise
     if not near:
         return
     for k in range(SAMPLES):
@@ -562,8 +586,9 @@ def _find(s: _Slope, f: _Fine):
             other = _level(s, f, w, u, v)
             x, y = u // SIDE, v // SIDE
             low = wp.where(other < local, wp.vec2i(x, y), wp.vec2i(i, j))
-            if _amount(s, f, w, low, wp.abs(other - local), q % 2 == 0) > 0:
-                if _free(s, f, w, i, j, x, y):
+            high = wp.where(other < local, wp.vec2i(i, j), wp.vec2i(x, y))
+            if _amount(s, f, w, high, low, wp.abs(other - local), q % 2 == 0) > 0:
+                if _free(s, w, i, j, x, y):
                     f.steep[w, i, j] = 1
                     return
 
@@ -604,8 +629,9 @@ def _compare(s: _Slope, f: _Fine, lanes: int):
                 other = _level(s, f, w, u, v)
                 x, y = u // SIDE, v // SIDE
                 low = wp.where(other < h, wp.vec2i(x, y), wp.vec2i(i, j))
-                amount = _amount(s, f, w, low, wp.abs(other - h), q % 2 == 0)
-                if amount == 0 or f.listed[w, x, y] < 0 or not _free(s, f, w, i, j, x, y):
+                high = wp.where(other < h, wp.vec2i(i, j), wp.vec2i(x, y))
+                amount = _amount(s, f, w, high, low, wp.abs(other - h), q % 2 == 0)
+                if amount == 0 or f.listed[w, x, y] < 0 or not _free(s, w, i, j, x, y):
                     continue
                 if other < h:
                     outgoing += amount
@@ -635,14 +661,15 @@ def _move(s: _Slope, f: _Fine, lanes: int, bed_change: wp.array(dtype=wp.float64
             lost = float(loss) / float(SAMPLES)
             released = wp.min(c, wp.round(lost * c / (2.0 + h + c)) / _UNITS)
         level = h + released + float(net // SAMPLES) / _UNITS
-        peak = wp.float32(-wp.inf)
+        peak, base = wp.float32(-wp.inf), wp.float32(wp.inf)
         for k in range(SAMPLES):
             row, col = i * SIDE + k // SIDE, j * SIDE + k % SIDE
             local = _level(s, f, w, row, col) + float(f.net[slot, k]) / _UNITS
             if released > 0.0:
                 local += released * float(SAMPLES) * float(f.out[slot, k]) / float(loss)
             f.subcells[w, i, j, k] = local
-            peak = wp.max(peak, local)
+            peak, base = wp.max(peak, local), wp.min(base, local)
+        f.relief[w, i, j] = peak - base
         slid = wp.float64(level) - wp.float64(h)
         slid += wp.float64(c - released) - wp.float64(c)
         f.subcells[w, i, j, SAMPLES] = level
@@ -701,7 +728,7 @@ class Avalanche:
         shape = count, n, _ = s.surface.shape
         self.cells = f = _Fine()
         f.subcells, f.uneven = tool._subcells, tool.uneven
-        f.rough = wp.zeros(shape, dtype=int, device=device)
+        f.relief = wp.zeros(shape, dtype=float, device=device)
         f.steep = wp.zeros(shape, dtype=int, device=device)
         f.listed = wp.empty(shape, dtype=int, device=device)
         room = count * min(n * n, _ACTIVE)
