@@ -299,7 +299,7 @@ def test_short_cut_ending_at_drop_pays_for_lift(device):
 
 @pytest.mark.parametrize(
     ("dx", "depth", "expected"),
-    [(0.025, 0.05, 1.625), (0.025, 0.1, 3.25), (0.05, 0.1, 3.0), (0.1, 0.1, 3.0)],
+    [(0.025, 0.05, 1.625), (0.025, 0.1, 3.25), (0.05, 0.1, 3.25), (0.1, 0.1, 3.0)],
 )
 def test_offset_retrace_pays_for_new_edge(device, dx, depth, expected):
     bed = Bed(device, dx=dx, dt=1 / 256)
@@ -410,7 +410,12 @@ def test_partial_cell_refill_and_reset(device):
     np.testing.assert_allclose(bed.check_mass()[:, 1], 13.6, atol=0.001)
     bed.step(0, 1)
     bed.step(0.05, 1)
+    detail = bed.tool._bed.detail
+    previous = detail.numpy()[1].copy()
+    assert np.any(previous)
     bed.tool.reset(np.array([True, False]))
+    assert not np.any(detail.numpy()[0])
+    np.testing.assert_array_equal(detail.numpy()[1], previous)
     bed.h[0].zero_()
     bed.step(0.05, -0.2)
     h = bed.h.numpy().copy()

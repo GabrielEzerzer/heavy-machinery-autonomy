@@ -13,6 +13,7 @@ from hma.world import flight
 from hma.world.balance import PAYLOAD_CENTRE
 from hma.world.column import SAMPLES as _SAMPLES
 from hma.world.column import SIDE as _SIDE
+from hma.world.column import parts
 from hma.world.column import surface as _surface
 from hma.world.faults import MachineFault
 from hma.world.lanes import put
@@ -118,6 +119,7 @@ class _Bed:
     uneven: wp.array(dtype=float)
     kg_per_m: wp.float64
     dx: float
+    strip_width: float
 
 
 @wp.struct
@@ -167,6 +169,11 @@ def _moment(a: wp.vec3, b: wp.vec3) -> wp.vec3:
 
 
 @wp.func
+def _average(detail: wp.vec4):
+    return 0.25 * (detail[0] + detail[1] + detail[2] + detail[3])
+
+
+@wp.func
 def _resistance(
     bed: _Bed,
     soil: _Soil,
@@ -193,8 +200,10 @@ def _resistance(
     direction = normal * wp.sign(across)
     drag_axis = -normal * wp.clamp(across / 0.01, -1.0, 1.0)
     ahead = point + (_TOOTH * (float(reading % 2 + 1) - 0.5) / 2.0) * direction
-    x = int(wp.floor((ahead[0] / dx + 0.5 * float(n)) * float(_SIDE)))
-    y = int(wp.floor((ahead[1] / dx + 0.5 * float(n)) * float(_SIDE)))
+    u = (ahead[0] / dx + 0.5 * float(n)) * float(_SIDE)
+    v = (ahead[1] / dx + 0.5 * float(n)) * float(_SIDE)
+    x = int(wp.floor(u))
+    y = int(wp.floor(v))
     if x < 0 or x >= n * _SIDE or y < 0 or y >= n * _SIDE:
         return wp.spatial_vector()
     i, j = x // _SIDE, y // _SIDE
@@ -207,6 +216,10 @@ def _resistance(
         return wp.spatial_vector()
     index = (x % _SIDE) * _SIDE + y % _SIDE
     surface = _surface(bed.subcells[w, i, j, index], bed.subcells[w, i, j, _SAMPLES], top)
+    if bed.samples > _SAMPLES:
+        detail = bed.detail[w, i, j, index]
+        q = (int(wp.floor(u * 2.0)) % 2) * 2 + int(wp.floor(v * 2.0)) % 2
+        surface = _surface(detail[q], _average(detail), surface)
     floor = wp.max(-2.0, point[2])
     depth = wp.max(0.0, surface - floor)
     strain = shortening / (top + 2.0)
@@ -282,7 +295,7 @@ def _cell(
         prior = local
         if count > 1:
             detail = bed.detail[w, i, j, k]
-            prior = 0.25 * (detail[0] + detail[1] + detail[2] + detail[3])
+            prior = _average(detail)
         removed = wp.float64(0.0)
         for q in range(count):
             sample = _sample(point, dx, k)
@@ -326,7 +339,9 @@ def _cell(
         if commit and removed > wp.float64(0.0):
             if count > 1:
                 bed.detail[w, i, j, k] = detail
-            bed.subcells[w, i, j, k] = wp.max(-2.0, float(wp.float64(local) - removed))
+                bed.subcells[w, i, j, k] = wp.max(-2.0, float(wp.float64(local) - removed))
+            else:
+                bed.subcells[w, i, j, k] = detail[0]
     if commit:
         bed.subcells[w, i, j, _SAMPLES] = top
     if depth == wp.float64(0.0):
@@ -390,7 +405,7 @@ def _sweep(
                     result.spill += cell.spill * cell.share
                     result.extra += cell.extra * cell.share
         _wait()
-    result.coverage = wp.max(1.0 / float(bed.samples), 1.0 - (last - reach))
+    result.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (last - reach))
     return result
 
 
@@ -607,7 +622,7 @@ def _cut(
             if due > forecast:
                 offset = float(rise[1] / rise[0])
                 pending = wp.length(edge - wp.transform_point(start, _TIP))
-                if path.moving and pending < dx - _TIE:
+                if path.moving and pending < bed.strip_width - _TIE:
                     uniform = cost * area * float(bed.samples) / (float(actual.samples) * dx * dx)
                     charge = wp.min(due, wp.max(forecast, uniform))
                     if due - charge < 1e-5 * due:
@@ -629,7 +644,7 @@ def _cut(
                 bed_change[w] -= removed.cut
         if first and path.moving and (charge > 0.0 or (path.local and not path.aligned)):
             advance[w].direction = path.direction
-            limit = charge * dx / step
+            limit = charge * bed.strip_width / step
             if path.local and not path.aligned:
                 limit = wp.max(credit, limit)
             advance[w].work = wp.clamp(credit + charge, 0.0, limit)
@@ -858,7 +873,9 @@ class Cutting:
         self._bed = _Bed()
         self._bed.subcells = self._subcells
         self._bed.samples = _SAMPLES
-        if dx > 0.025:
+        self._bed.strip_width = dx
+        if parts(dx) > 1:
+            self._bed.strip_width = 0.5 * dx
             self._bed.samples *= 4
             self._bed.detail = wp.zeros((count, n, n, _SAMPLES), dtype=wp.vec4, device=self.device)
         self._bed.uneven = self.uneven
@@ -886,7 +903,15 @@ class Cutting:
 
     def aim(self, pose, velocity):
         """Follow the lip. For a site that is not busy this is all a step does."""
-        args = [pose, velocity, self._previous, self._advance, self.dx, self.dt, self.busy]
+        args = [
+            pose,
+            velocity,
+            self._previous,
+            self._advance,
+            self._bed.strip_width,
+            self.dt,
+            self.busy,
+        ]
         wp.launch(_aim, self.count, [*args, self._paths], device=self.device)
 
     def cut(self, height, compaction, pose, velocity, wrench):
