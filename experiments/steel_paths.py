@@ -3,6 +3,7 @@ stored fine reference.
 
     python experiments/steel_paths.py OUT CELL_MM:HZ[,CELL_MM:HZ...]
         [--jobs N] [--device D] [--reference DIR] [--material M]
+        [--only PATH-PLACE[,..]]
 
 Each case is pickled with its revision. With --reference the cases are compared as
 hma.world.paths compares them.
@@ -28,6 +29,7 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--material", default="sand")
+    parser.add_argument("--only", help="paths and places to follow, such as loosen-turned")
     args = parser.parse_args()
     args.out.mkdir(parents=True)
     settings = [s.split(":") for s in args.settings.split(",")]
@@ -35,6 +37,7 @@ def main():
     cases = [
         (source, place, args.material, setting, args.device)
         for setting, source, place in product(settings, paths.PATHS, paths.PLACES)
+        if not args.only or f"{source}-{place}" in args.only.split(",")
     ]
     identity = provenance(args.device)
     command = {key: str(value) for key, value in vars(args).items()}
