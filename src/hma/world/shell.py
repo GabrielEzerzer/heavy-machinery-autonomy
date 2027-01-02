@@ -520,8 +520,8 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
                 low = wp.min(low, ground)
                 contact = ground - floor
                 share = _cover(row, x, 1.0) * _cover(col, y, 1.0)
-                local += share * wp.vec2(contact, wp.max(0.0, contact - _YIELD_DEPTH))
                 if contact > 0.0:
+                    local += share * wp.vec2(contact, wp.max(0.0, contact - _YIELD_DEPTH))
                     under += weight * wp.vec3(contact, wp.max(0.0, contact - _YIELD_DEPTH), 1.0)
     under = under / (width * width)
     if under[1] <= 0.0 or wp.max(under[0], local[0]) <= _YIELD_DEPTH:
