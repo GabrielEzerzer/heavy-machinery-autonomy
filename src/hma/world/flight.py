@@ -146,39 +146,6 @@ def contact(
 
 
 @wp.func
-def fly(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, w: int, k: int):
-    mass = state.particles[w, k, 3]
-    if mass == F(0.0):
-        return
-    p = wp.vec3d(state.particles[w, k, 0], state.particles[w, k, 1], state.particles[w, k, 2])
-    v = state.velocity[w, k]
-    if not wp.isfinite(p) or not wp.isfinite(v) or not wp.isfinite(mass) or mass < F(0.0):
-        wp.atomic_max(state.error, w, 1)
-        return
-    t, result = contact(height, w, p, v, dx, dt, True)
-    if result > 0:
-        wp.atomic_max(state.error, w, result)
-        return
-    gravity = wp.vec3d(F(0.0), F(0.0), -_G)
-    p += t * (v + (F(0.5) * t) * gravity)
-    state.velocity[w, k] = v + t * gravity
-    for axis in range(3):
-        state.particles[w, k, axis] = p[axis]
-    if result < 0:
-        index = wp.atomic_add(state.count, w, 1)
-        state.hits[w, index] = k
-
-
-@wp.kernel
-def advance(state: Flight, height: wp.array3d(dtype=float), dx: F, dt: F, lanes: int):
-    w, lane = wp.tid()
-    if state.live[w] == 0:
-        return
-    for k in range(lane, state.particles.shape[1], lanes):
-        fly(state, height, dx, dt, w, k)
-
-
-@wp.func
 def _pushed(launch: Launch, lane: int, point: wp.vec3d, velocity: wp.vec3d, cost: F):
     if lane > 1 or wp.dot(launch.speed, velocity) <= F(0.0):
         return False
@@ -364,52 +331,6 @@ def resolve(
     state.launch[w].spill_end = 0
     if state.live[w] == 0:
         state.airborne[w] = F(0.0)
-
-
-@wp.func
-def settle(
-    state: Flight,
-    height: wp.array3d(dtype=float),
-    dx: F,
-    kg_per_m: F,
-    compaction: wp.array3d(dtype=float),
-    bed_change: wp.array(dtype=wp.float64),
-    w: int,
-):
-    """Land what reached the ground in this step, in slot order."""
-    count = state.count[w]
-    state.count[w] = 0
-    if state.error[w] != 0:
-        return
-    for i in range(1, count):
-        k = state.hits[w, i]
-        j = i
-        while j > 0:
-            previous = state.hits[w, j - 1]
-            if previous < k:
-                break
-            state.hits[w, j] = previous
-            j -= 1
-        state.hits[w, j] = k
-    for i in range(count):
-        _deposit(state, w, state.hits[w, i], height, compaction, dx, kg_per_m, bed_change)
-        if state.error[w] != 0:
-            return
-    state.launch[w].spill_end = 0
-    if state.live[w] == 0:
-        state.airborne[w] = F(0.0)
-
-
-@wp.kernel
-def land(
-    state: Flight,
-    height: wp.array3d(dtype=float),
-    dx: F,
-    kg_per_m: F,
-    compaction: wp.array3d(dtype=float),
-    bed_change: wp.array(dtype=wp.float64),
-):
-    settle(state, height, dx, kg_per_m, compaction, bed_change, wp.tid())
 
 
 @wp.kernel

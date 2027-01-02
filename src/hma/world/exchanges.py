@@ -145,11 +145,28 @@ def _flight(trace, duration, dt):
     )
 
 
+def _cone(x, y, n, dx):
+    """Shares of a clump on flat soil, falling off linearly to 300 mm from where it lands."""
+    axis = (np.arange(n) - (n - 1) / 2) * dx
+    share = np.maximum(0, 0.3 - np.hypot(axis[:, None] - x, axis - y))
+    return share / share.sum()
+
+
 def _drop(dx, dt):
-    """Follow an oblique drop to its fractional contact time, then measure the deposit."""
-    air = flight.allocate(1, dt, "cpu")
+    """Drop a packet past a resting bucket in the solver that digs.
+
+    The soil takes the packet in the step it lands. Its last velocity gives the time it fell in
+    that step, and so where it was. The shape of the deposit tells independently where it landed.
+    """
+    tool = Cutting(1, dx, dt, "cpu")
+    air = tool._flight
     n = round(4 / dx)
     height = wp.zeros((1, n, n), dtype=float)
+    compaction = wp.zeros_like(height)
+    pose = wp.zeros((1, 2), dtype=wp.transform)
+    pose.numpy()[0, 1] = [0, 0, 3 + BUCKET_LENGTH, 0, 1, 0, 0]
+    twist = wp.zeros((1, 2), dtype=wp.spatial_vector)
+    wrench = wp.zeros_like(twist)
     scale = SAND.density * dx**2
     packet = air.particles.numpy()[0, 0]
     velocity = air.velocity.numpy()[0, 0]
@@ -159,27 +176,29 @@ def _drop(dx, dt):
     air.airborne.fill_(packet[3])
     duration = (velocity[2] + np.sqrt(velocity[2] ** 2 + 2 * _G * packet[2])) / _G
     trace = np.empty((int(np.ceil(duration / dt)) + 1, 7))
-    args = [air, height, wp.float64(dx)]
     for i, row in enumerate(trace):
         if i:
-            wp.launch(flight.advance, (1, 1), [*args, wp.float64(dt), 1])
+            tool.apply(height, compaction, pose, twist, wrench)
         row[:3], row[3:6], row[6] = packet[:3], velocity, packet[3]
-        if air.error.numpy()[0] or air.count.numpy()[0] != int(i == len(trace) - 1):
+        if air.live.numpy()[0] != int(i < len(trace) - 1):
             raise RuntimeError(f"Unexpected flight termination at step {i}")
-    incoming = packet[3] * (0.5 * (velocity @ velocity) + _G * packet[2])
-    absorbed = packet[3] * velocity
-    wp.launch(flight.land, 1, [*args, wp.float64(scale), wp.zeros_like(height), None])
-    if air.error.numpy()[0] or air.live.numpy()[0] or air.airborne.numpy()[0] or packet[3]:
+    if air.airborne.numpy()[0] or packet.any() or wrench.numpy().any():
         raise RuntimeError("Incomplete impact")
-    h = height.numpy().astype(float)
+    before, last = trace[-2:]
+    fallen = (before[5] - last[5]) / _G
+    last[:3] = before[:3] + fallen * before[3:6] + 0.5 * fallen**2 * _GRAVITY
+    last[6] = before[6]
+    incoming = last[6] * (0.5 * (velocity @ velocity) + _G * last[2])
+    h = height.numpy()[0].astype(float)
     gain = 0.5 * _G * scale * (h * h).sum()
     impact = dict(
         kg=scale * h.sum(),
         incoming_J=incoming,
         bed_J=gain,
         excess_J=gain - incoming,
-        bed_Ns=absorbed.tolist(),
-        error_kg=abs(scale * h.sum() - trace[-1, 6]),
+        bed_Ns=(last[6] * velocity).tolist(),
+        error_kg=abs(scale * h.sum() - last[6]),
+        error_m=abs(h - last[6] / scale * _cone(*last[:2], n, dx)).max(),
     )
     healthy = _flight(trace, duration, dt)
     trace[len(trace) // 2, 3] += 0.5
