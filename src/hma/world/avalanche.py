@@ -111,6 +111,13 @@ def _reset(s: _Slope, mask: wp.array(dtype=wp.bool)):
         s.dirty_ceiling[w] = 1
 
 
+@wp.kernel
+def _rest(s: _Slope):
+    w = wp.tid()
+    if s.clock[w] == 0:
+        s.dirty_ceiling[w] = 0
+
+
 @wp.func
 def _pair(levels: wp.vec2, h: float, other: float, rise: float):
     level = wp.max(h, other)
@@ -749,6 +756,7 @@ class Avalanche:
             self._launch(_commit, count, *inputs[2:])
 
     def _look(self):
+        self._launch(_rest, self.clock.shape)
         for kernel in (_survey, _find, _list):
             self._launch(kernel, self._slope.height.shape, self.cells)
 
@@ -760,12 +768,10 @@ class Avalanche:
 
     def reset(self, mask=None):
         if mask is None:
-            self._dirty_ceiling.fill_(int(self.cells is None))
+            self._dirty_ceiling.fill_(1)
             self.clock.zero_()
             return
         if not isinstance(mask, np.ndarray) or mask.shape != self.clock.shape or mask.dtype != bool:
             raise ValueError("Expected one boolean per world")
         selected = wp.array(mask, dtype=wp.bool, device=self.device)
         self._launch(_reset, self.clock.shape, selected)
-        if self.cells is not None:
-            self._dirty_ceiling.zero_()
