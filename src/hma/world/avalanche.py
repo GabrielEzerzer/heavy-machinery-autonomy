@@ -29,7 +29,6 @@ _CLEAR = 1.0e-4
 _BLOCK = 16
 _LANES = 256
 _SLIDERS = 4096
-_ACTIVE = 4096
 _WHOLE = SAMPLES
 _Strip = wp.types.vector(length=_BLOCK + 2, dtype=float)
 
@@ -595,7 +594,7 @@ def _find(s: _Slope, f: _Fine):
 
 @wp.kernel
 def _list(s: _Slope, f: _Fine):
-    """List the steep columns and those around them. What finds no room waits for the next pass."""
+    """List the steep columns and those around them, once each."""
     w, i, j = wp.tid()
     if s.clock[w] != 0:
         return
@@ -606,16 +605,15 @@ def _list(s: _Slope, f: _Fine):
             near |= f.steep[w, x, y]
     if near != 0:
         slot = wp.atomic_add(f.count, 0, 1)
-        if slot < f.columns.shape[0]:
-            f.columns[slot] = wp.vec3i(w, i, j)
-            f.listed[w, i, j] = slot
+        f.columns[slot] = wp.vec3i(w, i, j)
+        f.listed[w, i, j] = slot
 
 
 @wp.kernel
 def _compare(s: _Slope, f: _Fine, lanes: int):
     """Work out what every listed contact cell gains and loses, in whole units of its column."""
     n = s.height.shape[1]
-    for slot in range(wp.tid(), wp.min(f.count[0], f.columns.shape[0]), lanes):
+    for slot in range(wp.tid(), f.count[0], lanes):
         at = f.columns[slot]
         w, i, j = at[0], at[1], at[2]
         for k in range(SAMPLES):
@@ -644,7 +642,7 @@ def _compare(s: _Slope, f: _Fine, lanes: int):
 @wp.kernel
 def _move(s: _Slope, f: _Fine, lanes: int, bed_change: wp.array(dtype=wp.float64)):
     """Move the compared soil. Soil that leaves loosens as it does between whole columns."""
-    for slot in range(wp.tid(), wp.min(f.count[0], f.columns.shape[0]), lanes):
+    for slot in range(wp.tid(), f.count[0], lanes):
         at = f.columns[slot]
         w, i, j = at[0], at[1], at[2]
         net, loss, moved = wp.int32(0), wp.int32(0), wp.int32(0)
@@ -731,7 +729,7 @@ class Avalanche:
         f.relief = wp.zeros(shape, dtype=float, device=device)
         f.steep = wp.zeros(shape, dtype=int, device=device)
         f.listed = wp.empty(shape, dtype=int, device=device)
-        room = count * min(n * n, _ACTIVE)
+        room = count * n * n
         f.columns = wp.empty(room, dtype=wp.vec3i, device=device)
         f.count = wp.zeros(1, dtype=int, device=device)
         f.net = wp.empty((room, SAMPLES), dtype=int, device=device)
