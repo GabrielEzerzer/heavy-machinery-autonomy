@@ -129,6 +129,16 @@ def _cells(height, bed):
     return parts.swapaxes(1, 2).reshape(SIDE * n, SIDE * n), bed.dx / SIDE
 
 
+def _energy(height, compaction, shell):
+    """Gravitational energy of the contact cells and compaction, and what the steel has stored."""
+    cells, width = _cells(height, shell.bed)
+    side = len(cells) // len(compaction)
+    packed = compaction.repeat(side, axis=0).repeat(side, axis=1).astype(float)
+    weight = SAND.density * width**2 * 9.81 / 2
+    raised = ((cells.astype(float) + 2 + packed) * (cells.astype(float) - 2)).sum() * weight
+    return np.array([raised, shell.stored.numpy().sum(dtype=float)])
+
+
 def sweep(model, dx, *, trench=True, offset=(0, 0), yaw=0, hz=256):
     """Repeat the same 250 mm push, then reverse through the start to the opposite wall.
 
@@ -155,7 +165,8 @@ def sweep(model, dx, *, trench=True, offset=(0, 0), yaw=0, hz=256):
     for name, start, end in (("push", 0, 0.25), ("repeat", 0, 0.25), ("reverse", 0.25, -0.25)):
         direction = np.sign(end - start) * side
         velocity.numpy()[0, 1, 3:5] = direction
-        initial = before = h.astype(float)
+        initial = h.astype(float)
+        before = _energy(height, bed[1].numpy()[0], shell)
         peak = np.zeros(2)
         step_at_peak = np.zeros(2, dtype=int)
         area = np.zeros(2)
@@ -167,13 +178,14 @@ def sweep(model, dx, *, trench=True, offset=(0, 0), yaw=0, hz=256):
             force = wrench.numpy()[0, 1, 3:].astype(float)
             paid = -force[:2] @ direction * dt
             after = h.astype(float)
-            lifted = ((after - before) * (after + before)).sum() * (kg * 9.81 / 2)
+            energy = _energy(height, bed[1].numpy()[0], shell)
+            lifted, stored = energy - before
             work += paid
             rise += lifted
-            unpaid = max(unpaid, max(0, lifted) - paid)
+            unpaid = max(unpaid, max(0, lifted + stored) - paid)
             mass_error = max(mass_error, abs((after - initial).sum()) * kg)
             peak_force = max(peak_force, np.linalg.norm(force))
-            before = after
+            before = energy
             cells, width = _cells(height, shell.bed)
             stop = z.searchsorted(cells.max())
             sample = xy[:stop] + p[:2] + dt * direction

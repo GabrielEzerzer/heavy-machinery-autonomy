@@ -39,7 +39,7 @@ def _buried(w):
     x, y, z = w.particles[:, :3].T
     h, dx = _ground(w)
     i, j = np.floor((np.array([x, y]) + 10) / dx).astype(int).clip(0, len(h) - 1)
-    return (z < h[i, j] - w._dx).any()
+    return (z < h[i, j] - dx).any()
 
 
 def _overlap(w, name):
@@ -440,20 +440,28 @@ def _near(points, targets):
     return local
 
 
-def _landing(w, frame, high, cells, highest, impacts, exchange, failures):
+def _lay(w, ground, cells, heights):
+    """Give changed columns their heights, or those of their contact cells."""
+    n = len(w.height)
+    side = len(ground) // n
+    row, col = np.divmod(cells, n)
+    ground.reshape(n, side, n, side)[row, :, col] = heights.reshape(-1, side, side)
+
+
+def _landing(w, frame, ground, cells, heights, impacts, exchange, failures):
     """Check vanished slots against the ground before and after the recorded interval."""
     start, end, landed = impacts
     if not len(end):
         return None
-    dx = w._dx
+    dx = w._dx * len(w.height) / len(ground)
     lo = np.minimum(start, end)[:, :2]
     hi = np.maximum(start, end)[:, :2]
-    first = np.floor((lo + 10) / dx).astype(int).clip(0, len(high) - 1)
-    last = np.floor((hi + 10) / dx).astype(int).clip(0, len(high) - 1)
+    first = np.floor((lo + 10) / dx).astype(int).clip(0, len(ground) - 1)
+    last = np.floor((hi + 10) / dx).astype(int).clip(0, len(ground) - 1)
     areas = [(slice(x, u + 1), slice(y, v + 1)) for (x, y), (u, v) in zip(first, last, strict=True)]
-    top = np.array([high[area].max() for area in areas])
-    high.ravel()[cells] = highest
-    top = np.maximum(top, [high[area].max() for area in areas])
+    top = np.array([ground[area].max() for area in areas])
+    _lay(w, ground, cells, heights)
+    top = np.maximum(top, [ground[area].max() for area in areas])
     if np.any(np.minimum(start[:, 2], end[:, 2]) > top + dx):
         failures.append(f"Packet disappeared above ground at frame {frame}")
     ids, net, gross = exchange
@@ -571,8 +579,8 @@ def _terrain_events(w, failures):
     n = len(w.height)
     height = w.height.copy()
     compaction = w.compaction.copy()
-    high = w.height.copy()
-    highest = w._values[:, 0] if w._parts is None else w._parts.max(axis=1)
+    ground = _ground(w)[0].copy()
+    heights = w._values[:, 0] if w._parts is None else w._parts
     d = mj.MjData(w.model)
     reach = {0.1: 1, 0.05: 2, 0.025: 8}[dx]
     radius = np.sqrt(2) * reach * dx
@@ -594,7 +602,7 @@ def _terrain_events(w, failures):
         exchange = _exchange(w, frame, cells, change * dx**2 * w.soil.density)
         impacts = _impacts(w, frame)
         before = len(failures)
-        landing = _landing(w, frame, high, cells, highest[a:b], impacts, exchange, failures)
+        landing = _landing(w, frame, ground, cells, heights[a:b], impacts, exchange, failures)
         if len(failures) > before:
             return
         if len(cells):
@@ -634,7 +642,7 @@ def _terrain_events(w, failures):
                 failures.append(f"Unbalanced slope transfer at frame {frame}")
                 return
             height[x, y], compaction[x, y] = values.T
-            high[x, y] = highest[a:b]
+            _lay(w, ground, cells, heights[a:b])
         cut, _, spill, dump = row[-12:-8] - w._frames[frame - 1, -12:-8]
         start, end = w._packet_offsets[frame : frame + 2]
         prior_air, air = air, w._packets[start:end, 3].sum()

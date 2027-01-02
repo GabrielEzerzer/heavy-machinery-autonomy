@@ -765,8 +765,8 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
     )
     errors = []
     exchange = checks._exchange(w, 1, cells, values[:, 0] * dx**2 * _SAND.density)
-    high, highest = w.height.copy(), values[:, 0]
-    checks._landing(w, 1, high, cells, highest, checks._impacts(w, 1), exchange, errors)
+    ground, heights = w.height.copy(), values[:, 0]
+    checks._landing(w, 1, ground, cells, heights, checks._impacts(w, 1), exchange, errors)
     assert errors == ([] if valid else ["Landing away from deposit at frame 1"])
     if valid and pickup:
         tip = np.array([0.025, 0.025 + dx * cut_offset, 0])

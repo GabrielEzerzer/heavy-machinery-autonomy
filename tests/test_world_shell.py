@@ -210,32 +210,6 @@ def test_bank_slides_past_the_bucket_but_not_through_it(grid):
     np.testing.assert_allclose(means, h[0], atol=1e-6)
 
 
-def test_lifting_compacted_soil_costs_work_and_downhill_flow_cannot_drive_tool(grid):
-    _, dx = grid
-    costs = []
-    for soil in (SAND, replace(SAND, density=2 * SAND.density)):
-        bed = Bed(grid, 2, soil=soil)
-        h, c = bed.h.numpy(), bed.c.numpy()
-        edge = h.shape[2] // 2 + round(0.6 / dx)
-        h[0, :, edge:] = 0.5
-        h[1, :, edge:] = -0.5
-        c.fill(0.125)
-        initial = h.astype(float)
-        mass = initial + 2 + c
-        bed.v.numpy()[:, 1, 4] = 0.5
-        bed.apply()
-        after = h.astype(float) + 2 + c
-        kg = SAND.density * dx**2
-        np.testing.assert_allclose((after - mass).sum(axis=(1, 2)) * kg, 0, atol=1e-4)
-        assert 0 < c.min() < 0.125
-        energy = after * (h.astype(float) - 2.0) - mass * (initial - 2.0)
-        rise = energy.sum(axis=(1, 2)) * kg * 9.81 / 2
-        assert rise[0] > 0 > rise[1]
-        costs.append(-bed.f.numpy()[:, 1, 4] * bed.shell.dt * 0.5)
-        assert (costs[-1] > 0).all()
-    np.testing.assert_allclose(costs[1] - costs[0], rise.clip(min=0), atol=1e-4)
-
-
 def _lifted(bed, cells, packed):
     """Energy the soil gained since it had these contact cells and this compaction."""
     change = 0.0
@@ -243,6 +217,32 @@ def _lifted(bed, cells, packed):
         c = np.broadcast_to(c[:, :, None, :, None], (*c.shape[:2], 4, c.shape[2], 4))
         change += sign * (h + 2 + c.reshape(h.shape)) * (h - 2)
     return change.sum(axis=(1, 2)) * SAND.density * (bed.shell.bed.dx / 4) ** 2 * 9.81 / 2
+
+
+def test_lifting_compacted_soil_costs_work_and_downhill_flow_cannot_drive_tool(grid):
+    _, dx = grid
+    costs = []
+    for soil in (SAND, replace(SAND, density=2 * SAND.density)):
+        bed = Bed(grid, 2, soil=soil)
+        bed.shell.bed.slides = 0
+        h, c = bed.h.numpy(), bed.c.numpy()
+        edge = h.shape[2] // 2 + round(0.6 / dx)
+        h[0, :, edge:] = 0.5
+        h[1, :, edge:] = -0.5
+        c.fill(0.125)
+        before, packed = bed.contact_cells(), c.astype(float)
+        mass = h.astype(float) + 2 + c
+        bed.v.numpy()[:, 1, 4] = 0.5
+        bed.apply()
+        after = h.astype(float) + 2 + c
+        kg = SAND.density * dx**2
+        np.testing.assert_allclose((after - mass).sum(axis=(1, 2)) * kg, 0, atol=1e-4)
+        assert 0 < c.min() < 0.125
+        rise = _lifted(bed, before, packed)
+        assert rise[0] > 0 > rise[1]
+        costs.append(-bed.f.numpy()[:, 1, 4] * bed.shell.dt * 0.5)
+        assert (costs[-1] > 0).all()
+    np.testing.assert_allclose(costs[1] - costs[0], rise.clip(min=0), atol=1e-4)
 
 
 def test_slow_push_pays_to_raise_soil_onto_a_tall_contact_cell(grid):

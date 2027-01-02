@@ -674,7 +674,10 @@ def _commit(
     lane: int,
     lanes: int,
 ):
-    """Move the exchanged soil in a box of columns and return the work it takes to raise it."""
+    """Move the exchanged soil in a box of columns and return the work it takes to raise it.
+
+    A column has one compaction, so its contact cells add only their own squared heights.
+    """
     pushed = wp.float64(0.0)
     parts = bed.parts
     share = 1.0 / float(parts * parts)
@@ -701,6 +704,8 @@ def _commit(
         dm = share * float(gain - loss) / _UNITS
         dh = dm + released
         rise += 0.5 * (dm * (2.0 * h + dm) + released * (_DEPTH + h + dm) + dh * c)
+        if parts > 1:
+            rise -= 0.5 * dh * dh
         bed.height[w, i, j] = wp.max(-_DEPTH, h + dh)
         bed.compaction[w, i, j] = c - released
         pushed += wp.float64(bed.height[w, i, j]) - wp.float64(h)
@@ -711,10 +716,11 @@ def _commit(
             v = (box[1] + k % side) * parts - start[1] + part % parts
             if parts > 1:
                 local = _surface(bed.subcells[w, i, j, part], bed.subcells[w, i, j, _SAMPLES], h)
-                local += float(bed.gain[w, u, v] - bed.out[w, u, v]) / _UNITS
+                change = float(bed.gain[w, u, v] - bed.out[w, u, v]) / _UNITS
                 if loss > 0:
-                    local += released * (float(bed.out[w, u, v]) / (share * float(loss)))
-                local = wp.max(-_DEPTH, local)
+                    change += released * (float(bed.out[w, u, v]) / (share * float(loss)))
+                rise += 0.5 * share * change * (2.0 * (local - h) + change)
+                local = wp.max(-_DEPTH, local + change)
                 bed.subcells[w, i, j, part] = local
                 peak = wp.max(peak, local)
             bed.gain[w, u, v] = 0
