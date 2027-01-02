@@ -32,6 +32,31 @@ __syncthreads();
 def _wait(): ...
 
 
+def native(name, kinds, code, reads=()):
+    """A kernel of one warp a world whose threads run this native code with w and lane.
+
+    kinds gives the type of every argument and reads names the ones the code does not change.
+    """
+    arguments = ", ".join(kinds)
+    source = f"def {name}_code(w, lane, {arguments}): ..."
+    scope = {"wp": wp}
+    exec(source, scope)
+    body = scope[f"{name}_code"]
+    body.__annotations__ = {"w": int, "lane": int, **kinds}
+    module = wp.Module(name, None)
+    code = f"#if defined(__CUDA_ARCH__)\n{code}\n#endif\n"
+    source = "@wp.func_native('')\n" + source
+    run = wp.Function(body, body.__name__, "", module=module, native_snippet=code, source=source)
+    run.reads = frozenset(reads)
+    source = f"def {name}({arguments}):\n    w, lane = wp.tid()\n"
+    source += f"    {name}_code(w, lane, {arguments})"
+    scope[f"{name}_code"] = run
+    exec(source, scope)
+    scope[name].__annotations__ = dict(kinds)
+    options = {"enable_backward": False}
+    return wp.Kernel(scope[name], key=name, module=module, source=source, options=options)
+
+
 def _tree(owner):
     """The syntax tree of a kernel or function, parsed once."""
     source = owner.adj.source
