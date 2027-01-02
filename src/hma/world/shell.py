@@ -1169,31 +1169,6 @@ def _shift(
         for k in range(lane, _LANES, lanes):
             put(parts, k, _commit(bed, start, whole, touched, bed_change, w, k, _LANES))
         _wait()
-    if bed.parts > 1 and bed.count[w] > 0:
-        rows, cols = int(wp.ceil(0.4 / bed.cell)), int(wp.ceil(2.0 * _WIDTH / bed.cell))
-        for k in range(lane, (rows + 1) * (cols + 1), lanes):
-            t = float(k // (cols + 1)) / float(rows)
-            y = _WIDTH * (float(k % (cols + 1)) / float(cols) - 0.5)
-            point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
-            _hold(bed, start, w, wp.transform_point(pose[w, 1], point))
-        zone = _nearby(bed, pose[w, 1])
-        if lane == 0:
-            bed.zone[w] = zone
-        _wait()
-        row, col = zone[0] * bed.parts, zone[1] * bed.parts
-        rows, cols = zone[2] * bed.parts - row, zone[3] * bed.parts - col
-        for _ in range(bed.slides):
-            for k in range(lane, rows * cols, lanes):
-                i, j = row + k // cols, col + k % cols
-                bed.soil[w, i - start[0], j - start[1]] = _ground(bed, w, i, j)
-            _wait()
-            for k in range(lane, rows * cols, lanes):
-                _slide(bed, zone, start, w, row + k // cols, col + k % cols)
-            _wait()
-            _commit(bed, start, zone, zone, bed_change, w, lane, lanes)
-            _wait()
-        for k in range(lane, rows * cols, lanes):
-            bed.steel[w, row + k // cols - start[0], col + k % cols - start[1]] = wp.inf
     if lane != 0:
         return
     total, resistance = wp.spatial_vector(), wp.spatial_vector()
@@ -1208,6 +1183,41 @@ def _shift(
         if rise > 0.0 and volume > 0.0:
             total -= (rise / volume) * resistance
     wrench[w, 1] += total
+
+
+@wp.kernel
+def _settle(
+    bed: _Bed, pose: wp.array2d(dtype=wp.transform), bed_change: wp.array(dtype=wp.float64)
+):
+    """Let soil in the contact cells around the bucket slide to repose where no steel holds it."""
+    w, lane = wp.tid()
+    if bed.near[w] == 0 or bed.count[w] == 0:
+        return
+    lanes, start = wp.block_dim(), _window(bed, pose[w, 1])
+    rows, cols = int(wp.ceil(0.4 / bed.cell)), int(wp.ceil(2.0 * _WIDTH / bed.cell))
+    for k in range(lane, (rows + 1) * (cols + 1), lanes):
+        t = float(k // (cols + 1)) / float(rows)
+        y = _WIDTH * (float(k % (cols + 1)) / float(cols) - 0.5)
+        point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
+        _hold(bed, start, w, wp.transform_point(pose[w, 1], point))
+    zone = _nearby(bed, pose[w, 1])
+    if lane == 0:
+        bed.zone[w] = zone
+    _wait()
+    row, col = zone[0] * bed.parts, zone[1] * bed.parts
+    rows, cols = zone[2] * bed.parts - row, zone[3] * bed.parts - col
+    for _ in range(bed.slides):
+        for k in range(lane, rows * cols, lanes):
+            i, j = row + k // cols, col + k % cols
+            bed.soil[w, i - start[0], j - start[1]] = _ground(bed, w, i, j)
+        _wait()
+        for k in range(lane, rows * cols, lanes):
+            _slide(bed, zone, start, w, row + k // cols, col + k % cols)
+        _wait()
+        _commit(bed, start, zone, zone, bed_change, w, lane, lanes)
+        _wait()
+    for k in range(lane, rows * cols, lanes):
+        bed.steel[w, row + k // cols - start[0], col + k % cols - start[1]] = wp.inf
 
 
 @wp.kernel
@@ -1337,6 +1347,8 @@ class Shell:
         wp.launch_tiled(_feel, inputs=[bed, warps], **warp)
         wp.launch_tiled(_dent, inputs=[bed, warps], **warp)
         wp.launch_tiled(_shift, inputs=[bed, pose, velocity, self.change, wrench], **site)
+        if bed.parts > 1:
+            wp.launch_tiled(_settle, inputs=[bed, pose, self.change], **site)
 
     def reset(self, mask=None):
         bed = self.bed
