@@ -359,12 +359,10 @@ def _cover(cell: int, centre: float, width: float):
 
 
 @wp.func
-def _place(bed: _Bed, m: _Motion, r: wp.vec3, speed: wp.vec3):
-    """The row, column and height a panel meets the soil at, at most one cell ahead of it."""
+def _place(bed: _Bed, m: _Motion, r: wp.vec3):
+    """The row, column and height a panel meets the soil at, where the lip has already cut."""
     half = 0.5 * float(_cells(bed) - 1)
-    motion = bed.dt * wp.vec3(speed[0], speed[1], 0.0)
-    motion = motion * (bed.cell / wp.max(bed.cell, wp.length(motion)))
-    p = wp.transform_get_translation(m.bucket) + r + motion
+    p = wp.transform_get_translation(m.bucket) + r
     return wp.vec3(p[0] / bed.cell + half, p[1] / bed.cell + half, p[2])
 
 
@@ -385,7 +383,7 @@ def _touches(bed: _Bed, m: _Motion, w: int, k: int):
     if under >= m.upper:
         return False
     r = m.turn @ bed.points[k]
-    at = _place(bed, m, r, wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r))
+    at = _place(bed, m, r)
     n = _cells(bed)
     left = int(wp.floor(at[0] - 0.5 * (m.width - 1.0)))
     back = int(wp.floor(at[1] - 0.5 * (m.width - 1.0)))
@@ -414,7 +412,7 @@ def _bites(bed: _Bed, m: _Motion, w: int, k: int):
     for i in range(9):
         probe = bed.probes[k, i]
         r = m.turn @ wp.vec3(probe[0], probe[1], probe[2])
-        at = _place(bed, m, r, wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r))
+        at = _place(bed, m, r)
         low = wp.min(low, at)
         high = wp.max(high, wp.vec2(at[0], at[1]))
     last = _cells(bed) - 1
@@ -437,7 +435,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     point = wp.vec3(probe[0], probe[1], probe[2])
     r = m.turn @ point
     speed = wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r)
-    at = _place(bed, m, r, speed)
+    at = _place(bed, m, r)
     if _off(bed, at):
         return wp.spatial_vector()
     n, width, size = _cells(bed), m.width, m.size
@@ -515,7 +513,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     if bed.parts > 1:
         _hold(bed, m.start, w, origin + r, e)
     speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
-    at = _place(bed, m, r, speed)
+    at = _place(bed, m, r)
     if _off(bed, at):
         return out
     x = wp.clamp(at[0], 0.0, float(n - 1))
