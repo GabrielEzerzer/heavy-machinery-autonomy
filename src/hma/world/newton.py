@@ -454,7 +454,7 @@ class Newton:
             "_tile_cholesky_solve_block": self._solve,
             "_tile_cholesky_factorize_solve_block": self._note("damped"),
             "_next_velocity": self._damped,
-            "copy": lambda args: () if args[1].ptr == self.data.M.ptr else None,
+            "copy": self._copied,
             "_solve_init_dof": self._begin,
             "_linesearch_iterative_kernel": self._searched,
             "mul_m_kernel": self._times,
@@ -490,6 +490,11 @@ class Newton:
 
     def _solve(self, args):
         return self._kernel("solve_inertia"), [args[2], args[3], args[4]]
+
+    def _copied(self, args):
+        """Leave out the copy of the inertia matrix that the engine adds the damping to."""
+        damps = "_compute_damping_deriv" in self.notes
+        return () if damps and args[1].ptr == self.data.M.ptr else None
 
     def _damped(self, args):
         """Solve with implicit damping and add the acceleration to the velocity."""

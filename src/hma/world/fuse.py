@@ -173,7 +173,9 @@ return reinterpret_cast<const {kind}*>(words)[{flat}];
     exec(source, scope)
     source = "@wp.func_native('')\n" + source
     scope[key].__annotations__ = {**dict.fromkeys(names, int), "return": array.dtype}
-    return wp.Function(scope[key], key, "", module=module, native_snippet=snippet, source=source)
+    return wp.Function(
+        scope[key], key, "", module=module, native_snippet=snippet, source=source
+    )
 
 
 @dataclass
@@ -222,7 +224,11 @@ def _here(mine, other):
 
 
 class Fused:
-    """Record the launches this thread makes inside the context and run them as one."""
+    """Record the launches this thread makes inside the context and run them as one.
+
+    replace names launches, or a copy, and gives for the arguments of each a kernel with its own,
+    nothing to leave the launch out or None to keep it.
+    """
 
     def __init__(self, count, skip=(), constants=(), warps=1, replace=None, apart=()):
         self.count, self.skip, self.warps = count, frozenset(skip), warps

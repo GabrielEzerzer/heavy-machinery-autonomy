@@ -390,7 +390,9 @@ def _check(model, gpu):
     motor = np.eye(1, 10)
     fits = (
         max(m.nbody, m.nv) <= 32
-        and m.na == m.nhistory == m.ntendon == m.nflex == m.nplugin == m.opt.disableflags == 0
+        and m.na == m.nhistory == m.ntendon == m.nflex == m.nplugin == 0
+        and m.opt.disableflags == m.opt.enableflags == 0
+        and m.opt.integrator == mujoco.mjtIntegrator.mjINT_EULER
         and m.opt.density == m.opt.viscosity == 0
         and not any(getattr(m, name).any() for name in unused.split())
         and m.body_jntnum.tolist() == [0, *[1] * joints, *[0] * free]
