@@ -153,6 +153,15 @@ def sweep(model, dx, *, trench=True, offset=(0, 0), yaw=0, hz=256):
     h = height.numpy()[0]
     if trench:
         h[:] = _trench(dx, len(h), offset, side)
+        if shell.bed.parts > 1:
+            n = len(h)
+            cells = _trench(dx / SIDE, n * SIDE, offset, side)
+            parts = cells.reshape(n, SIDE, n, SIDE).swapaxes(1, 2).reshape(n, n, -1)
+            np.testing.assert_allclose(parts.mean(axis=2), h, atol=1e-7)
+            state = shell.bed.subcells.numpy()[0, :n, :n]
+            state[:, :, :-1] = parts
+            state[:, :, -1] = h
+            shell.bed.uneven.numpy()[0] = (parts - h[:, :, None]).max()
     p = pose.numpy()[0, 1]
     p[2] = 0.65 if trench else 0.75
     s, c = np.sin(angle / 2), np.cos(angle / 2)
