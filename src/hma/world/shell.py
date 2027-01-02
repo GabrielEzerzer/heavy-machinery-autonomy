@@ -470,11 +470,11 @@ def _touches(bed: _Bed, m: _Motion, w: int, k: int):
     far = wp.vec2i(left + m.size - 1, back + m.size - 1)
     if under >= _top(bed, m, w, wp.vec2i(left, back), far):
         return False
+    top = wp.float32(-wp.inf)
     for col in range(wp.max(back, 0), wp.min(back + m.size, n)):
         for row in range(wp.max(left, 0), wp.min(left + m.size, n)):
-            if under < _level(bed, m, w, row, col):
-                return True
-    return False
+            top = wp.max(top, _level(bed, m, w, row, col))
+    return under < top
 
 
 @wp.func
@@ -936,6 +936,13 @@ def _slide(bed: _Bed, zone: wp.vec4i, start: wp.vec2i, w: int, row: int, col: in
 
 
 @wp.func
+def _turns(block: int, blocks: int, dealt: int):
+    """The first and last of the hands a warp plays, next to each other so that few change site."""
+    share = (dealt + blocks - 1) // blocks
+    return wp.vec2i(wp.min(block * share, dealt), wp.min((block + 1) * share, dealt))
+
+
+@wp.func
 def _gather(bed: _Bed, w: int, lane: int, felt: _Sum):
     """Add what the lanes of a warp felt to their site. Whole numbers add up in any order."""
     for axis in range(12):
@@ -1043,10 +1050,17 @@ def _feel(bed: _Bed, blocks: int):
     lanes = wp.block_dim()
     biting = wp.tile_empty(shape=_WARP, dtype=int, storage="shared")
     place = wp.tile_empty(shape=2, dtype=int, storage="shared")
-    for hand in range(block, bed.dealt[1], blocks):
+    turns = _turns(block, blocks, bed.dealt[1])
+    site = wp.int32(-1)
+    felt = _Sum()
+    for hand in range(turns[0], turns[1]):
         w, start = bed.hands[hand][0], bed.hands[hand][1]
         m = bed.motion[w]
-        felt = _Sum()
+        if w != site:
+            if site >= 0:
+                _gather(bed, site, lane, felt)
+            felt = _Sum()
+            site = w
         count = wp.min(_WARP, bed.count[w] - start)
         for k in range(lane, _WARP, lanes):
             bites = wp.int32(-1)
@@ -1085,8 +1099,9 @@ def _feel(bed: _Bed, blocks: int):
                     if k % lanes == lane:
                         bed.yielding[w, at] = biting[k]
                     at += 1
-        _gather(bed, w, lane, felt)
         _wait()
+    if site >= 0:
+        _gather(bed, site, lane, felt)
 
 
 @wp.kernel
@@ -1094,11 +1109,18 @@ def _dent(bed: _Bed, blocks: int):
     """Let soil yield under the dealt points."""
     block, lane = wp.tid()
     lanes = wp.block_dim()
-    for hand in range(block, bed.dealt[2], blocks):
+    turns = _turns(block, blocks, bed.dealt[2])
+    site = wp.int32(-1)
+    felt = _Sum()
+    for hand in range(turns[0], turns[1]):
         dealt = bed.probed[hand]
         w = dealt[0]
         m = bed.motion[w]
-        felt = _Sum()
+        if w != site:
+            if site >= 0:
+                _gather(bed, site, lane, felt)
+            felt = _Sum()
+            site = w
         for item in range(dealt[1] + lane, wp.min(dealt[1] + _WARP, dealt[2]), lanes):
             probe = bed.probes[bed.yielding[w, item // 9], item % 9]
             if probe[3] > 0.0:
@@ -1107,7 +1129,9 @@ def _dent(bed: _Bed, blocks: int):
                     bed.moved[w] = 1
                     for axis in range(6):
                         felt[6 + axis] += wp.int64(wp.round(face[axis] * _EXACT))
-        _gather(bed, w, lane, felt)
+        wait()
+    if site >= 0:
+        _gather(bed, site, lane, felt)
 
 
 @wp.kernel
