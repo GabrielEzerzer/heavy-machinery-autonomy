@@ -752,7 +752,7 @@ def _dig(
     if lane == 0:
         if state.spill[w] != 0:
             flight.resolve(
-                state, bed.height, bed.compaction, cell, step, bed.kg_per_m, bed_change, w
+                state, bed.height, bed.compaction, cell, step, bed.kg_per_m, bed_change, w, 4
             )
         else:
             flight.settle(state, bed.height, cell, bed.kg_per_m, bed.compaction, bed_change, w)
@@ -833,7 +833,7 @@ class Cutting:
         self._bed.uneven = self.uneven
         self._bed.kg_per_m = self._kg_per_m
         self._bed.dx = dx
-        self._flight = flight.allocate(count, dt, self.device, n)
+        self._flight = flight.allocate(count, dt, self.device)
         self.airborne = self._flight.airborne
         self.particles = self._flight.particles
 
