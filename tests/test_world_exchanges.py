@@ -2,6 +2,7 @@
 
 import json
 
+import numpy as np
 import pytest
 
 pytest.importorskip("warp")
@@ -61,3 +62,16 @@ def test_zero_work_torque_or_erased_spring_energy(monkeypatch, fault):
 
     monkeypatch.setattr(payload.Payload, "apply", damaged)
     assert exchanges()["failures"] == [f"carry {fault}"]
+
+
+def test_clump_laid_beside_where_it_landed_is_caught(monkeypatch):
+    apply = Cutting.apply
+
+    def shifted(self, height, compaction, pose, velocity, wrench):
+        airborne = self.airborne.numpy()[0]
+        apply(self, height, compaction, pose, velocity, wrench)
+        if airborne == 2 and not self.airborne.numpy()[0]:
+            height.numpy()[0] = np.roll(height.numpy()[0], 1, axis=0)
+
+    monkeypatch.setattr(Cutting, "apply", shifted)
+    assert exchanges()["failures"] == ["impact error_m"]

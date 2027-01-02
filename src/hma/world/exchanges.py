@@ -7,7 +7,7 @@ import numpy as np
 import warp as wp
 
 from hma.machine.kinematics import BUCKET_LENGTH
-from hma.world import flight, payload
+from hma.world import column, flight, payload
 from hma.world.balance import PAYLOAD_CENTRE
 from hma.world.cutting import Cutting
 from hma.world.material import SAND
@@ -146,10 +146,14 @@ def _flight(trace, duration, dt):
 
 
 def _cone(x, y, n, dx):
-    """Shares of a clump on flat soil, falling off linearly to 300 mm from where it lands."""
-    axis = (np.arange(n) - (n - 1) / 2) * dx
+    """Shares of a clump on flat soil, falling off linearly to 300 mm from where it lands.
+
+    They add up over the contact cells of each column.
+    """
+    side = column.parts(dx)
+    axis = (np.arange(n * side) - (n * side - 1) / 2) * dx / side
     share = np.maximum(0, 0.3 - np.hypot(axis[:, None] - x, axis - y))
-    return share / share.sum()
+    return share.reshape(n, side, n, side).sum(axis=(1, 3)) / share.sum()
 
 
 def _drop(dx, dt):
