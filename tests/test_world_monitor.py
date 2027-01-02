@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from hma.world import hydraulic, pumps, transmission
+from hma.world.articulation import articulated_model
 from hma.world.dig import Dig
 
 pytest.importorskip("warp")
@@ -247,23 +248,31 @@ def test_unsupported_berm_contact_is_rejected(part, i, j, height):
     w.step()
 
 
-def _every_sample(screen, height, pose, dx):
-    """The deepest overlap of each link with every sample tested, none skipped."""
+def _depth(height, pose, p, dx):
+    """The deepest of some points of a link, straight from the interpolated ground."""
     dx *= 200 / len(height)
-    points, first, parts = (screen._inputs[i].numpy() for i in (3, 4, 7))
-    owner = np.repeat(parts, np.diff(first))
-    edge = height.shape[0] - 1
-    depths = {}
-    for part in range(1, 5):
-        (x, y, z, s), p = pose[part, 3:].astype(float), points[owner == part].astype(float)
-        axis = np.array([x, y, z])
-        p = pose[part, :3] + p + 2 * np.cross(axis, np.cross(axis, p) + s * p)
-        u, v = np.clip(p[:, :2] / dx + 0.5 * edge, 0, edge).T
-        i, j = np.minimum(u.astype(int), edge - 1), np.minimum(v.astype(int), edge - 1)
-        low = height[i, j] + (u - i) * (height[i + 1, j] - height[i, j])
-        high = height[i, j + 1] + (u - i) * (height[i + 1, j + 1] - height[i, j + 1])
-        depths[part] = (low + (v - j) * (high - low) - p[:, 2]).max()
-    return depths
+    edge = len(height) - 1
+    (x, y, z, s), p = pose[3:].astype(float), p.astype(float)
+    axis = np.array([x, y, z])
+    p = pose[:3] + p + 2 * np.cross(axis, np.cross(axis, p) + s * p)
+    u, v = np.clip(p[:, :2] / dx + 0.5 * edge, 0, edge).T
+    i, j = np.minimum(u.astype(int), edge - 1), np.minimum(v.astype(int), edge - 1)
+    low = height[i, j] + (u - i) * (height[i + 1, j] - height[i, j])
+    high = height[i, j + 1] + (u - i) * (height[i + 1, j + 1] - height[i, j + 1])
+    return (low + (v - j) * (high - low) - p[:, 2]).max()
+
+
+def _points(terrain, part):
+    """Every sample tested on a link, or a dense cover of the bucket, which is not sampled."""
+    from hma.world.monitor import _surface
+    from hma.world.shell import _triangles
+
+    if part == 1:
+        names = ("runner", "shell", "cheek")
+        return _surface(np.vstack(list(_triangles(terrain.model, names))), 0.005)
+    inputs = terrain.screen._launches[0][2]
+    points, first, parts = (inputs[i].numpy() for i in (3, 4, 7))
+    return points[np.repeat(parts, np.diff(first)) == part]
 
 
 @pytest.mark.parametrize("ground", ["flat", "slope", "heap", "rough"])
@@ -274,6 +283,7 @@ def test_skipping_clear_steel_never_misses_a_touch(ground, part):
     grid = (np.arange(200) - 99.5) * 0.1
     x, y = np.meshgrid(grid, grid, indexing="ij")
     rng = np.random.default_rng(part)
+    points = _points(terrain, part)
     for _ in range(6):
         pose = np.zeros((5, 7), np.float32)
         pose[:, 2], pose[:, 6] = 50, 1
@@ -290,7 +300,15 @@ def test_skipping_clear_steel_never_misses_a_touch(ground, part):
             terrain.tool._subcells.numpy()[0, :, :, :16] = within
             terrain.tool.uneven.numpy()[0] = within.max()
             cells += within.reshape(200, 200, 4, 4).swapaxes(1, 2).reshape(800, 800)
-        rest = _every_sample(screen, cells, pose, 0.1)[part]
+        rest = _depth(cells, pose[part], points, 0.1)
+        if part == 1:
+            pose[1, 2] = -5
+            terrain.height.numpy()[0], terrain.pose.numpy()[0] = height, pose
+            screen.peak.zero_()
+            screen.observe()
+            deepest = screen.peak.numpy()[0, 1] - 5
+            assert -1e-5 < deepest - rest < (1e-3 if ground == "flat" else 0.02)
+            rest = deepest
         for sink in (-0.01, -1e-4, 1e-4, 0.01):
             pose[part, 2] = rest - sink
             terrain.height.numpy()[0], terrain.pose.numpy()[0] = height, pose
@@ -300,6 +318,42 @@ def test_skipping_clear_steel_never_misses_a_touch(ground, part):
             peak, guard = screen.peak.numpy()[0, 1], int(screen.guard.numpy()[0])
             assert guard == (1 << (part - 2) if part > 1 and sink > 0 else 0)
             assert peak == pytest.approx(max(sink, 0) if part == 1 else 0, abs=2e-5)
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05])
+@pytest.mark.parametrize("part", ["runner", "shell", "cheek"])
+def test_a_lone_contact_cell_under_a_face_is_measured_in_full(part, dx):
+    import warp as wp
+
+    from hma.world.column import SIDE
+    from hma.world.shell import _triangles
+    from hma.world.terrain import Terrain
+
+    model = articulated_model(tracks=True, soil_dx=dx)
+    terrain = Terrain(model, 1, dx, "cpu")
+    terrain.pose.fill_(wp.transform(wp.vec3(0.0, 0.0, 50.0), wp.quat_identity()))
+    turn = np.array([0.1, -0.7, 0.1, 0.7])
+    faces = np.vstack(list(_triangles(model, (part,)))).astype(float)
+    faces += 2 * np.cross(turn[:3], np.cross(turn[:3], faces) + turn[3] * faces)
+    flat = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])[:, 2]
+    cells = terrain.tool._subcells.numpy()[0]
+    for face in faces[np.argsort(-abs(flat))[:8]]:
+        for share in ([0.45, 0.35, 0.2], [0.2, 0.45, 0.35]):
+            middle = 0.5 * dx / SIDE
+            terrain.pose.numpy()[0, 1] = [*(middle - np.array(share) @ face), *turn]
+            terrain.height.fill_(-3.0)
+            cells[:] = -3.0
+            half = len(cells) // 2
+            cells[half, half, 0] = middle + 0.06
+            terrain.height.numpy()[0, half, half] = cells[half, half, -1] = cells[
+                half, half, :-1
+            ].mean()
+            terrain.tool.uneven.fill_(4.0)
+            terrain.screen.peak.zero_()
+            terrain.screen.observe()
+            runner, steel = terrain.screen.peak.numpy()[0]
+            assert steel > 0.06 - 1e-5
+            assert part != "runner" or runner > 0.06 - 1e-5
 
 
 def _dig(ticks):
