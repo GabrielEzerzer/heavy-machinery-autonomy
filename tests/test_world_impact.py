@@ -33,7 +33,7 @@ def _landing():
             if air.particles[w, k, 3] != wp.float64(0.0):
                 air.hits[w, air.count[w]] = k
                 air.count[w] += 1
-        flight.resolve(air, h, c, dx, dt, kg, change, w)
+        flight.resolve(air, h, c, None, None, dx, dt, kg, change, w)
 
     return kernel
 

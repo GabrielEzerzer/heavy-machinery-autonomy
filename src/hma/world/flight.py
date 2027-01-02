@@ -10,6 +10,7 @@ import math
 import warp as wp
 
 from hma.machine.mass import FRONT
+from hma.world.column import CELL, SAMPLES, SIDE, surface
 
 wp.set_module_options({"enable_backward": False})
 
@@ -19,6 +20,7 @@ _TIE = 2e-6
 _PUSH = wp.constant(F(0.02 * 0.5 * FRONT["bucket"]))
 _REACH = wp.constant(F(0.015))
 STREAMS = 10
+_Parts = wp.types.vector(length=SAMPLES, dtype=wp.float32)
 
 
 @wp.struct
@@ -162,12 +164,50 @@ def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie
 
 
 @wp.func
+def _lay(
+    subcells: wp.array4d(dtype=float),
+    uneven: wp.array(dtype=float),
+    w: int,
+    i: int,
+    j: int,
+    before: float,
+    lift: float,
+    offset: wp.vec2,
+    outward: wp.vec2,
+    radius: float,
+    dx: F,
+):
+    """Share what lands on a wide column between its parts by where they lie in the clump."""
+    margin = wp.max(0.75 / float(SIDE), 0.06 / float(dx))
+    weights = _Parts()
+    total = wp.float32(0.0)
+    for k in range(SAMPLES):
+        part = wp.vec2(float(k // SIDE), float(k % SIDE)) - wp.vec2(1.5, 1.5)
+        local, _ = _weight(offset + part / float(SIDE), outward, radius, margin, 0.0)
+        weights[k] = float(local)
+        total += weights[k]
+    mean = subcells[w, i, j, SAMPLES]
+    after = before + lift
+    peak = wp.float32(-2.0)
+    for k in range(SAMPLES):
+        share = 1.0
+        if total > 0.0:
+            share = weights[k] * float(SAMPLES) / total
+        subcells[w, i, j, k] = surface(subcells[w, i, j, k], mean, before) + lift * share
+        peak = wp.max(peak, subcells[w, i, j, k])
+    subcells[w, i, j, SAMPLES] = after
+    uneven[w] = wp.max(uneven[w], peak - after)
+
+
+@wp.func
 def _deposit(
     state: Flight,
     w: int,
     k: int,
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
+    subcells: wp.array4d(dtype=float),
+    uneven: wp.array(dtype=float),
     dx: F,
     kg_per_m: F,
     bed_change: wp.array(dtype=wp.float64),
@@ -260,6 +300,9 @@ def _deposit(
                     depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
                 before = F(height[w, i, j])
                 height[w, i, j] += float(depth)
+                if subcells and dx > F(1.001 * CELL):
+                    lift = float(F(height[w, i, j]) - before)
+                    _lay(subcells, uneven, w, i, j, float(before), lift, offset, outward, r, dx)
                 if bed_change:
                     bed_change[w] += F(height[w, i, j]) - before
     state.airborne[w] -= mass
@@ -273,6 +316,8 @@ def resolve(
     state: Flight,
     height: wp.array3d(dtype=float),
     compaction: wp.array3d(dtype=float),
+    subcells: wp.array4d(dtype=float),
+    uneven: wp.array(dtype=float),
     dx: F,
     dt: F,
     kg: F,
@@ -325,7 +370,7 @@ def resolve(
         if index == state.particles.shape[1]:
             break
         clock = at
-        _deposit(state, w, selected, height, compaction, dx, kg, change)
+        _deposit(state, w, selected, height, compaction, subcells, uneven, dx, kg, change)
         n -= 1
         state.hits[w, index] = state.hits[w, n]
     state.launch[w].spill_end = 0

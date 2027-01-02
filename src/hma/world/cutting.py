@@ -11,6 +11,9 @@ import warp as wp
 from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world import flight
 from hma.world.balance import PAYLOAD_CENTRE
+from hma.world.column import SAMPLES as _SAMPLES
+from hma.world.column import SIDE as _SIDE
+from hma.world.column import surface as _surface
 from hma.world.faults import MachineFault
 from hma.world.material import SAND
 
@@ -24,8 +27,6 @@ _PHASE_STEP = wp.constant(wp.float64((math.sqrt(5.0) - 1.0) / 2.0))
 _TOOTH = 0.13
 _G = 9.81
 _TIE = 2e-6
-_SIDE = 4
-_SAMPLES = _SIDE**2
 _TEETH = 34
 _LANES = 256
 
@@ -40,13 +41,6 @@ class _Soil:
     capacity: float
     friction: float
     hold_force: float
-
-
-@wp.func
-def _surface(local: float, mean: float, top: float):
-    if top < mean:
-        return top + (local - mean) * ((top + 2.0) / (mean + 2.0))
-    return local + (top - mean)
 
 
 @wp.func
@@ -748,7 +742,18 @@ def _dig(
                 state.hits[w, slot] = k
     _wait()
     if lane == 0:
-        flight.resolve(state, bed.height, bed.compaction, cell, step, bed.kg_per_m, bed_change, w)
+        flight.resolve(
+            state,
+            bed.height,
+            bed.compaction,
+            bed.subcells,
+            bed.uneven,
+            cell,
+            step,
+            bed.kg_per_m,
+            bed_change,
+            w,
+        )
         _spill_work(state, pose, velocity, wrench, dt, w)
 
 

@@ -11,7 +11,11 @@ import warp as wp
 from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world import balance
 from hma.world.balance import PAYLOAD_CENTRE
-from hma.world.cutting import _SAMPLES, _SIDE, _TIP, _TOOTH, _WIDTH, _surface
+from hma.world.column import SAMPLES as _SAMPLES
+from hma.world.column import SIDE as _SIDE
+from hma.world.column import parts as _parts
+from hma.world.column import surface as _surface
+from hma.world.cutting import _TIP, _TOOTH, _WIDTH
 from hma.world.footprint import _DAMPING, _DEPTH
 from hma.world.material import SAND
 
@@ -21,7 +25,6 @@ _RUNOUT = 0.3
 _MOBILIZED = 0.5
 _YIELD_DEPTH = 0.025
 _LAYER = 0.01
-_FINE = 0.025
 _UNITS = 2.0**23
 _FLUX = 2.0**36
 _EXACT = 2.0**24
@@ -1038,7 +1041,7 @@ def _flatten(
 class Shell:
     def __init__(self, model, count, dx, dt, device, soil=SAND, tool=None):
         """A wide column is felt and moved in the parts its cutting tool keeps, or in its own."""
-        parts = _SIDE if dx > 1.001 * _FINE else 1
+        parts = _parts(dx)
         cell = dx / parts
         dense = _samples(model, min(cell / 2, _YIELD_DEPTH / 3))
         points, areas, spans, probes = _panels(*dense, PANEL or cell / 2)
