@@ -58,6 +58,15 @@ def _sample(point: wp.vec3, dx: float, k: int):
     return point + scale * wp.vec3(float(k) - mid, float(row) - mid, 0.0)
 
 
+@wp.func
+def _quarter(point: wp.vec3, dx: float, k: int, q: int):
+    """Use the same stratification as four columns of half the width."""
+    i, j = k // _SIDE, k % _SIDE
+    corner = wp.vec3(float(i // 2) - 0.5, float(j // 2) - 0.5, 0.0)
+    row, col = (i % 2) * 2 + q // 2, (j % 2) * 2 + q % 2
+    return _sample(point + (0.5 * dx) * corner, 0.5 * dx, row * _SIDE + col)
+
+
 @wp.struct
 class _Advance:
     start: wp.transform
@@ -103,6 +112,8 @@ class _Bed:
     height: wp.array3d(dtype=float)
     compaction: wp.array3d(dtype=float)
     subcells: wp.array4d(dtype=float)
+    detail: wp.array4d(dtype=wp.vec4)
+    samples: int
     cut_kg: wp.array3d(dtype=wp.float64)
     uneven: wp.array(dtype=float)
     kg_per_m: wp.float64
@@ -266,38 +277,56 @@ def _cell(
                 bed.subcells[w, i, j, k] = local
         total += wp.float64(local)
         peak = wp.max(peak, local)
-        sample = _sample(point, dx, k)
-        start = wp.cross(sample - old_edge, old_span)[2]
-        end = wp.cross(sample - edge, span)[2]
-        if (start > _TIE) == (end > _TIE):
-            continue
-        t = wp.clamp(start / (start - end), 0.0, 1.0)
-        centre = wp.lerp(old_edge, edge, t)
-        across = wp.lerp(old_span, span, t)
-        horizontal = wp.vec3(across[0], across[1], 0.0)
-        norm = wp.max(wp.length_sq(horizontal), 1e-8)
-        offset = wp.dot(sample - centre, horizontal) / norm
-        if offset < -0.5 * _WIDTH - _TIE or offset >= 0.5 * _WIDTH - _TIE:
-            continue
-        out.samples += 1
-        out.last = wp.max(out.last, t)
-        floor = wp.max(-2.0, centre[2] + offset * across[2])
-        if top - floor > _TIE:
-            out.reach = wp.max(out.reach, t)
-        if local <= floor:
-            continue
-        if commit:
-            bed.subcells[w, i, j, k] = floor
-        delta = wp.float64(local) - wp.float64(floor)
-        depth += delta
-        source = 0.5 * (local + floor)
-        rise = wp.max(0.0, lip.spill_z - source)
-        moment = wp.vec2d(delta, delta * wp.float64(offset))
-        spill += moment * wp.float64(rise)
-        sweep = edge - old_edge + offset * (span - old_span)
-        if _entering(sweep, across, lip.mouth):
-            scoop += delta
-            extra += moment * wp.float64(wp.max(0.0, lip.load_z - source) - rise)
+        count = bed.samples // _SAMPLES
+        detail = wp.vec4(local)
+        prior = local
+        if count > 1:
+            detail = bed.detail[w, i, j, k]
+            prior = 0.25 * (detail[0] + detail[1] + detail[2] + detail[3])
+        removed = wp.float64(0.0)
+        for q in range(count):
+            sample = _sample(point, dx, k)
+            surface = local
+            if count > 1:
+                sample = _quarter(point, dx, k, q)
+                surface = _surface(detail[q], prior, local)
+                detail[q] = surface
+            start = wp.cross(sample - old_edge, old_span)[2]
+            end = wp.cross(sample - edge, span)[2]
+            if (start > _TIE) == (end > _TIE):
+                continue
+            t = wp.clamp(start / (start - end), 0.0, 1.0)
+            centre = wp.lerp(old_edge, edge, t)
+            across = wp.lerp(old_span, span, t)
+            horizontal = wp.vec3(across[0], across[1], 0.0)
+            norm = wp.max(wp.length_sq(horizontal), 1e-8)
+            offset = wp.dot(sample - centre, horizontal) / norm
+            if offset < -0.5 * _WIDTH - _TIE or offset >= 0.5 * _WIDTH - _TIE:
+                continue
+            out.samples += 1
+            out.last = wp.max(out.last, t)
+            floor = wp.max(-2.0, centre[2] + offset * across[2])
+            if top - floor > _TIE:
+                out.reach = wp.max(out.reach, t)
+            if surface <= floor:
+                continue
+            if commit:
+                detail[q] = floor
+            delta = (wp.float64(surface) - wp.float64(floor)) / wp.float64(count)
+            removed += delta
+            depth += delta
+            source = 0.5 * (surface + floor)
+            rise = wp.max(0.0, lip.spill_z - source)
+            moment = wp.vec2d(delta, delta * wp.float64(offset))
+            spill += moment * wp.float64(rise)
+            sweep = edge - old_edge + offset * (span - old_span)
+            if _entering(sweep, across, lip.mouth):
+                scoop += delta
+                extra += moment * wp.float64(wp.max(0.0, lip.load_z - source) - rise)
+        if commit and removed > wp.float64(0.0):
+            if count > 1:
+                bed.detail[w, i, j, k] = detail
+            bed.subcells[w, i, j, k] = wp.max(-2.0, float(wp.float64(local) - removed))
     if commit:
         bed.subcells[w, i, j, _SAMPLES] = top
     if depth == wp.float64(0.0):
@@ -361,7 +390,7 @@ def _sweep(
                     result.spill += cell.spill * cell.share
                     result.extra += cell.extra * cell.share
         _wait()
-    result.coverage = wp.max(1.0 / float(_SAMPLES), 1.0 - (last - reach))
+    result.coverage = wp.max(1.0 / float(bed.samples), 1.0 - (last - reach))
     return result
 
 
@@ -563,7 +592,7 @@ def _cut(
             forecast = wp.float32(0.0)
             area = _WIDTH * wp.length(wp.vec3(span[1], -span[0], 0.0)) * step
             if strip.samples > 0:
-                sampled = float(strip.samples) * dx * dx * strip.coverage / float(_SAMPLES)
+                sampled = float(strip.samples) * dx * dx * strip.coverage / float(bed.samples)
                 scale = wp.float64(area / sampled)
                 space = available if _entering(path.travel, span, mouth) else wp.float64(0.0)
                 reserved = wp.min(space, reserved)
@@ -579,7 +608,7 @@ def _cut(
                 offset = float(rise[1] / rise[0])
                 pending = wp.length(edge - wp.transform_point(start, _TIP))
                 if path.moving and pending < dx - _TIE:
-                    uniform = cost * area * float(_SAMPLES) / (float(actual.samples) * dx * dx)
+                    uniform = cost * area * float(bed.samples) / (float(actual.samples) * dx * dx)
                     charge = wp.min(due, wp.max(forecast, uniform))
                     if due - charge < 1e-5 * due:
                         charge = due
@@ -828,6 +857,10 @@ class Cutting:
         self._paths = wp.zeros(count, dtype=_Path, device=self.device)
         self._bed = _Bed()
         self._bed.subcells = self._subcells
+        self._bed.samples = _SAMPLES
+        if dx > 0.025:
+            self._bed.samples *= 4
+            self._bed.detail = wp.zeros((count, n, n, _SAMPLES), dtype=wp.vec4, device=self.device)
         self._bed.uneven = self.uneven
         self._bed.kg_per_m = self._kg_per_m
         self._bed.dx = dx
@@ -929,7 +962,7 @@ class Cutting:
             mask = np.ones(self.count, dtype=bool)
         if mask.shape != (self.count,) or mask.dtype != np.bool_:
             raise ValueError("Expected one boolean per world")
-        for cells in (self._subcells, self.cut_kg):
+        for cells in (self._subcells, self._bed.detail, self.cut_kg):
             if cells is not None:
                 for w in np.flatnonzero(mask).tolist():
                     cells[w].zero_()
