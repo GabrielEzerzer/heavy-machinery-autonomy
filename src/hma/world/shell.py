@@ -902,6 +902,17 @@ def _under(bed: _Bed, m: _Motion):
 
 
 @wp.func
+def _bladed(bed: _Bed, bucket: wp.transform, w: int):
+    """Whether the blade reaches below the highest soil nearby. Not all of it is panels."""
+    low = wp.float32(wp.inf)
+    for k in range(4):
+        y = _WIDTH * (float(k % 2) - 0.5)
+        point = _TIP + float(k // 2) * wp.vec3(-0.134, 0.0, -0.124) + wp.vec3(0.0, y, 0.0)
+        low = wp.min(low, wp.transform_point(bucket, point)[2])
+    return low < bed.motion[w].upper
+
+
+@wp.func
 def _peaks(bed: _Bed, m: _Motion, w: int, lane: int, lanes: int):
     """Note the soil in the contact cells under the bucket and the highest of every group."""
     box, n = _under(bed, m), _cells(bed)
@@ -1189,7 +1200,7 @@ def _shift(
         for k in range(lane, _LANES, lanes):
             put(parts, k, _commit(bed, start, whole, touched, bed_change, w, k, _LANES))
         _wait()
-    if bed.parts > 1 and bed.count[w] > 0:
+    if bed.parts > 1 and (bed.count[w] > 0 or _bladed(bed, pose[w, 1], w)):
         rows, cols = int(wp.ceil(0.4 / bed.cell)), int(wp.ceil(2.0 * _WIDTH / bed.cell))
         for k in range(lane, (rows + 1) * (cols + 1), lanes):
             t = float(k // (cols + 1)) / float(rows)
