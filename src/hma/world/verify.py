@@ -592,19 +592,25 @@ def _reshaped(w, ground, x, y, values, after, bucket, landed, reach):
     moved &= ~dug | (after.min(axis=1) < depth)
     if not moved.any():
         return True
-    at = x[moved], y[moved]
-    floor, top, steep = _surroundings(w, ground, *at, reach)
     low = np.minimum(low, _carried(before, old, old - sunk)[0])
-    previous = _lay(w, ground, cells, low, save=True)
-    pressed = _surroundings(w, ground, *at, reach)
-    _lay(w, ground, cells, previous)
-    floor, top = np.minimum(floor, pressed[0]), np.maximum(top, pressed[1])
-    packed = np.maximum(values[0][:, 1], values[1][:, 1])[moved]
-    floor -= packed / np.maximum(2 + new[moved] + packed, packed) * (top - floor)
-    after = after[moved]
-    floor = np.where(dug[moved], np.minimum(floor, depth), floor)
-    slid = (steep | pressed[2]) & (after.max(axis=1) <= top + 1e-6)
-    return np.all(after.min(axis=1) >= floor - 1e-6) and np.all(slid | pushed[moved] | landed[moved])
+    packed = np.maximum(values[0][:, 1], values[1][:, 1])
+    strain = packed / np.maximum(2 + new + packed, 1e-6)
+    left = np.flatnonzero(moved)
+    for near in range(reach + 1):
+        at = x[left], y[left]
+        floor, top, steep = _surroundings(w, ground, *at, near)
+        previous = _lay(w, ground, cells, low, save=True)
+        pressed = _surroundings(w, ground, *at, near)
+        _lay(w, ground, cells, previous)
+        floor, top = np.minimum(floor, pressed[0]), np.maximum(top, pressed[1])
+        floor -= strain[left] * (top - floor)
+        floor = np.where(dug[left], np.minimum(floor, depth), floor)
+        slid = (steep | pressed[2]) & (after[left].max(axis=1) <= top + 1e-6)
+        explained = slid | pushed[left] | landed[left]
+        left = left[~explained | (after[left].min(axis=1) < floor - 1e-6)]
+        if not len(left):
+            return True
+    return False
 
 
 def _balanced_slopes(x, y, reach, nearby, change):
