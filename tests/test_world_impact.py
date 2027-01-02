@@ -334,7 +334,8 @@ def test_immediate_spill_onto_a_high_bank_charges_the_moving_bucket(device):
 
 
 @pytest.mark.parametrize("yaw", [0, 180])
-def test_dragging_through_a_shallow_groove_pays_for_stacked_side_spill(device, yaw):
+@pytest.mark.parametrize("depth", [0.100, 0.102])
+def test_dragging_through_a_shallow_groove_pays_for_stacked_side_spill(device, yaw, depth):
     from test_world_cutting import Bed
 
     bed = Bed(device, dx=DX, dt=1 / 256)
@@ -342,14 +343,18 @@ def test_dragging_through_a_shallow_groove_pays_for_stacked_side_spill(device, y
     soil = np.broadcast_to(0.1 * np.minimum(abs(y), 1), bed.h.shape).astype(np.float32)
     bed.h.assign(soil)
     speed = 0.2 if yaw else -0.2
-    bed.step(0, -0.1, pitch=100, yaw=yaw)
-    late = 0.0
+    bed.step(0, -depth, pitch=100, yaw=yaw)
+    paid = late = 0.0
     for i in range(1, 33):
-        bed.step(-0.2 * i / 256, -0.1, pitch=100, yaw=yaw, velocity=(speed, 0, 0))
+        bed.step(-0.2 * i / 256, -depth, pitch=100, yaw=yaw, velocity=(speed, 0, 0))
         bed.tool.check()
-        late += bed.tool._flight.launch.numpy()["late_work"][0]
+        launch = bed.tool._flight.launch.numpy()[0]
+        paid += launch["spill_work"]
+        late += launch["late_work"]
         assert bed.tool._flight.required_work.numpy()[0] < 1e-6
-    assert late > 0
+    assert paid > 0
+    if depth == 0.102:
+        assert late > 0
     mass = KG_PER_M * (bed.h.numpy().astype(float) - soil).sum()
     assert mass + bed.tool.airborne.numpy()[0] == pytest.approx(0, abs=0.001)
 

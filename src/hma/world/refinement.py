@@ -33,7 +33,7 @@ def _trench(dx, n, offset, side):
 
 
 def _faces(model):
-    """Sample each cheek independently of the solver at about one point per 16 mmÂ²."""
+    """Sample each cheek independently of the solver at about one point per 16 mmÃ‚Â²."""
     triangles = np.vstack([_triangles(model, model.geom(f"bucket_cheek_{k}")) for k in (1, 2)])
     a, b, c = triangles.transpose(1, 0, 2)
     area = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
