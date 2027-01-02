@@ -73,7 +73,7 @@ def _dense(source, name="v"):
     return f"""
     float {name}[N];
     {{
-        __shared__ float S[LINES][32];
+        __shared__ float S[LINES * 32];
         const float* sparse = {source}.data + w * ({source}.strides[0] / sizeof(float));
         int slot[N];
         float part[LINES];
@@ -82,12 +82,12 @@ def _dense(source, name="v"):
         WP_PRAGMA_UNROLL
         for (int i = 0; i < LINES; ++i) part[i] = sparse[min(i * 32 + lane, ENTRIES - 1)];
         WP_PRAGMA_UNROLL
-        for (int i = 0; i < LINES; ++i) S[i][lane] = part[i];
+        for (int i = 0; i < LINES; ++i) S[i * 32 + lane] = part[i];
         __syncwarp();
         WP_PRAGMA_UNROLL
         for (int j = 0; j < N; ++j) {{
-            bool held = lane < N && j <= lane && slot[j] >= 0;
-            float value = S[0][held ? slot[j] : 0];
+            bool held = lane < N && j <= lane && slot[j] >= 0 && slot[j] < ENTRIES;
+            float value = S[held ? slot[j] : 0];
             {name}[j] = held ? value : 0.0f;
         }}
         __syncwarp();
