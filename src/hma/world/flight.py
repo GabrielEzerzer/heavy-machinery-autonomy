@@ -168,19 +168,20 @@ def _part(offset: wp.vec2, outward: wp.vec2, radius: float, dx: float, k: int):
     """The weight of one part of a wide column."""
     part = wp.vec2(float(k // SIDE) - 1.5, float(k % SIDE) - 1.5) / float(SIDE)
     margin = wp.max(0.75 / float(SIDE), 0.06 / dx)
-    return _weight(offset + part, outward, radius, margin, 0.0)[0]
+    weight, _ = _weight(offset + part, outward, radius, margin, 0.0)
+    return weight
 
 
 @wp.func
 def _mean_weight(offset: wp.vec2, outward: wp.vec2, radius: float, tie: float, dx: float):
     """The weight of a column. A wide one averages its parts, as soil can land beside an edge."""
     if dx <= 1.001 * CELL:
-        return _weight(offset, outward, radius, wp.max(0.75, 0.06 / dx), tie)
+        weight, interior = _weight(offset, outward, radius, wp.max(0.75, 0.06 / dx), tie)
+        return weight, interior
     total = F(0.0)
     for k in range(SAMPLES):
         total += _part(offset, outward, radius, dx, k)
-    total /= F(SAMPLES)
-    return total, total > F(tie)
+    return total / F(SAMPLES), total > F(tie) * F(SAMPLES)
 
 
 @wp.func
