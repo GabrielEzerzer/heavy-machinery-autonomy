@@ -673,8 +673,8 @@ def test_tall_cell_beside_a_packet_does_not_hide_that_it_vanished(recording, wor
     assert failures == [f"Packet disappeared above ground at frame {arrival}"]
 
 
-@pytest.mark.parametrize("place", ["track", "lip", "landing"])
-def test_contact_cells_cannot_trade_height_where_nothing_reaches_them(recording, world, place):
+@pytest.mark.parametrize("place, metres", [("track", 0.16), ("lip", 0.16), ("landing", 0.4)])
+def test_contact_cells_cannot_trade_height_out_of_reach(recording, world, place, metres):
     data = deepcopy(recording.data)
     frame = _AT["Cut 1"] + 20
     if place == "landing":
@@ -690,7 +690,7 @@ def test_contact_cells_cannot_trade_height_where_nothing_reaches_them(recording,
         target = checks._impacts(w, frame)[1][0, :2]
     gap = np.linalg.norm(checks._centres(w, data["cells"][a:b]) - target, axis=1)
     assert gap.min() < 0.2
-    data["parts"][a + gap.argmin(), :2] += np.float32([0.16, -0.16])
+    data["parts"][a + gap.argmin(), :2] += np.float32([metres, -metres])
     failures = _found(checks._terrain_events, _load(world, data))
     assert failures == [f"Unexplained change within a column at frame {frame}"]
 

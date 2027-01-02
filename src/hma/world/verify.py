@@ -27,6 +27,8 @@ _SPILL_SIDE_M = 0.485
 _SPREAD_M = 0.30
 _STRAY_KG = 0.05
 _STRAY_TOTAL_KG = 1.0
+_PUSH_M = 0.30 + 0.85 / 4
+_YIELD_M = 0.025
 
 
 def _ground(w):
@@ -501,10 +503,9 @@ def _landing(w, frame, ground, cells, heights, impacts, exchange, failures):
     return lo.min(axis=0), hi.max(axis=0)
 
 
-def _slid(w, ground, x, y, after, reach):
-    """Whether contact cells above repose nearby explain what changed within these columns."""
+def _surroundings(w, ground, x, y, reach):
+    """The lowest and highest contact cell near each column, and whether any stand above repose."""
     k = len(ground) // len(w.height)
-    after = after.reshape(len(x), k * k)
     span = np.arange(-reach * k, (reach + 1) * k)
     rows = (x[:, None] * k + span).clip(0, len(ground) - 1)
     cols = (y[:, None] * k + span).clip(0, len(ground) - 1)
@@ -512,11 +513,98 @@ def _slid(w, ground, x, y, after, reach):
     steep = np.maximum(
         abs(np.diff(near, axis=1)).max(axis=(1, 2)), abs(np.diff(near, axis=2)).max(axis=(1, 2))
     )
+    repose = w._dx / k * w.soil.friction / np.sqrt(2) - 1e-6
+    return near.min(axis=(1, 2)), near.max(axis=(1, 2)), steep >= repose
+
+
+def _slid(w, ground, x, y, after, reach):
+    """Whether contact cells above repose nearby explain what changed within these columns."""
+    after = after.reshape(len(x), -1)
+    low, high, steep = _surroundings(w, ground, x, y, reach)
     return (
-        np.all(steep >= w._dx / k * w.soil.friction / np.sqrt(2) - 1e-6)
-        and np.all(after.max(axis=1) <= near.max(axis=(1, 2)) + 1e-6)
-        and np.all(after.min(axis=1) >= near.min(axis=(1, 2)) - 1e-6)
+        np.all(steep)
+        and np.all(after.max(axis=1) <= high + 1e-6)
+        and np.all(after.min(axis=1) >= low - 1e-6)
     )
+
+
+def _steel(w):
+    """Every corner of the bucket's meshes and lip, from the bucket's own origin."""
+    m, body = w.model, w.model.body("bucket").id
+    points = []
+    for geom in np.flatnonzero((m.geom_bodyid == body) & (m.geom_type == mj.mjtGeom.mjGEOM_MESH)):
+        mesh = m.mesh(m.geom_dataid[geom])
+        start, count = mesh.vertadr[0], mesh.vertnum[0]
+        turn = np.empty(9)
+        mj.mju_quat2Mat(turn, m.geom_quat[geom])
+        vertices = m.mesh_vert[start : start + count]
+        points.append(vertices @ turn.reshape(3, 3).T + m.geom_pos[geom])
+    lip = m.site("bucket_tip").pos + np.outer((-_HALF_LIP_M, _HALF_LIP_M), (0, 1, 0))
+    return np.unique(np.vstack((*points, lip)), axis=0)
+
+
+def _scraped(w, ground, steel, xy, reach):
+    """Which columns the bucket can raise and which it can lower, and how low its steel went.
+
+    Steel moves only soil that stands higher. It lowers soil where it passes and throws it no
+    further than one push. Slides can spread either.
+    """
+    low, high = steel[..., :2].min(axis=(0, 1)), steel[..., :2].max(axis=(0, 1))
+    depth = steel[..., 2].min() - _CHATTER_M
+    dx, n = w._dx * len(w.height) / len(ground), len(ground)
+    first = np.floor((low - _YIELD_M + 10) / dx).astype(int).clip(0, n - 1) - 1
+    last = np.floor((high + _YIELD_M + 10) / dx).astype(int).clip(0, n - 1) + 2
+    under = ground[max(0, first[0]) : last[0], max(0, first[1]) : last[1]]
+    if depth >= under.max():
+        return np.zeros((2, len(xy)), bool), np.inf
+    margin = _YIELD_M + dx + (reach + 0.5) * w._dx
+    beyond = np.maximum(low - xy, xy - high).max(axis=1)
+    return (beyond <= margin + _PUSH_M, beyond <= margin), depth
+
+
+def _carried(before, old, new):
+    """Bound the contact cells of a column whose mean changed while nothing moved them apart."""
+    old, new = old[:, None].astype(float), new[:, None].astype(float)
+    shifted = before + (new - old)
+    scale = np.divide(new + 2, old + 2, out=np.ones_like(new), where=old > -2)
+    scaled = new + (before - old) * scale
+    return np.minimum(shifted, scaled), np.maximum(shifted, scaled)
+
+
+def _reshaped(w, ground, x, y, values, after, bucket, landed, reach):
+    """Whether the bucket, a landing or a slide explains how contact cells moved in a column.
+
+    Tracks press a column as a whole, and its compaction tells how far before a slide refills it.
+    Soil that slides off loosens, which hides up to the column's strain of what slid, and no more
+    slides in a frame than the relief around it. A slide needs a slope above repose and stays
+    between the heights around it. The bucket can also dig as low as its steel, and a landing
+    only adds soil.
+    """
+    old, new = values[0][:, 0], values[1][:, 0]
+    sunk = np.maximum(0, values[1][:, 1] - values[0][:, 1])
+    k = len(ground) // len(w.height)
+    cells = x * len(w.height) + y
+    columns = ground.reshape(len(w.height), k, len(w.height), k)
+    before = columns[x, :, y].reshape(len(x), -1)
+    low, high = _carried(before, old, new)
+    (pushed, dug), depth = bucket
+    moved = np.any((after < low - 1e-6) | (after > high + 1e-6), axis=1)
+    moved &= ~dug | (after.min(axis=1) < depth)
+    if not moved.any():
+        return True
+    at = x[moved], y[moved]
+    floor, top, steep = _surroundings(w, ground, *at, reach)
+    low = np.minimum(low, _carried(before, old, old - sunk)[0])
+    previous = _lay(w, ground, cells, low, save=True)
+    pressed = _surroundings(w, ground, *at, reach)
+    _lay(w, ground, cells, previous)
+    floor, top = np.minimum(floor, pressed[0]), np.maximum(top, pressed[1])
+    packed = np.maximum(values[0][:, 1], values[1][:, 1])[moved]
+    floor -= packed / np.maximum(2 + new[moved] + packed, packed) * (top - floor)
+    after = after[moved]
+    floor = np.where(dug[moved], np.minimum(floor, depth), floor)
+    slid = (steep | pressed[2]) & (after.max(axis=1) <= top + 1e-6)
+    return np.all(after.min(axis=1) >= floor - 1e-6) and np.all(slid | pushed[moved] | landed[moved])
 
 
 def _balanced_slopes(x, y, reach, nearby, change):
@@ -558,8 +646,7 @@ def _local_balance(w, tip, ids, net, impacts, lip):
         return True
     unit = w.soil.density * w._dx**2
     height = net / unit
-    max_push_m = 0.30 + 0.85 / 4
-    width = int(np.ceil(max_push_m / w._dx))
+    width = int(np.ceil(_PUSH_M / w._dx))
     if not _balanced_patches(x[changed], y[changed], width, height[changed]):
         return False
     active = np.flatnonzero(changed)
@@ -631,14 +718,17 @@ def _terrain_events(w, failures):
     d = mj.MjData(w.model)
     reach = {0.1: 1, 0.05: 2, 0.025: 8}[dx]
     radius = np.sqrt(2) * reach * dx
+    bucket = None if w._parts is None else _steel(w)
     prev = None
     air = 0.0
     for frame, row in enumerate(w._frames):
         d.qpos[:] = row[: w.model.nq]
         mj.mj_fwdKinematics(w.model, d)
         centres = np.stack((d.qpos[:3], d.body("bucket").xpos, d.site("bucket_tip").xpos))
+        body = d.body("bucket")
+        steel = None if bucket is None else bucket @ body.xmat.reshape(3, 3).T + body.xpos
         if prev is None:
-            prev = centres
+            prev, prior = centres, steel
             continue
         a, b = w._offsets[frame : frame + 2]
         cells = w._cells[a:b]
@@ -661,9 +751,11 @@ def _terrain_events(w, failures):
                 nearby |= (distance <= extent + radius + travel) & (
                     level + extent + travel >= prev[k, 2]
                 )
+            landed = np.zeros(len(x), bool)
             if landing is not None:
                 margin = 0.30 + radius
-                nearby |= np.all((xy >= landing[0] - margin) & (xy <= landing[1] + margin), axis=1)
+                landed = np.all((xy >= landing[0] - margin) & (xy <= landing[1] + margin), axis=1)
+                nearby |= landed
             for group in np.array_split(
                 np.flatnonzero(~nearby), 1 + np.count_nonzero(~nearby) // 4096
             ):
@@ -675,6 +767,13 @@ def _terrain_events(w, failures):
             if not nearby.all() and not _balanced_slopes(x, y, reach, nearby, change):
                 failures.append(f"Unbalanced slope transfer at frame {frame}")
                 return
+            if bucket is not None:
+                scraped = _scraped(w, ground, np.stack((prior, steel)), xy, reach)
+                levels = np.column_stack((height[x, y], compaction[x, y])), values
+                soil = levels, heights[a:b], scraped, landed, reach
+                if not _reshaped(w, ground, x, y, *soil):
+                    failures.append(f"Unexplained change within a column at frame {frame}")
+                    return
             height[x, y], compaction[x, y] = values.T
             _lay(w, ground, cells, heights[a:b])
         cut, _, spill, dump = row[-12:-8] - w._frames[frame - 1, -12:-8]
@@ -683,7 +782,7 @@ def _terrain_events(w, failures):
         land = prior_air + spill + dump - air
         if not _balanced_transfers(w, prev[2], exchange, impacts, cut, land):
             failures.append(f"Unbalanced local soil transfer at frame {frame}")
-        prev = centres
+        prev, prior = centres, steel
 
 
 def _flight(w, failures):
