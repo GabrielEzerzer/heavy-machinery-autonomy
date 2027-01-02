@@ -50,6 +50,7 @@ class Flight:
     error: wp.array(dtype=int)
     spill: wp.array(dtype=int)
     began: wp.array2d(dtype=F)
+    credit: wp.array2d(dtype=F)
     layers: wp.array2d(dtype=int)
 
 
@@ -69,6 +70,7 @@ def allocate(count, dt, device):
     state.count = wp.zeros_like(state.cursor)
     state.error = wp.zeros_like(state.cursor)
     state.spill = wp.zeros_like(state.error)
+    state.credit = wp.zeros((count, slots), dtype=F, device=device)
     state.began = wp.empty((count, slots), dtype=F, device=device)
     state.layers = wp.empty_like(state.hits)
     return state
@@ -246,6 +248,7 @@ def _deposit(
     mass = state.particles[w, k, 3] / F(portions)
     scale = mass / (kg_per_m * weight)
     head = state.particles[w, k, 2] + wp.length_sq(state.velocity[w, k]) / (F(2.0) * _G)
+    head += state.credit[w, k] / (mass * _G)
     excess = (moment + F(0.5) * scale * squared) / weight - head
     spread = F(1.0)
     level = F(0.0)
@@ -290,6 +293,7 @@ def _deposit(
                 if shortfall < F(0.0):
                     spread = -shortfall / (excess - shortfall)
                 break
+    energy = mass * _G * head
     for i in range(i0, i1):
         for j in range(j0, j1):
             offset = wp.vec2(float(i) - x, float(j) - y)
@@ -300,9 +304,14 @@ def _deposit(
                     h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
                     depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
                 before = F(height[w, i, j])
+                if portions > 1:
+                    energy -= (
+                        _G * kg_per_m * depth * (before + F(0.5) * (F(compaction[w, i, j]) + depth))
+                    )
                 height[w, i, j] += float(depth)
                 if bed_change:
                     bed_change[w] += F(height[w, i, j]) - before
+    state.credit[w, k] = wp.max(F(0.0), energy) if portions > 1 else F(0.0)
     state.airborne[w] -= mass
     if portions > 1:
         state.particles[w, k, 3] -= mass
@@ -343,6 +352,7 @@ def resolve(
         return
     for j in range(n):
         state.layers[w, state.hits[w, j]] = 0
+        state.credit[w, state.hits[w, j]] = F(0.0)
     g = wp.vec3d(F(0.0), F(0.0), -_G)
     clock = F(0.0)
     while n > 0 and state.error[w] == 0:
@@ -453,6 +463,7 @@ def clear(mask: wp.array(dtype=wp.bool), state: Flight):
     if mask[w]:
         for axis in range(4):
             state.particles[w, k, axis] = F(0.0)
+        state.credit[w, k] = F(0.0)
         state.velocity[w, k] = wp.vec3d()
         state.outward[w, k] = wp.vec2()
         if k == 0:
