@@ -31,6 +31,16 @@ _MATHS = """
 #define MUL(a, b) __fmul_rn(a, b)
 #define ADD(a, b) __fadd_rn(a, b)
 #define LESS(a, b, c, d) fmaf(a, b, -__fmul_rn(c, d))
+#define SUM(n, start, next, end) \\
+    if (lane < min(32 / n, ARM - 2) * n) { \\
+        const int g = 1 + lane / n, c = lane % n; \\
+        const bool all = g == 1; \\
+        float sum = start; \\
+        WP_PRAGMA_UNROLL \\
+        for (int k = 2; k <= JOINTS; ++k) \\
+            if (k < ARM ? k > g : all) sum = next; \\
+        end; \\
+    }
     auto turn = [](const float* u, const float* v, float* r) {
         float w = F(u[3], -v[3], F(u[2], -v[2], LESS(u[0], v[0], u[1], v[1])));
         float x = F(u[3], -v[2], F(u[2], v[3], F(u[0], v[1], MUL(u[1], v[0]))));
@@ -87,7 +97,7 @@ _MATHS = """
 """
 
 _STEP = """
-    __shared__ float Q[V], P[B][6], W[B][4];
+    __shared__ float Q[V], T[B * 3], W[B][4];
     const int b = lane, size = b == 1 ? JOINTS : b > 1 && b < ARM ? ARM - b : 1;
     const bool body = b < B, steel = b > 0 && b <= JOINTS, arm = b < ARM, dof = b < V;
     float numbers[25];
@@ -117,28 +127,30 @@ _STEP = """
     }
     if (dof) Q[lane] = speed;
     __syncwarp();
-    auto step = [&](const float* x, const float* a, const float* t, bool bent) {
-        float r[3];
-        rotate(x, q, 0, r);
-        for (int i = 0; i < 3; ++i) p[i] = ADD(r[i], p[i]);
-        turn(q, a, before);
-        if (bent) {
-            for (int i = 0; i < 3; ++i) p[i] = ADD(p[i], 0.0f);
-            turn(before, t, q);
-        } else {
-            for (int i = 0; i < 4; ++i) q[i] = before[i];
+    WP_PRAGMA_NO_UNROLL
+    for (int s = 2; s < ARM; ++s) {
+        const bool last = s == ARM - 1;
+        if (b > 1 && (last ? body : arm && b > s)) {
+            float x[3], a[4], t[4], r[3];
+            for (int i = 0; i < 3; ++i) x[i] = last ? pos[i] : POS[s][i];
+            for (int i = 0; i < 4; ++i) {
+                a[i] = last ? quat[i] : QUAT[s][i];
+                t[i] = last ? bend[i] : W[s][i];
+            }
+            rotate(x, q, 0, r);
+            for (int i = 0; i < 3; ++i) p[i] = ADD(r[i], p[i]);
+            turn(q, a, before);
+            if (steel) {
+                for (int i = 0; i < 3; ++i) p[i] = ADD(p[i], 0.0f);
+                turn(before, t, q);
+            } else {
+                for (int i = 0; i < 4; ++i) q[i] = before[i];
+            }
+            unit(q, false);
         }
-        unit(q, false);
-    };
-    WP_PRAGMA_UNROLL
-    for (int s = 2; s < ARM - 1; ++s)
-        if (arm && b > s) {
-            float t[4] = {W[s][0], W[s][1], W[s][2], W[s][3]};
-            step(POS[s], QUAT[s], t, true);
-        }
+    }
     if (body) {
         float r[3], t[4];
-        if (b > 1) step(pos, quat, bend, steel);
         if (b > 1 && steel) {
             rotate(hinge, before, 1, axis);
             for (int i = 0; i < 3; ++i) anchor[i] = p[i];
@@ -158,34 +170,30 @@ _STEP = """
     }
     __syncwarp();
     float centre[3] = {com[0], com[1], com[2]};
-    {
-        float sum[3];
-        for (int i = 0; i < 3; ++i) sum[i] = b > JOINTS ? F(mass, centre[i], 0.0f) : 0.0f;
-        WP_PRAGMA_UNROLL
-        for (int k = 1; k <= JOINTS; ++k)
-            WP_PRAGMA_UNROLL
-            for (int i = 0; i < 3; ++i) {
-                float x = XIPOS[k * 3 + i];
-                if (k >= b && k < b + size) sum[i] = F(MASS[k], x, sum[i]);
-            }
-        if (body && b > 0)
-            for (int i = 0; i < 3; ++i) {
-                com[i] = whole < 1e-15f ? centre[i] : sum[i] / whole;
-                SUBTREE_COM[b * 3 + i] = com[i];
-            }
-    }
+    if (body)
+        for (int i = 0; i < 3; ++i) T[b * 3 + i] = F(mass, centre[i], 0.0f);
     __syncwarp();
-    if (b == 0) {
-        for (int i = 0; i < 3; ++i) com[i] = MUL(centre[i], mass);
+    SUM(3, T[g * 3 + c], F(MASS[k], XIPOS[k * 3 + c], sum), T[g * 3 + c] = sum)
+    __syncwarp();
+    if (body && b > 0)
+        for (int i = 0; i < 3; ++i) {
+            float sum = T[b * 3 + i];
+            com[i] = whole < 1e-15f ? centre[i] : sum / whole;
+            SUBTREE_COM[b * 3 + i] = com[i];
+        }
+    __syncwarp();
+    if (lane < 3) {
+        float sum = MUL(XIPOS[lane], MASS[0]);
         WP_PRAGMA_UNROLL
         for (int k = 1; k < B; k = k == 1 ? JOINTS + 1 : k + 1)
-            for (int i = 0; i < 3; ++i) com[i] = F(WHOLE[k], SUBTREE_COM[k * 3 + i], com[i]);
-        for (int i = 0; i < 3; ++i) { com[i] = com[i] / whole; SUBTREE_COM[i] = com[i]; }
+            sum = F(WHOLE[k], SUBTREE_COM[k * 3 + lane], sum);
+        SUBTREE_COM[lane] = sum / WHOLE[0];
     }
+    __syncwarp();
     if (body) {
         float d[3];
         for (int i = 0; i < 3; ++i) {
-            if (steel) com[i] = SUBTREE_COM[3 + i];
+            if (steel || b == 0) com[i] = SUBTREE_COM[steel ? 3 + i : i];
             d[i] = ADD(centre[i], -com[i]);
         }
         auto row = [&](int u, int v) {
@@ -224,60 +232,38 @@ _STEP = """
         }
     }
     __syncwarp();
-    {
-        float sum[10];
-        WP_PRAGMA_UNROLL
-        for (int i = 0; i < 10; ++i) sum[i] = own[i];
-        WP_PRAGMA_UNROLL
-        for (int k = 2; k <= JOINTS; ++k)
-            WP_PRAGMA_UNROLL
-            for (int i = 0; i < 10; ++i) {
-                float x = CINERT[k * 10 + i];
-                if (k > b && k < b + size) sum[i] = ADD(sum[i], x);
-            }
-        WP_PRAGMA_UNROLL
-        for (int i = 0; i < 10; ++i) if (body) CRB[b * 10 + i] = sum[i];
+    WP_PRAGMA_UNROLL
+    for (int i = 0; i < 10; ++i) {
+        float x = CINERT[(b == ARM - 2 ? b + 1 : 0) * 10 + i];
+        if (body) CRB[b * 10 + i] = b == ARM - 2 ? ADD(own[i], x) : own[i];
     }
+    __syncwarp();
+    SUM(10, CINERT[g * 10 + c], ADD(sum, CINERT[k * 10 + c]), CRB[g * 10 + c] = sum)
     float v[6], u[6], a[6];
     WP_PRAGMA_UNROLL
     for (int i = 0; i < 6; ++i) { v[i] = 0.0f; u[i] = 0.0f; a[i] = ACC[i]; }
-    auto join = [&](const float* c, float w, bool turns, float* out) {
-        float t[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        if (turns) {
-            float x[3], y[3];
-            cross(u, c, t); cross(u + 3, c, x); cross(u, c + 3, y);
-            for (int i = 0; i < 3; ++i) t[i + 3] = ADD(x[i], y[i]);
-        }
-        WP_PRAGMA_UNROLL
-        for (int i = 0; i < 6; ++i) {
-            v[i] = F(c[i], w, v[i]);
-            a[i] = F(t[i], w, a[i]);
-            if (out) out[i] = t[i];
-        }
-    };
     if (steel) {
-        WP_PRAGMA_UNROLL
-        for (int s = 0; s < ARM + 3; ++s) {
-            float c[6], w = Q[s];
-            WP_PRAGMA_UNROLL
-            for (int i = 0; i < 6; ++i) c[i] = CDOF[s * 6 + i];
-            if (s == 3 || s > 5) {
+        WP_PRAGMA_NO_UNROLL
+        for (int s = 0; s < ARM + 4; ++s) {
+            const bool last = s == ARM + 3;
+            if (last ? b > 1 : s < 6 || (arm && b > s - 4)) {
+                float c[6], t[6], x[3], y[3];
                 WP_PRAGMA_UNROLL
-                for (int i = 0; i < 6; ++i) if (s < 6 || (arm && b > s - 4)) u[i] = v[i];
-            }
-            if (s < 6) {
-                float t[6];
-                join(c, w, s > 2, t);
+                for (int i = 0; i < 6; ++i) {
+                    c[i] = last ? mine[i] : CDOF[s * 6 + i];
+                    if (s == 3 || s > 5) u[i] = v[i];
+                }
+                const float w = Q[last ? b + 4 : s];
+                cross(u, c, t); cross(u + 3, c, x); cross(u, c + 3, y);
+                for (int i = 0; i < 3; ++i) t[i + 3] = ADD(x[i], y[i]);
                 WP_PRAGMA_UNROLL
-                for (int i = 0; i < 6; ++i) if (b == 1) CDOF_DOT[s * 6 + i] = t[i];
-            } else if (arm && b > s - 4) {
-                join(c, w, true, nullptr);
+                for (int i = 0; i < 6; ++i) {
+                    if (s < 3) t[i] = 0.0f;
+                    v[i] = F(c[i], w, v[i]);
+                    a[i] = F(t[i], w, a[i]);
+                    if (last || b == 1) CDOF_DOT[(last ? b + 4 : s) * 6 + i] = t[i];
+                }
             }
-        }
-        if (b > 1) {
-            WP_PRAGMA_UNROLL
-            for (int i = 0; i < 6; ++i) u[i] = v[i];
-            join(mine, Q[b + 4], true, CDOF_DOT + b * 6 + 24);
         }
     }
     float f[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -294,30 +280,21 @@ _STEP = """
         }
         WP_PRAGMA_UNROLL
         for (int i = 0; i < 6; ++i) {
-            P[b][i] = f[i];
+            CFRC_INT[b * 6 + i] = f[i];
             CVEL[b * 6 + i] = v[i];
             CACC[b * 6 + i] = a[i];
         }
     }
     __syncwarp();
-    WP_PRAGMA_UNROLL
-    for (int k = 2; k <= JOINTS; ++k)
-        WP_PRAGMA_UNROLL
-        for (int i = 0; i < 6; ++i) {
-            float x = P[k][i];
-            if (k > b && k < b + size) f[i] = ADD(f[i], x);
-        }
-    WP_PRAGMA_UNROLL
-    for (int i = 0; i < 6; ++i) if (body && b > 0) CFRC_INT[b * 6 + i] = f[i];
+    SUM(6, CFRC_INT[g * 6 + c], ADD(sum, CFRC_INT[k * 6 + c]), T[g * 6 + c] = sum)
     __syncwarp();
-    if (b == 0) {
-        float sum[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (lane < 6 * (ARM - 2)) CFRC_INT[lane + 6] = T[lane + 6];
+    __syncwarp();
+    if (lane < 6) {
+        float sum = 0.0f;
         WP_PRAGMA_UNROLL
-        for (int k = 1; k < B; k = k == 1 ? JOINTS + 1 : k + 1)
-            WP_PRAGMA_UNROLL
-            for (int i = 0; i < 6; ++i) sum[i] = ADD(sum[i], CFRC_INT[k * 6 + i]);
-        WP_PRAGMA_UNROLL
-        for (int i = 0; i < 6; ++i) CFRC_INT[i] = sum[i];
+        for (int k = 1; k < B; k = k == 1 ? JOINTS + 1 : k + 1) sum = ADD(sum, CFRC_INT[k * 6 + lane]);
+        CFRC_INT[lane] = sum;
     }
     if (dof) {
         const int e = lane, k = e < 6 ? 1 : e - 4, last = e < ARM + 4 ? e : 6;
@@ -335,7 +312,7 @@ _STEP = """
         WP_PRAGMA_UNROLL
         for (int i = 0; i < 6; ++i) s = F(c[i], r[i], s);
         MASSES[place + last] = ADD(s, numbers[23]);
-        WP_PRAGMA_UNROLL
+        WP_PRAGMA_NO_UNROLL
         for (int j = 0; j < ARM + 3; ++j) {
             s = 0.0f;
             WP_PRAGMA_UNROLL
@@ -353,6 +330,7 @@ _STEP = """
 #undef MUL
 #undef ADD
 #undef LESS
+#undef SUM
 """
 
 
