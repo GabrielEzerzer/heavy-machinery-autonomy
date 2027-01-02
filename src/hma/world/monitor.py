@@ -483,8 +483,7 @@ def _overlap(
     if side > 1:
         above = wp.max(uneven[w], 0.0)
     found = _highest(h, link, centre[b], half[b], dx, w)
-    top = found[0] + above - known
-    if top <= found[1]:
+    if found[0] + above - known <= found[1]:
         return
     n = h.shape[1] * side
     width = dx / float(side)
@@ -494,8 +493,6 @@ def _overlap(
     for start in range(first[b], last + 1, _GROUP):
         for q in range(_GROUP):
             p = wp.transform_point(link, points[wp.min(start + q, last)])
-            if p[2] > top + _CLEAR:
-                continue
             x = wp.clamp(p[0] / width + 0.5 * float(n - 1), 0.0, float(n - 1))
             y = wp.clamp(p[1] / width + 0.5 * float(n - 1), 0.0, float(n - 1))
             if b < runners:
