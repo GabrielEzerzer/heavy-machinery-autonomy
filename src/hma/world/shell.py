@@ -33,6 +33,8 @@ _FINDERS = 32768
 _WARPS = 1024
 STEEL_BLOCK = STEEL_GROUP = 16
 _SEARCHERS = 32
+_ROOT2 = math.sqrt(2.0)
+_Parts = wp.types.vector(length=_SAMPLES, dtype=wp.float32)
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
 _Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
@@ -74,6 +76,9 @@ class _Bed:
     adhesion: float
     cohesion: float
     elastic: float
+    rise: float
+    slide: float
+    slides: int
     flow: wp.array3d(dtype=wp.vec2l)
     depth: wp.array3d(dtype=float)
     relief: wp.array3d(dtype=float)
@@ -707,6 +712,47 @@ def _commit(
 
 
 @wp.func
+def _slump(bed: _Bed, w: int, i: int, j: int):
+    """Let soil above repose run between the parts of a column, as it does between columns."""
+    n = bed.height.shape[1]
+    if i < 0 or j < 0 or i >= n or j >= n:
+        return
+    parts = _Parts()
+    mean, top = bed.subcells[w, i, j, _SAMPLES], bed.height[w, i, j]
+    low, high = wp.float32(wp.inf), wp.float32(-wp.inf)
+    for k in range(_SAMPLES):
+        parts[k] = bed.subcells[w, i, j, k]
+        low, high = wp.min(low, parts[k]), wp.max(high, parts[k])
+    if high - low <= bed.rise:
+        return
+    for k in range(_SAMPLES):
+        parts[k] = _surface(parts[k], mean, top)
+    moved = wp.int32(0)
+    for _ in range(bed.slides):
+        after = parts
+        for k in range(_SAMPLES):
+            row, col = k // _SIDE, k % _SIDE
+            for way in range(4):
+                x, y = row + wp.min(way, 1), col + wp.where(way == 0, 1, way - 2)
+                if x >= _SIDE or y < 0 or y >= _SIDE:
+                    continue
+                near = wp.where(way == 0 or way == 2, 1.0, _ROOT2)
+                delta = parts[k] - parts[x * _SIDE + y]
+                excess = wp.abs(delta) - bed.rise * near
+                if excess > 0.0:
+                    amount = wp.round(excess * bed.slide * wp.where(near > 1.0, 0.5, 1.0) * _UNITS)
+                    amount = wp.sign(delta) * amount / _UNITS
+                    after[k] -= amount
+                    after[x * _SIDE + y] += amount
+                    moved = 1
+        parts = after
+    if moved != 0:
+        for k in range(_SAMPLES):
+            bed.subcells[w, i, j, k] = parts[k]
+        bed.subcells[w, i, j, _SAMPLES] = top
+
+
+@wp.func
 def _gather(bed: _Bed, w: int, lane: int, felt: _Sum):
     """Add what the lanes of a warp felt to their site. Whole numbers add up in any order."""
     for axis in range(12):
@@ -891,6 +937,11 @@ def _shift(
         for k in range(lane, _LANES, lanes):
             _put(parts, k, _commit(bed, pose, bed_change, w, k))
         _wait()
+    if bed.parts > 1:
+        wide = side // bed.parts
+        start = _start(pose[w, 1], bed.dx, bed.height.shape[1], wide)
+        for k in range(lane, wide * wide, lanes):
+            _slump(bed, w, start[0] + k // wide, start[1] + k % wide)
     if lane != 0:
         return
     total, resistance = wp.spatial_vector(), wp.spatial_vector()
@@ -966,6 +1017,12 @@ class Shell:
         bed.adhesion = soil.adhesion
         bed.cohesion = soil.cohesion
         bed.elastic = soil.yield_pressure / soil.stiffness
+        from hma.world.avalanche import _DIFFUSIVITY, _SLIP_DEPTH
+
+        bed.rise = cell * (soil.friction + soil.cohesion / (soil.density * 9.81 * _SLIP_DEPTH))
+        rate = _DIFFUSIVITY * dt / (2 * cell**2)
+        bed.slides = math.ceil(8 * rate)
+        bed.slide = rate / bed.slides
         bed.flow = wp.zeros(shape, dtype=wp.vec2l, device=device)
         bed.depth = wp.zeros(shape, dtype=float, device=device)
         bed.relief = wp.zeros(shape, dtype=float, device=device)
