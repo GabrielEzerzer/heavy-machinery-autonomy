@@ -44,6 +44,7 @@ _ENERGY = 1 << 27
 _WORK = 1 << 26
 _BLOCK = 32
 _EDGE = 4, 4
+_WALK = 16
 _FACE = 16, 2
 _GROUP = 8
 _PART = 1024
@@ -538,7 +539,9 @@ def _along(
     next_x, next_y = ahead_x * step_x, ahead_y * step_y
     deepest = wp.float32(0.0)
     start = wp.float32(0.0)
-    while start < 1.0:
+    pieces = wp.int32(0)
+    while start < 1.0 and pieces < _WALK:
+        pieces += 1
         stop = wp.min(wp.min(next_x, next_y), 1.0)
         p, q = a + start * d, a + stop * d
         m = 0.5 * (p + q)
