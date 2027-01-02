@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+SAMPLES = 16
+
 
 def provenance(device):
     root = Path(__file__).resolve().parent
@@ -53,14 +55,31 @@ def read_provenance(data, *, required):
 
 
 class Trace:
+    """What changed in each frame, with the contact cells of every wide column that changed."""
+
     def __init__(self, initial):
         self.previous = np.stack((initial.ravel(), np.zeros(initial.size, np.float32)))
+        self.parts = np.repeat(initial.reshape(-1, 1), SAMPLES, axis=1)
         self.frames, self.samples, self.cells, self.values = [], [], [], []
+        self.contact = []
         self.cut_cells, self.cut_kg = [], []
         self.packets, self.slots, self.velocities = [], [], []
 
     def append(
-        self, q, v, ctrl, oil, inventory, loads, wrench, height, compaction, packets, vel, cut_kg
+        self,
+        q,
+        v,
+        ctrl,
+        oil,
+        inventory,
+        loads,
+        wrench,
+        height,
+        compaction,
+        packets,
+        vel,
+        cut_kg,
+        parts=None,
     ):
         self.frames.append(np.concatenate((q, v, ctrl, inventory, loads, wrench)).astype(float))
         self.samples.append(oil.copy())
@@ -69,11 +88,18 @@ class Trace:
         self.packets.append(packets[ids])
         self.velocities.append(vel[ids])
         h, c = height.ravel(), compaction.ravel()
-        changed = np.flatnonzero((self.previous[0] != h) | (self.previous[1] != c)).astype(np.int32)
+        moved = (self.previous[0] != h) | (self.previous[1] != c)
+        if parts is not None:
+            parts = parts.reshape(-1, SAMPLES)
+            moved |= (self.parts != parts).any(axis=1)
+        changed = np.flatnonzero(moved).astype(np.int32)
         values = np.column_stack((h[changed], c[changed]))
         self.previous[:, changed] = values.T
         self.cells.append(changed)
         self.values.append(values)
+        if parts is not None:
+            self.parts[changed] = parts[changed]
+            self.contact.append(parts[changed])
         cut = np.flatnonzero(cut_kg).astype(np.int32)
         self.cut_cells.append(cut)
         self.cut_kg.append(cut_kg.ravel()[cut])
@@ -82,7 +108,9 @@ class Trace:
         def offsets(rows):
             return np.cumsum([0, *map(len, rows)])
 
+        contact = dict(parts=np.vstack(self.contact)) if self.contact else {}
         return dict(
+            **contact,
             frames=self.frames,
             oil=self.samples,
             cells=np.concatenate(self.cells),

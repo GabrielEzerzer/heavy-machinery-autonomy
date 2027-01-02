@@ -7,6 +7,7 @@ import numpy as np
 import warp as wp
 
 from hma.machine.mass import GAUGE, SHOE_WIDTH, TRACK_HEIGHT, TUMBLER
+from hma.world import column
 from hma.world.faults import MachineFault
 from hma.world.material import SAND
 from hma.world.surface import CELL_SIZES
@@ -264,6 +265,12 @@ class Terrain:
             self.shell.reset(mask)
             self.payload.reset(mask)
             self.slopes.reset(mask)
+
+    def contact_cells(self):
+        """The heights within every column, where a column is divided."""
+        if self.shell.bed.parts == 1:
+            return None
+        return column.spread(self.height, self.tool._subcells)
 
     def _check_pose(self):
         wp.launch(

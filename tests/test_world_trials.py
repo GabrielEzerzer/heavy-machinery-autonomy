@@ -545,6 +545,7 @@ def test_contact_screen_matches_independent_mesh_interpolation():
     w.reset([job])
     world = w._cpu
     world.height[:] = job.bed(w.dx) + world.data.site("bucket_tip").xpos[2] + 0.35
+    world.ground = world.height.repeat(4, axis=0).repeat(4, axis=1)
     w._terrain.height.assign(world.height[None])
     w._terrain._pose_cpu(world.data)
     w._screen.observe()

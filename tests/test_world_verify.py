@@ -36,6 +36,7 @@ _ARRAYS = {
     "offsets": "_offsets",
     "cells": "_cells",
     "values": "_values",
+    "parts": "_parts",
     "cut_cells": "_cut_cells",
     "cut_kg": "_cut_kg",
     "cut_offsets": "_cut_offsets",
@@ -214,11 +215,14 @@ def _edit(data, frame, cell, kg, until=None):
         row = values[earlier][-1] if earlier.any() else np.zeros(2, np.float32)
         position = a + np.searchsorted(cells[a:b], cell)
         cells = np.insert(cells, position, cell)
-        values = np.insert(values, position, row, axis=0)
+        parts = data["parts"]
+        parts = np.insert(parts, position, parts[earlier][-1] if earlier.any() else 0, axis=0)
+        values, data["parts"] = np.insert(values, position, row, axis=0), parts
         owner = np.insert(owner, position, at)
         offsets[at + 1 :] += 1
     span = (cells == cell) & (owner >= frame) & (owner < (until or len(offsets)))
     values[span, 0] += np.float32(kg / _KG)
+    data["parts"][span] += np.float32(kg / _KG)
     data["cells"], data["values"] = cells, values
 
 
@@ -631,6 +635,7 @@ def test_missing_deposit_is_detected_before_next_update_restores_column(recordin
     drop = a + np.flatnonzero(restored & (gain > 0.1) & (gain < 0.001 * w.inventory[0]))[0]
     data["cells"] = np.delete(data["cells"], drop)
     data["values"] = np.delete(data["values"], drop, axis=0)
+    data["parts"] = np.delete(data["parts"], drop, axis=0)
     data["offsets"][frame + 1 :] -= 1
     failures = _found(checks._terrain_events, _load(world, data))
     assert failures == [f"Unbalanced local soil transfer at frame {i}" for i in (frame, frame + 1)]
@@ -643,7 +648,8 @@ def test_pile_must_form_near_landing(recording, world):
     for a, b in zip(data["offsets"][:-1], data["offsets"][1:], strict=True):
         order = np.argsort(cells[a:b])
         cells[a:b] = cells[a:b][order]
-        data["values"][a:b] = data["values"][a:b][order]
+        for key in ("values", "parts"):
+            data[key][a:b] = data[key][a:b][order]
     failures = _found(checks._terrain_events, _load(world, data))
     assert [_kind(f) for f in failures] == ["Landing away from deposit"]
 
@@ -724,7 +730,8 @@ def test_overlapping_landing_and_cut(pickup, cut_offset, deposit_offset, valid):
     )
     errors = []
     exchange = checks._exchange(w, 1, cells, values[:, 0] * dx**2 * _SAND.density)
-    checks._landing(w, 1, w.height, cells, values, checks._impacts(w, 1), exchange, errors)
+    high, highest = w.height.copy(), values[:, 0]
+    checks._landing(w, 1, high, cells, highest, checks._impacts(w, 1), exchange, errors)
     assert errors == ([] if valid else ["Landing away from deposit at frame 1"])
     if valid and pickup:
         tip = np.array([0.025, 0.025 + dx * cut_offset, 0])

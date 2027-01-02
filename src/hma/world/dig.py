@@ -16,10 +16,11 @@ from hma.world.clearance import Clearance
 from hma.world.cycle import _signature
 from hma.world.excavator import POSES
 from hma.world.material import SOILS
-from hma.world.recording import Trace, provenance
+from hma.world.recording import SAMPLES, Trace, provenance
 from hma.world.surface import CELL_SIZES, update_surface
 
 FPS = 32
+_SIDE = 4
 
 
 def _target(swing, reach, height, pitch):
@@ -102,7 +103,7 @@ class Dig:
         self.device = device if replay is None else "Replay"
         self.job = None
         self.summary = {}
-        self._slots = None
+        self._slots = self._parts = self.ground = None
         self._cut_offsets = self._cut_cells = self._cut_kg = None
         self._frames = self._mean_velocity = self._velocity_sum = None
         self.batch = None
@@ -177,6 +178,8 @@ class Dig:
         if self._frames is not None:
             if self.job is not None:
                 self.height[:] = self.job.bed(self._dx)
+            if self._parts is not None:
+                self.ground = self.height.repeat(_SIDE, axis=0).repeat(_SIDE, axis=1)
             self._restore(0)
         else:
             if self.batch is not None:
@@ -334,6 +337,7 @@ class Dig:
                     self.compaction,
                     *self._air[0],
                     *t.take_cuts(),
+                    None if (parts := self.terrain.contact_cells()) is None else parts[0],
                 )
                 velocities.extend(self.take_velocity(self.hz // FPS))
                 if self.finished:
@@ -414,6 +418,8 @@ class Dig:
                 self._offsets, self._cells, self._values = (
                     a[prefix + k] for k in ("offsets", "cells", "values")
                 )
+                if prefix + "parts" in a:
+                    self._parts = a[prefix + "parts"]
                 keys = [prefix + k for k in ("cut_offsets", "cut_cells", "cut_kg")]
                 if any(k in a for k in keys):
                     if any(a.files.count(k) != 1 for k in keys):
@@ -455,6 +461,15 @@ class Dig:
             or np.any((values[:, 1] < 0) | (values[:, 1] > 0.201))
         ):
             raise ValueError("Invalid excavation recording")
+        parts = self._parts
+        if parts is not None and (
+            parts.shape != (cells.size, SAMPLES)
+            or parts.dtype != np.float32
+            or not np.isfinite(parts).all()
+            or np.any(parts < -2 - 1e-5)
+            or np.any(np.abs(parts.mean(axis=1, dtype=float) - values[:, 0]) > 1e-5)
+        ):
+            raise ValueError("Invalid heights within soil columns")
         mean = self._mean_velocity
         if mean is not None and (
             mean.shape != (count, self.model.nv)
@@ -525,3 +540,8 @@ class Dig:
             indices = self._cells[change]
             self.height.ravel()[indices] = self._values[change, 0]
             self.compaction.ravel()[indices] = self._values[change, 1]
+            if self._parts is not None:
+                n = len(self.height)
+                row, col = np.divmod(indices, n)
+                within = self._parts[change].reshape(-1, _SIDE, _SIDE)
+                self.ground.reshape(n, _SIDE, n, _SIDE)[row, :, col] = within

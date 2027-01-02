@@ -151,7 +151,7 @@ A nonzero exit indicates a failed check or an invalid input. Investigate changes
 
 New recordings set `resistance_includes_weight` to false. Replay keeps the original `peak_resistance_n` and reports the flag as true for recordings with a peak but no flag. The earliest recordings lack both force and work measurements. Reference comparisons reject peaks measured under different definitions. To compare with a new run, record the reference again. A same-device rerun of an old trial can differ in the summary even if every recorded pose agrees.
 
-When `inspect_wall` is true, inspect the reported frames and nearby frames at quarter speed. Compare the nearest-column peak at `nearest_frame` with the interpolated peak at `depth_frame`. The fraction counts mesh vertices at the peak interpolated depth, without weighting by area. At a sharp edge, an isolated vertex can lie below a high neighbour. Check whether a steel face crosses intact material without moving it or meeting resistance. A warning needs a recorded explanation or a fix.
+When `inspect_wall` is true, inspect the reported frames and nearby frames at quarter speed. Compare the nearest-cell peak at `nearest_frame` with the interpolated peak at `depth_frame`. The fraction counts mesh vertices at the peak interpolated depth, without weighting by area. At a sharp edge, an isolated vertex can lie below a high neighbour. Check whether a steel face crosses intact material without moving it or meeting resistance. A warning needs a recorded explanation or a fix.
 
 ## Compare a rewrite on the graphics card
 

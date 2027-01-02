@@ -4,6 +4,8 @@ A column no wider than a contact cell is moved as a whole.
 
 import warp as wp
 
+wp.set_module_options({"enable_backward": False})
+
 SIDE = 4
 SAMPLES = SIDE**2
 CELL = 0.025
@@ -37,3 +39,20 @@ def ground(
     i, j = row // SIDE, col // SIDE
     k = (row % SIDE) * SIDE + col % SIDE
     return surface(subcells[w, i, j, k], subcells[w, i, j, SAMPLES], height[w, i, j])
+
+
+@wp.kernel
+def _spread(
+    height: wp.array3d(dtype=float),
+    subcells: wp.array4d(dtype=float),
+    out: wp.array4d(dtype=float),
+):
+    w, i, j, k = wp.tid()
+    out[w, i, j, k] = surface(subcells[w, i, j, k], subcells[w, i, j, SAMPLES], height[w, i, j])
+
+
+def spread(height, subcells):
+    """The heights of the contact cells within every column."""
+    out = wp.empty((*height.shape, SAMPLES), dtype=float, device=height.device)
+    wp.launch(_spread, out.shape, [height, subcells, out], device=height.device)
+    return out.numpy()

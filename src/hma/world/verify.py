@@ -29,22 +29,35 @@ _STRAY_KG = 0.05
 _STRAY_TOTAL_KG = 1.0
 
 
+def _ground(w):
+    """The bed that steel and falling soil meet, and the width of its cells."""
+    h = w.height if w.ground is None else w.ground
+    return h, w._dx * len(w.height) / len(h)
+
+
+def _buried(w):
+    x, y, z = w.particles[:, :3].T
+    h, dx = _ground(w)
+    i, j = np.floor((np.array([x, y]) + 10) / dx).astype(int).clip(0, len(h) - 1)
+    return (z < h[i, j] - w._dx).any()
+
+
 def _overlap(w, name):
     geom = w.data.geom(name)
     mesh = w.model.mesh(w.model.geom(name).dataid[0])
     start = mesh.vertadr[0]
     vertices = w.model.mesh_vert[start : start + mesh.vertnum[0]]
     points = vertices @ geom.xmat.reshape(3, 3).T + geom.xpos
-    n = len(w.height)
-    xy = points[:, :2] / w._dx + (n - 1) / 2
+    h, dx = _ground(w)
+    n = len(h)
+    xy = points[:, :2] / dx + (n - 1) / 2
     if np.any((xy < -0.5) | (xy >= n - 0.5)):
         raise ValueError(f"{name} outside the bed at frame {w.index}")
     i, j = np.floor(xy + 0.5).astype(int).T
-    nearest = w.height[i, j] - points[:, 2]
+    nearest = h[i, j] - points[:, 2]
     xy = xy.clip(0, n - 1)
     i, j = np.minimum(xy.astype(int), n - 2).T
     u, v = xy.T - [i, j]
-    h = w.height
     low = (1 - u) * h[i, j] + u * h[i + 1, j]
     high = (1 - u) * h[i, j + 1] + u * h[i + 1, j + 1]
     depth = (1 - v) * low + v * high - points[:, 2]
@@ -384,9 +397,7 @@ def _pass(w, number, failures):
         if w.stage.startswith("Swing") and abs(w.inventory[1] - held) > 0.1:
             failures.append(f"Load changed in swing at frame {w.index}")
         if w.airborne > 0:
-            x, y, z = w.particles[:, :3].T
-            i, j = np.floor((np.array([x, y]) + 10) / w._dx).astype(int).clip(0, len(w.height) - 1)
-            if np.any(z < w.height[i, j] - w._dx):
+            if _buried(w):
                 failures.append(f"Airborne material underground at frame {w.index}")
             pile = w.earthwork()["delivered_kg"] - start_pile
             emitted = w.inventory[3] - start_release
@@ -429,7 +440,7 @@ def _near(points, targets):
     return local
 
 
-def _landing(w, frame, height, cells, values, impacts, exchange, failures):
+def _landing(w, frame, high, cells, highest, impacts, exchange, failures):
     """Check vanished slots against the ground before and after the recorded interval."""
     start, end, landed = impacts
     if not len(end):
@@ -437,14 +448,12 @@ def _landing(w, frame, height, cells, values, impacts, exchange, failures):
     dx = w._dx
     lo = np.minimum(start, end)[:, :2]
     hi = np.maximum(start, end)[:, :2]
-    first = np.floor((lo + 10) / dx).astype(int).clip(0, len(height) - 1)
-    last = np.floor((hi + 10) / dx).astype(int).clip(0, len(height) - 1)
+    first = np.floor((lo + 10) / dx).astype(int).clip(0, len(high) - 1)
+    last = np.floor((hi + 10) / dx).astype(int).clip(0, len(high) - 1)
     areas = [(slice(x, u + 1), slice(y, v + 1)) for (x, y), (u, v) in zip(first, last, strict=True)]
-    top = np.array([height[area].max() for area in areas])
-    old = height.ravel()[cells]
-    height.ravel()[cells] = values[:, 0]
-    top = np.maximum(top, [height[area].max() for area in areas])
-    height.ravel()[cells] = old
+    top = np.array([high[area].max() for area in areas])
+    high.ravel()[cells] = highest
+    top = np.maximum(top, [high[area].max() for area in areas])
     if np.any(np.minimum(start[:, 2], end[:, 2]) > top + dx):
         failures.append(f"Packet disappeared above ground at frame {frame}")
     ids, net, gross = exchange
@@ -562,6 +571,8 @@ def _terrain_events(w, failures):
     n = len(w.height)
     height = w.height.copy()
     compaction = w.compaction.copy()
+    high = w.height.copy()
+    highest = w._values[:, 0] if w._parts is None else w._parts.max(axis=1)
     d = mj.MjData(w.model)
     reach = {0.1: 1, 0.05: 2, 0.025: 8}[dx]
     radius = np.sqrt(2) * reach * dx
@@ -583,7 +594,7 @@ def _terrain_events(w, failures):
         exchange = _exchange(w, frame, cells, change * dx**2 * w.soil.density)
         impacts = _impacts(w, frame)
         before = len(failures)
-        landing = _landing(w, frame, height, cells, values, impacts, exchange, failures)
+        landing = _landing(w, frame, high, cells, highest[a:b], impacts, exchange, failures)
         if len(failures) > before:
             return
         if len(cells):
@@ -623,6 +634,7 @@ def _terrain_events(w, failures):
                 failures.append(f"Unbalanced slope transfer at frame {frame}")
                 return
             height[x, y], compaction[x, y] = values.T
+            high[x, y] = highest[a:b]
         cut, _, spill, dump = row[-12:-8] - w._frames[frame - 1, -12:-8]
         start, end = w._packet_offsets[frame : frame + 2]
         prior_air, air = air, w._packets[start:end, 3].sum()
@@ -731,11 +743,7 @@ def _events(w, failures):
                 if unsupported == 1 + int(np.ceil(0.1 * FPS)):
                     failures.append(f"Missing track support at frame {i}")
             if len(w.particles):
-                x, y, z = w.particles[:, :3].T
-                a, b = (
-                    np.floor((np.array([x, y]) + 10) / w._dx).astype(int).clip(0, len(w.height) - 1)
-                )
-                if (z < w.height[a, b] - w._dx).any():
+                if _buried(w):
                     failures.append(f"Airborne material underground at frame {i}")
                 start, end = w._packet_offsets[i : i + 2]
                 prior = w._slots[w._packet_offsets[i - 1] : start]

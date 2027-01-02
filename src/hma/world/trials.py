@@ -69,6 +69,8 @@ def _has_trace(data, count, steps, declared):
     }
     if declared or any("_cut_" in key for key in channels):
         fields.update(("cut_offsets", "cut_cells", "cut_kg"))
+    if any(key.endswith("_parts") for key in channels):
+        fields.add("parts")
     expected = {f"w{i}_{field}" for i in range(count) for field in fields}
     missing = (expected | {"signals"}).difference(data.files)
     if missing:
@@ -399,12 +401,14 @@ class Trials:
                 a.numpy()
                 for a in (t.tool.inventory, t.tracks.loads, t.wrench, t.height, t.compaction)
             ]
-            soil, cuts = t.tool.packets(), t.tool.take_cuts()
+            soil, cuts, parts = t.tool.packets(), t.tool.take_cuts(), t.contact_cells()
             self._velocities.append(self._engine.take_velocity(self.hz // FPS))
             for i, trace in enumerate(self._traces):
                 inv, loads, wrench, h, c = (a[i] for a in raw)
                 air, cut = soil[i], cuts[i]
-                trace.append(q[i], v[i], ctrl[i], oil[i], inv, loads, wrench[1], h, c, *air, cut)
+                within = None if parts is None else parts[i]
+                state = q[i], v[i], ctrl[i], oil[i], inv, loads, wrench[1], h, c
+                trace.append(*state, *air, cut, within)
             self._signals.append(np.stack([np.r_[p["timestamp"], vector(p)] for p in packets]))
         return packets
 

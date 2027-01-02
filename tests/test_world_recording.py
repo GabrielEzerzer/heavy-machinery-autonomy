@@ -192,6 +192,7 @@ def test_finish_requires_local_transfer_even_within_machine_reach(
     insert = at + np.searchsorted(w._cells[at:], cells)
     w._cells = np.insert(w._cells, insert, cells)
     w._values = np.insert(w._values, insert, [[-0.125, 0], [0.125, 0]], axis=0)
+    w._parts = np.insert(w._parts, insert, [[-0.125], [0.125]], axis=0)
     w._offsets[-1] += 2
     w._validate()
     w.step(len(w.commands))
@@ -642,6 +643,7 @@ def test_contact_missed_by_the_recorded_summary(trace):
         h = ground + rise * np.array([1, -0.25, -0.25, -0.25, -0.25]) if frame == 5 else ground
         world._cells = np.insert(world._cells, at, ids)
         world._values = np.insert(world._values, at, np.column_stack([h, np.zeros(5)]), axis=0)
+        world._parts = np.insert(world._parts, at, h[:, None], axis=0)
         world._offsets[frame + 1 :] += 5
     world._validate()
     world.reset()

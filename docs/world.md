@@ -62,7 +62,7 @@ python -m hma.world --scene dig --record ../dig.npz
 python -m hma.world --scene dig --replay ../dig.npz
 ```
 
-Record to a new path. Replay needs only the base install with compatible model and package versions. It restores the material, machine, changed columns and falling soil at 32 Hz. Recordings without a material use reference sand. Older 71 s recordings still play with their original motion and instantaneous deposits.
+Record to a new path. Replay needs only the base install with compatible model and package versions. It restores the material, machine, changed columns and falling soil at 32 Hz. On 100 and 50 mm cells it also restores the 16 contact cells within every changed column, so the replay checks measure steel and landing soil against the ground they met. Older recordings hold only the column heights. Recordings without a material use reference sand. Older 71 s recordings still play with their original motion and instantaneous deposits.
 
 The viewer draws the contact heights at cell centres. The flat border is scenery. Track loads are vertical reactions. Tool force includes the carried weight and inertial reaction. Readings come from the final physics step of each frame. Released and spilled masses are cumulative. Some of that material can still be in flight.
 

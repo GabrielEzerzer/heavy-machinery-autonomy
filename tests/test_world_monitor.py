@@ -249,6 +249,7 @@ def test_unsupported_berm_contact_is_rejected(part, i, j, height):
 
 def _every_sample(screen, height, pose, dx):
     """The deepest overlap of each link with every sample tested, none skipped."""
+    dx *= 200 / len(height)
     points, first, parts = (screen._inputs[i].numpy() for i in (3, 4, 7))
     owner = np.repeat(parts, np.diff(first))
     edge = height.shape[0] - 1
@@ -265,7 +266,7 @@ def _every_sample(screen, height, pose, dx):
     return depths
 
 
-@pytest.mark.parametrize("ground", ["flat", "slope", "heap"])
+@pytest.mark.parametrize("ground", ["flat", "slope", "heap", "rough"])
 @pytest.mark.parametrize("part", [1, 2, 3, 4])
 def test_skipping_clear_steel_never_misses_a_touch(ground, part):
     w = Dig(device="cpu", dx=0.1)
@@ -283,7 +284,13 @@ def test_skipping_clear_steel_never_misses_a_touch(ground, part):
             height[:] = 0.6 * x - 0.4 * y
         elif ground == "heap":
             height[:] = 1.5 * np.exp(-((x - pose[part, 0]) ** 2 + (y - pose[part, 1]) ** 2))
-        rest = _every_sample(screen, height, pose, 0.1)[part]
+        cells = height.repeat(4, axis=0).repeat(4, axis=1)
+        if ground == "rough":
+            within = rng.uniform(-0.1, 0.1, (200, 200, 16)).astype(np.float32)
+            terrain.tool._subcells.numpy()[0, :, :, :16] = within
+            terrain.tool.uneven.numpy()[0] = within.max()
+            cells += within.reshape(200, 200, 4, 4).swapaxes(1, 2).reshape(800, 800)
+        rest = _every_sample(screen, cells, pose, 0.1)[part]
         for sink in (-0.01, -1e-4, 1e-4, 0.01):
             pose[part, 2] = rest - sink
             terrain.height.numpy()[0], terrain.pose.numpy()[0] = height, pose

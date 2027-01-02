@@ -7,6 +7,7 @@ import warp as wp
 
 from hma.machine.collision import link_triangles
 from hma.world.clearance import CLEARANCE_BIT
+from hma.world.column import ground
 from hma.world.faults import MachineFault, UnconfirmedLimit
 from hma.world.gpu_hydraulic import (
     AUXILIARY,
@@ -430,6 +431,7 @@ def _reached(
     e: wp.vec3,
     dx: float,
     known: float,
+    uneven: float,
     w: int,
 ):
     """Whether any soil a sample in the box can read may stand deeper in the box than is known."""
@@ -447,7 +449,7 @@ def _reached(
     left = wp.min(int(wp.clamp(y - reach[1] / dx, 0.0, edge)), n - 2)
     bottom = wp.min(int(wp.clamp(x + reach[0] / dx, 0.0, edge)), n - 2) + 1
     right = wp.min(int(wp.clamp(y + reach[1] / dx, 0.0, edge)), n - 2) + 1
-    low = p[2] - reach[2] + known
+    low = p[2] - reach[2] + known - uneven
     width = right + 1 - left
     cells = width * (bottom + 1 - top)
     for start in range(0, cells, _GROUP):
@@ -473,6 +475,9 @@ def _overlap(
     runners: int,
     peak: wp.array2d[float],
     guard: wp.array[int],
+    subcells: wp.array4d[float],
+    uneven: wp.array[float],
+    side: int,
 ):
     w, b = wp.tid()
     part = parts[b]
@@ -482,23 +487,35 @@ def _overlap(
         known = peak[w, 1]
         if b < runners:
             known = wp.min(known, peak[w, 0])
-    if not _reached(h, link, centre[b], half[b], dx, known, w):
+    above = wp.float32(0.0)
+    if side > 1:
+        above = wp.max(uneven[w], 0.0)
+    if not _reached(h, link, centre[b], half[b], dx, known, above, w):
         return
-    n = h.shape[1]
+    n = h.shape[1] * side
+    width = dx / float(side)
     nearest = wp.float32(0.0)
     deepest = wp.float32(0.0)
     last = first[b + 1] - 1
     for start in range(first[b], last + 1, _GROUP):
         for q in range(_GROUP):
             p = wp.transform_point(link, points[wp.min(start + q, last)])
-            x = wp.clamp(p[0] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
-            y = wp.clamp(p[1] / dx + 0.5 * float(n - 1), 0.0, float(n - 1))
+            x = wp.clamp(p[0] / width + 0.5 * float(n - 1), 0.0, float(n - 1))
+            y = wp.clamp(p[1] / width + 0.5 * float(n - 1), 0.0, float(n - 1))
             if b < runners:
-                level = h[w, int(x + 0.5), int(y + 0.5)] - p[2]
+                level = ground(h, subcells, side, w, int(x + 0.5), int(y + 0.5)) - p[2]
                 nearest = wp.where(level > nearest, level, nearest)
             i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
-            low = wp.lerp(h[w, i, j], h[w, i + 1, j], x - float(i))
-            high = wp.lerp(h[w, i, j + 1], h[w, i + 1, j + 1], x - float(i))
+            low = wp.lerp(
+                ground(h, subcells, side, w, i, j),
+                ground(h, subcells, side, w, i + 1, j),
+                x - float(i),
+            )
+            high = wp.lerp(
+                ground(h, subcells, side, w, i, j + 1),
+                ground(h, subcells, side, w, i + 1, j + 1),
+                x - float(i),
+            )
             depth = wp.lerp(low, high, y - float(j)) - p[2]
             deepest = wp.where(depth > deepest, depth, deepest)
     if nearest > 0.0:
@@ -547,6 +564,7 @@ def _blocks(points):
 class ContactScreen:
     """Screen bucket faces and unsupported links against the bed before each soil update.
 
+    Steel is measured on the contact cells that push it.
     Neighbouring samples share a box, and a box that is clear of the soil below it is skipped.
     """
 
@@ -587,6 +605,9 @@ class ContactScreen:
             len(groups[0]),
             self.peak,
             self.guard,
+            terrain.tool._subcells,
+            terrain.tool.uneven,
+            terrain.shell.bed.parts,
         ]
 
     def observe(self):
