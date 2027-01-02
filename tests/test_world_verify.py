@@ -540,6 +540,10 @@ def _buried(world, data):
     _packets(data, _quiet_flight(data))[:, 2] -= 1
 
 
+def _buried_cut(world, data):
+    _packet(data, _AT["Cut 1"] + 1, (0.02, 0.02, -0.3), 0.01)
+
+
 def _scraped(world, data):
     frame = _quiet_flight(data)
     w = _at(world, data, frame)
@@ -587,6 +591,7 @@ _PASS = [
     (_early_release, _SAND, {"Missing swing to receiving area"}),
     (_detached, _SAND, {"Release away from bucket"}),
     (_gained, _SAND, {"Load changed in swing"}),
+    (_buried_cut, _SAND, {"Airborne material underground"}),
     (_buried, _SAND, {"Airborne material underground"}),
     (_scraped, _SAND, {"Airborne material underground"}),
     (_hidden_landing, _SAND, {"Delivery and flight disagree"}),
@@ -607,6 +612,25 @@ def test_each_pass_check_rejects_only_its_damage(world, recording, damage, soil,
     damage(world, data)
     failures = _found(_pass, _load(world, data, soil), 1)
     assert {_kind(f) for f in failures} == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("hit", [False, True])
+def test_packet_must_land_where_it_crosses_the_raised_soil(reverse, hit):
+    w = SimpleNamespace(_dx=0.1, height=np.zeros((200, 200)))
+    ground = np.zeros((800, 800))
+    start = np.array([[0.01, 0.01, 0.14]])
+    end = np.array([[0.09, 0.08, 0.14]])
+    if reverse:
+        start, end = end, start
+    cells = np.array([100 * 200 + 100])
+    parts = np.zeros((1, 16))
+    parts[0, 5 if hit else 3] = 0.15
+    exchange = (cells, np.array([0.15]), None)
+    failures = []
+    impacts = start, end, np.array([0.15])
+    checks._landing(w, 1, ground, cells, parts, impacts, exchange, failures)
+    assert failures == ([] if hit else ["Packet disappeared above ground at frame 1"])
 
 
 def test_packet_above_bed_cannot_vanish(recording):
