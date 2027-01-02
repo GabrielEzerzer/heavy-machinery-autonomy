@@ -391,9 +391,28 @@ def test_cells_around_the_bucket_wait_until_it_leaves(device):
     assert _steepest(bed.advance(160), 0.025) < 0.5774 * 1.005
 
 
-def test_ground_no_one_has_disturbed_keeps_the_slope_of_its_columns(device):
+@pytest.mark.parametrize("dx", [0.1, 0.05])
+def test_isolated_step_settles_with_or_without_tiny_roughness(device, dx):
+    step = np.zeros((48, 48))
+    step[24:28, 24:28] = 0.55 * dx
+    results = []
+    for jitter in (0, 0.0001):
+        ground = step.copy()
+        ground[24, 24:26] += [jitter, -jitter]
+        bed = Divided(device, dx, ground)
+        mass, energy = bed.mass(), bed.energy()
+        results.append(bed.advance(8))
+        assert bed.mass() == pytest.approx(mass, abs=1e-6)
+        assert bed.energy() <= energy
+    np.testing.assert_allclose(*results, atol=0.0001)
+    assert _steepest(results[0], dx / 4) < _steepest(step, dx / 4) / 2
+
+
+@pytest.mark.parametrize("jitter", [0, 0.0001])
+def test_ground_no_one_has_disturbed_keeps_the_slope_of_its_columns(device, jitter):
     x = np.indices((24, 24))[0]
     level = np.kron(0.05 * x, np.ones((4, 4)))
+    level[48, 48:50] += [jitter, -jitter]
     bed = Divided(device, 0.1, level)
     before = bed.h.numpy().copy()
     bed.advance(8)
