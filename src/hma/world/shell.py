@@ -35,6 +35,8 @@ _WARP = 32
 _FINDERS = 32768
 _WARPS = 1024
 STEEL_BLOCK = STEEL_GROUP = 16
+_BLOCK = 16
+_CLEAR = 1.0e-4
 _SEARCHERS = 32
 _ROOT2 = math.sqrt(2.0)
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
@@ -71,6 +73,8 @@ class _Bed:
     areas: wp.array(dtype=wp.vec3)
     spans: wp.array(dtype=_Span)
     probes: wp.array2d(dtype=wp.vec4)
+    centre: wp.array(dtype=wp.vec3)
+    half: wp.array(dtype=wp.vec4)
     stored: wp.array2d(dtype=float)
     stiffness: float
     weight: float
@@ -88,6 +92,7 @@ class _Bed:
     depth: wp.array3d(dtype=float)
     relief: wp.array3d(dtype=float)
     steel: wp.array3d(dtype=float)
+    tops: wp.array3d(dtype=float)
     out: wp.array3d(dtype=int)
     gain: wp.array3d(dtype=int)
     has_stored: wp.array(dtype=int)
@@ -96,6 +101,8 @@ class _Bed:
     near: wp.array(dtype=int)
     moved: wp.array(dtype=int)
     felt: wp.array2d(dtype=wp.int64)
+    charged: wp.array2d(dtype=int)
+    blocks: wp.array(dtype=wp.vec2i)
     listed: wp.array2d(dtype=int)
     count: wp.array(dtype=int)
     yielding: wp.array2d(dtype=int)
@@ -182,11 +189,16 @@ def _samples(model, spacing):
     return points, area[face] * weight[:, None]
 
 
-def _steel(points, count, device):
-    """Order the samples along a Z-shaped curve, so that a block of them lies close together."""
+def _curve(points):
+    """The order of points along a Z-shaped curve."""
     place = np.floor((points - points.min(axis=0)) / 0.004).astype(np.int64)
     code = sum(((place >> bit) & 1) << (3 * bit + 2 - np.arange(3)) for bit in range(10))
-    points = points[np.argsort(code.sum(axis=1), kind="stable")]
+    return np.argsort(code.sum(axis=1), kind="stable")
+
+
+def _steel(points, count, device):
+    """Order the samples so that a block of them lies close together."""
+    points = points[_curve(points)]
     points = np.pad(points, ((0, -len(points) % STEEL_BLOCK), (0, 0)), mode="edge")
     block = points.reshape(-1, STEEL_BLOCK, 3).astype(float)
     low, high = block.min(axis=1), block.max(axis=1)
@@ -369,6 +381,40 @@ def _off(bed: _Bed, at: wp.vec3):
 
 
 @wp.func
+def _top(bed: _Bed, m: _Motion, w: int, low: wp.vec2i, high: wp.vec2i):
+    """The highest soil in the groups of contact cells that hold these first and last ones."""
+    last = _cells(bed) - 1
+    first = wp.vec2i(wp.max(m.start[0], 0) // _SIDE, wp.max(m.start[1], 0) // _SIDE)
+    top = wp.float32(-_DEPTH)
+    for i in range(wp.max(low[0], 0) // _SIDE, wp.min(high[0], last) // _SIDE + 1):
+        for j in range(wp.max(low[1], 0) // _SIDE, wp.min(high[1], last) // _SIDE + 1):
+            u, v = i - first[0], j - first[1]
+            if u < 0 or v < 0 or u >= bed.tops.shape[1] or v >= bed.tops.shape[2]:
+                return wp.inf
+            top = wp.max(top, bed.tops[w, u, v])
+    return top
+
+
+@wp.func
+def _near(bed: _Bed, m: _Motion, w: int, b: int):
+    """Whether any panel of a block may be in soil."""
+    half = bed.half[b]
+    size = wp.vec3(half[0], half[1], half[2])
+    centre = m.turn @ bed.centre[b]
+    low = wp.transform_get_translation(m.bucket)[2] + centre[2]
+    low -= wp.dot(wp.abs(m.turn[2]), size) + half[3] + _CLEAR
+    if low >= m.upper:
+        return False
+    at = _place(bed, m, centre)
+    reach = 0.5 * (m.width - 1.0)
+    x = (wp.dot(wp.abs(m.turn[0]), size) + _CLEAR) / bed.cell
+    y = (wp.dot(wp.abs(m.turn[1]), size) + _CLEAR) / bed.cell
+    first = wp.vec2i(int(wp.floor(at[0] - x - reach)), int(wp.floor(at[1] - y - reach)))
+    last = wp.vec2i(int(wp.floor(at[0] + x - reach)), int(wp.floor(at[1] + y - reach)))
+    return low < _top(bed, m, w, first, last + wp.vec2i(m.size - 1, m.size - 1))
+
+
+@wp.func
 def _touches(bed: _Bed, m: _Motion, w: int, k: int):
     """Whether a panel may be in soil or has energy to give back."""
     if bed.stored[w, k] != 0.0:
@@ -383,12 +429,17 @@ def _touches(bed: _Bed, m: _Motion, w: int, k: int):
     n = _cells(bed)
     left = int(wp.floor(at[0] - 0.5 * (m.width - 1.0)))
     back = int(wp.floor(at[1] - 0.5 * (m.width - 1.0)))
-    top = wp.float32(-_DEPTH)
+    if under < -_DEPTH:
+        return True
+    far = wp.vec2i(left + m.size - 1, back + m.size - 1)
+    if under >= _top(bed, m, w, wp.vec2i(left, back), far):
+        return False
     for c in range(m.size * m.size):
         row, col = left + c % m.size, back + c // m.size
         if row >= 0 and row < n and col >= 0 and col < n:
-            top = wp.max(top, _ground(bed, w, row, col))
-    return under < top
+            if under < _ground(bed, w, row, col):
+                return True
+    return False
 
 
 @wp.func
@@ -576,6 +627,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     new_stored = wp.clamp(energy - work, 0.0, capacity)
     if new_stored != 0.0:
         bed.stored[w, k] = new_stored
+        bed.charged[w, k // _BLOCK] = 1
         out.stored = 1
     breakout = wp.max(0.0, area[2]) * bed.cohesion
     breakout += down * bed.adhesion
@@ -729,8 +781,8 @@ def _commit(
 
 
 @wp.func
-def _nearby(bed: _Bed, bucket: wp.transform):
-    """First and last columns around the bucket in which slides follow the contact cells."""
+def _around(bed: _Bed, bucket: wp.transform):
+    """The box on the ground that the bucket stands over."""
     low, high = wp.vec2(wp.inf, wp.inf), wp.vec2(-wp.inf, -wp.inf)
     for k in range(8):
         corner = wp.vec3(
@@ -741,14 +793,46 @@ def _nearby(bed: _Bed, bucket: wp.transform):
         p = wp.transform_point(bucket, corner)
         low = wp.min(low, wp.vec2(p[0], p[1]))
         high = wp.max(high, wp.vec2(p[0], p[1]))
+    return wp.vec4(low[0], low[1], high[0], high[1])
+
+
+@wp.func
+def _nearby(bed: _Bed, bucket: wp.transform):
+    """First and last columns around the bucket in which slides follow the contact cells."""
+    box = _around(bed, bucket)
     n = bed.height.shape[1]
     half = 0.5 * float(n)
     return wp.vec4i(
-        wp.max(0, int(wp.floor(low[0] / bed.dx + half)) - 1),
-        wp.max(0, int(wp.floor(low[1] / bed.dx + half)) - 1),
-        wp.min(n, int(wp.floor(high[0] / bed.dx + half)) + 2),
-        wp.min(n, int(wp.floor(high[1] / bed.dx + half)) + 2),
+        wp.max(0, int(wp.floor(box[0] / bed.dx + half)) - 1),
+        wp.max(0, int(wp.floor(box[1] / bed.dx + half)) - 1),
+        wp.min(n, int(wp.floor(box[2] / bed.dx + half)) + 2),
+        wp.min(n, int(wp.floor(box[3] / bed.dx + half)) + 2),
     )
+
+
+@wp.func
+def _peaks(bed: _Bed, m: _Motion, w: int, lane: int, lanes: int):
+    """Note the highest soil in every group of contact cells under the bucket."""
+    box, n = _around(bed, m.bucket), _cells(bed)
+    half, margin = 0.5 * float(n), m.size + 1
+    first, last = wp.vec2i(), wp.vec2i()
+    for axis in range(2):
+        start = wp.max(m.start[axis], 0) // _SIDE
+        low = int(wp.floor(box[axis] / bed.cell + half)) - margin
+        high = int(wp.floor(box[axis + 2] / bed.cell + half)) + margin
+        first[axis] = wp.clamp(low, 0, n - 1) // _SIDE
+        last[axis] = wp.min(wp.clamp(high, 0, n - 1) // _SIDE, start + bed.tops.shape[1] - 1)
+        first[axis] = wp.max(first[axis], start)
+    rows, cols = wp.max(0, last[0] - first[0] + 1), wp.max(0, last[1] - first[1] + 1)
+    for k in range(lane, rows * cols, lanes):
+        i, j = first[0] + k // cols, first[1] + k % cols
+        top = wp.float32(-_DEPTH)
+        for part in range(_SIDE * _SIDE):
+            row, col = i * _SIDE + part // _SIDE, j * _SIDE + part % _SIDE
+            if row < n and col < n:
+                top = wp.max(top, _ground(bed, w, row, col))
+        u = i - wp.max(m.start[0], 0) // _SIDE
+        bed.tops[w, u, j - wp.max(m.start[1], 0) // _SIDE] = top
 
 
 @wp.func
@@ -843,6 +927,7 @@ def _approach(
             bed.yields[w] = 0
             bed.motion[w] = _motion(bed, pose, velocity, w, peak)
             bed.sites[wp.atomic_add(bed.dealt, 0, 1)] = w
+        _peaks(bed, _motion(bed, pose, velocity, w, peak), w, lane, lanes)
     elif bed.has_stored[w] != 0:
         for k in range(lane, bed.points.shape[0], lanes):
             bed.stored[w, k] = 0.0
@@ -852,12 +937,25 @@ def _approach(
 
 
 @wp.kernel
+def _sift(bed: _Bed, lanes: int):
+    """List the blocks of every site with panels that may be in soil or have energy."""
+    blocks = bed.centre.shape[0]
+    for item in range(wp.tid(), bed.dealt[0] * blocks, lanes):
+        w, b = bed.sites[item // blocks], item % blocks
+        charged = bed.charged[w, b] != 0
+        if charged:
+            bed.charged[w, b] = 0
+        if charged or _near(bed, bed.motion[w], w, b):
+            bed.blocks[wp.atomic_add(bed.dealt, 3, 1)] = wp.vec2i(w, b)
+
+
+@wp.kernel
 def _find(bed: _Bed, lanes: int):
-    """List the panels of every site that may be in soil or have energy to give back."""
-    panels = bed.points.shape[0]
-    for item in range(wp.tid(), bed.dealt[0] * panels, lanes):
-        w, k = bed.sites[item // panels], item % panels
-        if _touches(bed, bed.motion[w], w, k):
+    """List the panels of these blocks that may be in soil or have energy to give back."""
+    for item in range(wp.tid(), bed.dealt[3] * _BLOCK, lanes):
+        block = bed.blocks[item // _BLOCK]
+        w, k = block[0], block[1] * _BLOCK + item % _BLOCK
+        if k < bed.points.shape[0] and _touches(bed, bed.motion[w], w, k):
             bed.listed[w, wp.atomic_add(bed.count, w, 1)] = k
 
 
@@ -958,7 +1056,7 @@ def _shift(
     lanes, side = wp.block_dim(), bed.flow.shape[1]
     parts = wp.tile_empty(shape=_LANES, dtype=float, storage="shared")
     if w == 0:
-        for k in range(lane, 3, lanes):
+        for k in range(lane, bed.dealt.shape[0], lanes):
             bed.dealt[k] = 0
     if lane == 0 and bed.parts > 1:
         bed.zone[w] = wp.vec4i()
@@ -1040,7 +1138,9 @@ class Shell:
         parts = _parts(dx)
         cell = dx / parts
         dense = _samples(model, min(cell / 2, _YIELD_DEPTH / 3))
-        points, areas, spans, probes = _panels(*dense, cell / 2)
+        panels = _panels(*dense, cell / 2)
+        order = _curve(panels[0])
+        points, areas, spans, probes = (values[order] for values in panels)
         steel = np.unique(dense[0].astype(np.float32), axis=0)
         self.steel = _steel(steel, count, device)
         self.probes = wp.array(probes, dtype=wp.vec4, device=device)
@@ -1065,6 +1165,7 @@ class Shell:
             bed.subcells, bed.uneven = tool._subcells, tool.uneven
         bed.points, bed.areas, bed.stored = self.points, self.areas, self.stored
         bed.spans, bed.probes = self.spans, self.probes
+        self.enclose()
         bed.stiffness = soil.stiffness
         bed.weight = soil.density * 9.81
         bed.friction = soil.steel_friction
@@ -1085,6 +1186,10 @@ class Shell:
         bed.depth = wp.zeros(shape, dtype=float, device=device)
         bed.relief = wp.zeros(shape, dtype=float, device=device)
         bed.steel = wp.full(shape, wp.inf, dtype=float, device=device)
+        tops = side * parts // _SIDE + 2
+        bed.tops = wp.zeros((count, tops, tops), dtype=float, device=device)
+        bed.charged = wp.ones((count, len(bed.centre)), dtype=int, device=device)
+        bed.blocks = wp.empty(bed.charged.size, dtype=wp.vec2i, device=device)
         bed.out = wp.zeros(shape, dtype=int, device=device)
         bed.gain = wp.zeros(shape, dtype=int, device=device)
         bed.busy = wp.ones(count, dtype=int, device=device)
@@ -1098,13 +1203,23 @@ class Shell:
         bed.moved = wp.zeros(count, dtype=int, device=device)
         bed.felt = wp.zeros((count, 12), dtype=wp.int64, device=device)
         bed.sites = wp.empty(count, dtype=int, device=device)
-        bed.dealt = wp.zeros(3, dtype=int, device=device)
+        bed.dealt = wp.zeros(4, dtype=int, device=device)
         hands = count * math.ceil(len(points) / _WARP)
         bed.hands = wp.empty(hands, dtype=wp.vec2i, device=device)
         bed.probed = wp.empty(9 * hands, dtype=wp.vec3i, device=device)
         self._cuda = wp.get_device(device).is_cuda
         self._finders = min(_FINDERS, self.stored.size) if self._cuda else 1
         self._warps = min(_WARPS, hands) if self._cuda else 1
+
+    def enclose(self):
+        """Box the panels in blocks of neighbours, with how far one reaches from its centre."""
+        bed, points = self.bed, self.points.numpy().astype(float)
+        reach = np.linalg.norm(self.spans.numpy().reshape(-1, 6), axis=1)
+        first = np.arange(0, len(points), _BLOCK)
+        low, high = np.minimum.reduceat(points, first), np.maximum.reduceat(points, first)
+        half = np.c_[0.5 * (high - low), np.maximum.reduceat(reach, first)]
+        bed.centre = wp.array(0.5 * (low + high), dtype=wp.vec3, device=self.points.device)
+        bed.half = wp.array(half, dtype=wp.vec4, device=self.points.device)
 
     def apply(self, height, compaction, pose, velocity, wrench):
         """Share the panels of all sites, so that one deep in soil does not keep others waiting."""
@@ -1113,6 +1228,7 @@ class Shell:
         site = {"dim": len(self.stored), "block_dim": _LANES if self._cuda else 1, "device": device}
         warp = {"dim": warps, "block_dim": _WARP if self._cuda else 1, "device": device}
         wp.launch_tiled(_approach, inputs=[bed, pose, velocity, self._lo, self._hi], **site)
+        wp.launch(_sift, self._finders, [bed, self._finders], device=device)
         wp.launch(_find, self._finders, [bed, self._finders], device=device)
         wp.launch(_deal, len(self.stored), [bed], device=device)
         wp.launch_tiled(_feel, inputs=[bed, warps], **warp)
