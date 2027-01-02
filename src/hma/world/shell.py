@@ -936,6 +936,13 @@ def _slide(bed: _Bed, zone: wp.vec4i, start: wp.vec2i, w: int, row: int, col: in
 
 
 @wp.func
+def _turns(block: int, blocks: int, dealt: int):
+    """The first and last of the hands a warp plays, next to each other so that few change site."""
+    share = (dealt + blocks - 1) // blocks
+    return wp.vec2i(wp.min(block * share, dealt), wp.min((block + 1) * share, dealt))
+
+
+@wp.func
 def _gather(bed: _Bed, w: int, lane: int, felt: _Sum):
     """Add what the lanes of a warp felt to their site. Whole numbers add up in any order."""
     for axis in range(12):
@@ -1038,7 +1045,7 @@ def _deal(bed: _Bed):
 
 @wp.kernel
 def _feel(bed: _Bed, blocks: int):
-    """Add up what every panel feels and deal the points of those that make soil yield."""
+    """Deal the points of the panels that make soil yield, then add up what every panel feels."""
     block, lane = wp.tid()
     lanes = wp.block_dim()
     biting = wp.tile_empty(shape=_WARP, dtype=int, storage="shared")
@@ -1046,24 +1053,12 @@ def _feel(bed: _Bed, blocks: int):
     for hand in range(block, bed.dealt[1], blocks):
         w, start = bed.hands[hand][0], bed.hands[hand][1]
         m = bed.motion[w]
-        felt = _Sum()
         count = wp.min(_WARP, bed.count[w] - start)
         for k in range(lane, _WARP, lanes):
             bites = wp.int32(-1)
             if k < count and _bites(bed, m, w, bed.listed[w, start + k]):
                 bites = bed.listed[w, start + k]
             put(biting, k, bites)
-        wait()
-        for k in range(lane, _WARP, lanes):
-            if k < count:
-                out = _react(bed, m, w, bed.listed[w, start + k])
-                for axis in range(6):
-                    felt[axis] += wp.int64(wp.round(out.force[axis] * _EXACT))
-                    felt[6 + axis] += wp.int64(wp.round(out.sweep[axis] * _EXACT))
-                if out.moved != 0:
-                    bed.moved[w] = 1
-                if out.stored != 0:
-                    bed.has_stored[w] = 1
         _wait()
         found = wp.int32(0)
         for k in range(_WARP):
@@ -1085,8 +1080,30 @@ def _feel(bed: _Bed, blocks: int):
                     if k % lanes == lane:
                         bed.yielding[w, at] = biting[k]
                     at += 1
-        _gather(bed, w, lane, felt)
         _wait()
+    turns = _turns(block, blocks, bed.dealt[1])
+    site = wp.int32(-1)
+    felt = _Sum()
+    for hand in range(turns[0], turns[1]):
+        w, start = bed.hands[hand][0], bed.hands[hand][1]
+        m = bed.motion[w]
+        if w != site:
+            if site >= 0:
+                _gather(bed, site, lane, felt)
+            felt = _Sum()
+            site = w
+        for k in range(start + lane, wp.min(start + _WARP, bed.count[w]), lanes):
+            out = _react(bed, m, w, bed.listed[w, k])
+            for axis in range(6):
+                felt[axis] += wp.int64(wp.round(out.force[axis] * _EXACT))
+                felt[6 + axis] += wp.int64(wp.round(out.sweep[axis] * _EXACT))
+            if out.moved != 0:
+                bed.moved[w] = 1
+            if out.stored != 0:
+                bed.has_stored[w] = 1
+        wait()
+    if site >= 0:
+        _gather(bed, site, lane, felt)
 
 
 @wp.kernel
