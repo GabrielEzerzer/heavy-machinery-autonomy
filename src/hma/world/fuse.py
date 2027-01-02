@@ -78,7 +78,9 @@ def _written(owner, func, seen=()):
             except (NameError, AttributeError):
                 callee = None
             if isinstance(callee, wp.Function) and callee.native_snippet:
-                found.update(base(value) for value in node.args)
+                read = getattr(callee, "reads", ())
+                pairs = zip(callee.input_types, node.args, strict=True)
+                found.update(base(value) for name, value in pairs if name not in read)
             elif isinstance(callee, wp.Function) and not callee.is_builtin():
                 callee = next(iter(callee.user_overloads.values()), callee)
                 inner = _written(callee, callee.func, (*seen, owner))
