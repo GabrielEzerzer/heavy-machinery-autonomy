@@ -43,6 +43,8 @@ _MASS = 1 << 28
 _ENERGY = 1 << 27
 _WORK = 1 << 26
 _BLOCK = 32
+_EDGE = 4, 4
+_FACE = 16, 2
 _GROUP = 8
 _PART = 1024
 _Soil = wp.types.vector(length=2 * _GROUP, dtype=float)
@@ -454,6 +456,24 @@ def _highest(
     return wp.vec2(peak, p[2] - reach[2])
 
 
+@wp.func
+def _patch(h: wp.array3d[float], subcells: wp.array4d[float], side: int, w: int, i: int, j: int):
+    """The heights of four neighbouring contact cells."""
+    return wp.vec4(
+        ground(h, subcells, side, w, i, j),
+        ground(h, subcells, side, w, i + 1, j),
+        ground(h, subcells, side, w, i, j + 1),
+        ground(h, subcells, side, w, i + 1, j + 1),
+    )
+
+
+@wp.func
+def _between(patch: wp.vec4, x: float, y: float):
+    """The height between the centres of four cells, or at the nearest point among them."""
+    x, y = wp.clamp(x, 0.0, 1.0), wp.clamp(y, 0.0, 1.0)
+    return wp.lerp(wp.lerp(patch[0], patch[1], x), wp.lerp(patch[2], patch[3], x), y)
+
+
 @wp.kernel
 def _overlap(
     dx: float,
@@ -464,8 +484,6 @@ def _overlap(
     centre: wp.array[wp.vec3],
     half: wp.array[wp.vec3],
     parts: wp.array[int],
-    runners: int,
-    peak: wp.array2d[float],
     guard: wp.array[int],
     subcells: wp.array4d[float],
     uneven: wp.array[float],
@@ -474,20 +492,14 @@ def _overlap(
     w, b = wp.tid()
     part = parts[b]
     link = pose[w, part]
-    known = wp.float32(0.0)
-    if part == 1:
-        known = peak[w, 1]
-        if b < runners:
-            known = wp.min(known, peak[w, 0])
     above = wp.float32(0.0)
     if side > 1:
         above = wp.max(uneven[w], 0.0)
     found = _highest(h, link, centre[b], half[b], dx, w)
-    if found[0] + above - known <= found[1]:
+    if found[0] + above <= found[1]:
         return
     n = h.shape[1] * side
     width = dx / float(side)
-    nearest = wp.float32(0.0)
     deepest = wp.float32(0.0)
     last = first[b + 1] - 1
     for start in range(first[b], last + 1, _GROUP):
@@ -495,29 +507,161 @@ def _overlap(
             p = wp.transform_point(link, points[wp.min(start + q, last)])
             x = wp.clamp(p[0] / width + 0.5 * float(n - 1), 0.0, float(n - 1))
             y = wp.clamp(p[1] / width + 0.5 * float(n - 1), 0.0, float(n - 1))
-            if b < runners:
-                level = ground(h, subcells, side, w, int(x + 0.5), int(y + 0.5)) - p[2]
-                nearest = wp.where(level > nearest, level, nearest)
             i, j = wp.min(int(x), n - 2), wp.min(int(y), n - 2)
-            low = wp.lerp(
-                ground(h, subcells, side, w, i, j),
-                ground(h, subcells, side, w, i + 1, j),
-                x - float(i),
-            )
-            high = wp.lerp(
-                ground(h, subcells, side, w, i, j + 1),
-                ground(h, subcells, side, w, i + 1, j + 1),
-                x - float(i),
-            )
-            depth = wp.lerp(low, high, y - float(j)) - p[2]
+            patch = _patch(h, subcells, side, w, i, j)
+            depth = _between(patch, x - float(i), y - float(j)) - p[2]
             deepest = wp.where(depth > deepest, depth, deepest)
-    if nearest > 0.0:
-        wp.atomic_max(peak, w, 0, nearest)
     if deepest > 0.0:
-        if part == 1:
-            wp.atomic_max(peak, w, 1, deepest)
+        wp.atomic_or(guard, w, 1 << (part - 2))
+
+
+@wp.func
+def _along(
+    h: wp.array3d[float],
+    subcells: wp.array4d[float],
+    side: int,
+    w: int,
+    a: wp.vec3,
+    b: wp.vec3,
+    nearest: bool,
+):
+    """The deepest point of an edge, walked from one line between cell centres to the next.
+
+    The ground between two lines rises and falls along the edge as a parabola. Against the nearest
+    cell the lines are the borders of the cells, and the lower end of each piece is the deepest.
+    """
+    last = h.shape[1] * side - 1
+    d = b - a
+    ahead_x = wp.where(d[0] > 0.0, wp.floor(a[0]) + 1.0 - a[0], a[0] - wp.ceil(a[0]) + 1.0)
+    ahead_y = wp.where(d[1] > 0.0, wp.floor(a[1]) + 1.0 - a[1], a[1] - wp.ceil(a[1]) + 1.0)
+    step_x, step_y = 1.0 / wp.max(wp.abs(d[0]), 1.0e-9), 1.0 / wp.max(wp.abs(d[1]), 1.0e-9)
+    next_x, next_y = ahead_x * step_x, ahead_y * step_y
+    deepest = wp.float32(0.0)
+    start = wp.float32(0.0)
+    while start < 1.0:
+        stop = wp.min(wp.min(next_x, next_y), 1.0)
+        p, q = a + start * d, a + stop * d
+        m = 0.5 * (p + q)
+        if nearest:
+            i = wp.clamp(int(wp.floor(m[0])), 0, last)
+            j = wp.clamp(int(wp.floor(m[1])), 0, last)
+            deepest = wp.max(deepest, ground(h, subcells, side, w, i, j) - wp.min(p[2], q[2]))
         else:
-            wp.atomic_or(guard, w, 1 << (part - 2))
+            i = wp.clamp(int(wp.floor(m[0])), 0, last - 1)
+            j = wp.clamp(int(wp.floor(m[1])), 0, last - 1)
+            x, y = float(i), float(j)
+            patch = _patch(h, subcells, side, w, i, j)
+            one = _between(patch, p[0] - x, p[1] - y) - p[2]
+            middle = _between(patch, m[0] - x, m[1] - y) - m[2]
+            two = _between(patch, q[0] - x, q[1] - y) - q[2]
+            deepest = wp.max(deepest, wp.max(one, two))
+            bend, rise = one + two - 2.0 * middle, two - one
+            if bend < 0.0 and wp.abs(rise) < -2.0 * bend:
+                deepest = wp.max(deepest, middle - rise * rise / (8.0 * bend))
+        if next_x <= stop:
+            next_x += step_x
+        if next_y <= stop:
+            next_y += step_y
+        start = stop
+    return deepest
+
+
+@wp.func
+def _within(
+    h: wp.array3d[float],
+    subcells: wp.array4d[float],
+    side: int,
+    w: int,
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    nearest: bool,
+):
+    """The deepest point of a face among the cell centres, or cell corners, that it covers."""
+    last = h.shape[1] * side - 1
+    corner = wp.matrix_from_rows(a, b, c)
+    low = int(wp.ceil(wp.min(a[0], wp.min(b[0], c[0]))))
+    high = int(wp.floor(wp.max(a[0], wp.max(b[0], c[0]))))
+    deepest = wp.float32(0.0)
+    for i in range(wp.max(low, 0), wp.min(high, last) + 1):
+        x = float(i)
+        left, right = wp.vec2(wp.inf, 0.0), wp.vec2(-wp.inf, 0.0)
+        for k in range(3):
+            p, q = corner[k], corner[(k + 1) % 3]
+            if (p[0] <= x) != (q[0] <= x):
+                t = (x - p[0]) / (q[0] - p[0])
+                at = wp.vec2(wp.lerp(p[1], q[1], t), wp.lerp(p[2], q[2], t))
+                if at[0] < left[0]:
+                    left = at
+                if at[0] > right[0]:
+                    right = at
+        if left[0] > right[0]:
+            continue
+        for j in range(wp.max(int(wp.ceil(left[0])), 0), wp.min(int(wp.floor(right[0])), last) + 1):
+            t = (float(j) - left[0]) / wp.max(right[0] - left[0], 1.0e-9)
+            z = wp.lerp(left[1], right[1], wp.clamp(t, 0.0, 1.0))
+            if nearest:
+                top = wp.max(_patch(h, subcells, side, w, wp.max(i - 1, 0), wp.max(j - 1, 0)))
+                deepest = wp.max(deepest, top - z)
+            else:
+                deepest = wp.max(deepest, ground(h, subcells, side, w, i, j) - z)
+    return deepest
+
+
+@wp.kernel
+def _steel(
+    dx: float,
+    h: wp.array3d[float],
+    pose: wp.array2d[wp.transform],
+    corners: wp.array2d[wp.vec3],
+    first: wp.array[int],
+    centre: wp.array[wp.vec3],
+    half: wp.array[wp.vec3],
+    runners: int,
+    peak: wp.array2d[float],
+    subcells: wp.array4d[float],
+    uneven: wp.array[float],
+    side: int,
+):
+    """Measure edges of bucket steel, given by two corners, or faces, given by three."""
+    w, b = wp.tid()
+    link = pose[w, 1]
+    deepest = peak[w, 1]
+    nearest = wp.float32(wp.inf)
+    if b < runners:
+        nearest = peak[w, 0]
+    found = _highest(h, link, centre[b], half[b], dx, w)
+    top = found[0]
+    if side > 1:
+        top += wp.max(uneven[w], 0.0)
+    if top - wp.min(deepest, nearest) <= found[1]:
+        return
+    width = dx / float(side)
+    middle = 0.5 * float(h.shape[1] * side - 1)
+    scale, origin = wp.vec3(1.0 / width, 1.0 / width, 1.0), wp.vec3(middle, middle, 0.0)
+    border = wp.vec3(0.5, 0.5, 0.0)
+    for s in range(first[b], first[b + 1]):
+        p = wp.cw_mul(wp.transform_point(link, corners[s, 0]), scale) + origin
+        q = wp.cw_mul(wp.transform_point(link, corners[s, 1]), scale) + origin
+        r = q
+        if corners.shape[1] == 3:
+            r = wp.cw_mul(wp.transform_point(link, corners[s, 2]), scale) + origin
+        most = top - wp.min(p[2], wp.min(q[2], r[2])) + _CLEAR
+        if not most <= deepest:
+            if corners.shape[1] == 2:
+                deepest = wp.max(deepest, _along(h, subcells, side, w, p, q, False))
+            else:
+                deepest = wp.max(deepest, _within(h, subcells, side, w, p, q, r, False))
+        if not most <= nearest:
+            p, q, r = p + border, q + border, r + border
+            if corners.shape[1] == 2:
+                nearest = wp.max(nearest, _along(h, subcells, side, w, p, q, True))
+            else:
+                nearest = wp.max(nearest, _within(h, subcells, side, w, p, q, r, True))
+    if b < runners and nearest > peak[w, 0]:
+        wp.atomic_max(peak, w, 0, nearest)
+    if deepest > peak[w, 1]:
+        wp.atomic_max(peak, w, 1, deepest)
 
 
 def _surface(faces, spacing):
@@ -545,66 +689,108 @@ def _house(geom, spacing):
     return geom.pos + np.vstack(surfaces)
 
 
-def _blocks(points):
-    """Halve the samples along their longest side until every block is small."""
-    if len(points) <= _BLOCK:
-        return [points]
-    points = points[np.argsort(points[:, np.ptp(points, axis=0).argmax()], kind="stable")]
-    half = -(-len(points) // (2 * _BLOCK)) * _BLOCK
-    return _blocks(points[:half]) + _blocks(points[half:])
+def _edges(faces):
+    """The edges of triangles, without those inside a flat face."""
+    faces = np.round(np.asarray(faces, float), 6) + 0.0
+    normal = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
+    normal /= np.linalg.norm(normal, axis=1)[:, None]
+    ends = np.stack([faces, np.roll(faces, -1, axis=1)], axis=2).reshape(-1, 2, 3)
+    far, normal = np.roll(faces, -2, axis=1).reshape(-1, 3), normal.repeat(3, axis=0)
+    turned = (np.sign(ends[:, 1] - ends[:, 0]) @ [4, 2, 1]) < 0
+    ends[turned] = ends[turned, ::-1]
+    edges, group, count = np.unique(
+        ends.reshape(-1, 6), axis=0, return_inverse=True, return_counts=True
+    )
+    group = group.reshape(-1)
+    one, two = np.argsort(group, kind="stable")[count.cumsum()[:, None] - [2, 1]].T
+    flat = count == 2
+    flat &= np.linalg.norm(np.cross(normal[one], normal[two]), axis=1) < 1e-5
+    across = np.cross(normal[one], ends[one, 1] - ends[one, 0])
+    sides = [((far[k] - ends[one, 0]) * across).sum(axis=1) for k in (one, two)]
+    return edges[~(flat & (sides[0] * sides[1] < 0))].reshape(-1, 2, 3)
+
+
+def _halved(pieces, longest):
+    """Halve edges or triangles across their longest side until no side is longer."""
+    done = []
+    while len(pieces):
+        lengths = np.linalg.norm(np.roll(pieces, -1, axis=1) - pieces, axis=2)
+        long = lengths.max(axis=1) > longest
+        done.append(pieces[~long])
+        pieces, k = pieces[long], lengths[long].argmax(axis=1)
+        row, after = np.arange(len(pieces)), (k + 1) % lengths.shape[1]
+        middle = 0.5 * (pieces[row, k] + pieces[row, after])
+        one, two = pieces.copy(), pieces.copy()
+        one[row, after] = two[row, k] = middle
+        pieces = np.concatenate([one, two])
+    return np.concatenate(done)
+
+
+def _blocks(pieces, size):
+    """Halve points, edges or triangles along their longest side until every block is small."""
+    if len(pieces) <= size:
+        return [pieces]
+    at = pieces.mean(axis=1)
+    pieces = pieces[np.argsort(at[:, np.ptp(at, axis=0).argmax()], kind="stable")]
+    half = -(-len(pieces) // (2 * size)) * size
+    return _blocks(pieces[:half], size) + _blocks(pieces[half:], size)
+
+
+def _boxed(groups, device):
+    """The pieces of every block in one array, where each block starts and the box around it."""
+    blocks = [block for g in groups for block in g]
+    corners = [b.reshape(-1, 3) for b in blocks]
+    low, high = (np.array([f(c, axis=0) for c in corners], float) for f in (np.min, np.max))
+    first = np.r_[0, np.cumsum([len(b) for b in blocks])].astype(np.int32)
+    return [
+        wp.array(np.concatenate(blocks).astype(np.float32), dtype=wp.vec3, device=device),
+        wp.array(first, dtype=int, device=device),
+        wp.array(0.5 * (low + high), dtype=wp.vec3, device=device),
+        wp.array(0.5 * (high - low), dtype=wp.vec3, device=device),
+    ]
 
 
 class ContactScreen:
     """Screen bucket faces and unsupported links against the bed before each soil update.
 
-    Steel is measured on the contact cells that push it.
-    Neighbouring samples share a box, and a box that is clear of the soil below it is skipped.
+    Bucket steel is measured exactly on the contact cells that push it. Interpolated ground is
+    deepest over a flat face at a cell centre or on an edge, so nothing else needs a look. The
+    other links are sampled. Neighbours share a box, and a box clear of the soil is skipped.
     """
 
     def __init__(self, terrain):
         from hma.world.shell import _triangles
 
-        dx = terrain.dx
-        runners, walls = (
-            _surface(np.vstack(list(_triangles(terrain.model, parts))), dx * 0.5)
-            for parts in (("runner",), ("shell", "cheek"))
-        )
+        dx, device, tool = terrain.dx, terrain.device, terrain.tool
+        side = terrain.shell.bed.parts
         groups = [
-            runners,
-            walls,
             _surface(link_triangles("arm"), dx),
             _surface(link_triangles("boom"), dx),
             _house(terrain.model.geom("house_guard"), dx),
         ]
-        groups = [_blocks(np.unique(g.astype(np.float32), axis=0)) for g in groups]
-        parts = np.repeat(np.array([1, 1, 2, 3, 4], np.int32), [len(g) for g in groups])
-        blocks = [block for g in groups for block in g]
-        low, high = (np.array([f(b, axis=0) for b in blocks], float) for f in (np.min, np.max))
-        first = np.r_[0, np.cumsum([len(b) for b in blocks])].astype(np.int32)
-        self.peak = wp.zeros((terrain.count, 2), dtype=float, device=terrain.device)
-        self.guard = wp.zeros(terrain.count, dtype=int, device=terrain.device)
-        self._shape = terrain.count, len(blocks)
-        vectors = np.vstack(blocks), 0.5 * (low + high), 0.5 * (high - low)
-        points, centre, half = (wp.array(a, wp.vec3, device=terrain.device) for a in vectors)
-        self._inputs = [
-            dx,
-            terrain.height,
-            terrain.pose,
-            points,
-            wp.array(first, dtype=int, device=terrain.device),
-            centre,
-            half,
-            wp.array(parts, dtype=int, device=terrain.device),
-            len(groups[0]),
-            self.peak,
-            self.guard,
-            terrain.tool._subcells,
-            terrain.tool.uneven,
-            terrain.shell.bed.parts,
+        groups = [_blocks(np.unique(g.astype(np.float32), axis=0)[:, None], _BLOCK) for g in groups]
+        parts = np.repeat(np.array([2, 3, 4], np.int32), [len(g) for g in groups])
+        self.peak = wp.zeros((terrain.count, 2), dtype=float, device=device)
+        self.guard = wp.zeros(terrain.count, dtype=int, device=device)
+        soil = [tool._subcells, tool.uneven, side]
+        bed = [dx, terrain.height, terrain.pose]
+        points, *boxes = _boxed(groups, device)
+        parts = wp.array(parts, dtype=int, device=device)
+        inputs = [*bed, points.flatten(), *boxes, parts, self.guard, *soil]
+        self._launches = [(_overlap, (terrain.count, len(parts)), inputs)]
+        steel = [
+            np.vstack(list(_triangles(terrain.model, names)))
+            for names in (("runner",), ("shell", "cheek"))
         ]
+        edges = [_edges(faces) for faces in steel]
+        for pieces, (span, size) in ((edges, _EDGE), (steel, _FACE)):
+            groups = [_blocks(_halved(p, span * dx / side), size) for p in pieces]
+            inputs = [*bed, *_boxed(groups, device), len(groups[0]), self.peak, *soil]
+            self._launches.append((_steel, (terrain.count, sum(map(len, groups))), inputs))
 
     def observe(self):
-        wp.launch(_overlap, self._shape, self._inputs, device=self.peak.device)
+        for kernel, shape, inputs in self._launches:
+            wp.launch(kernel, shape, inputs, device=self.peak.device)
 
     def check(self):
         flags = self.guard.numpy()
