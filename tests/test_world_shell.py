@@ -250,9 +250,10 @@ def test_slow_push_pays_to_raise_soil_onto_a_tall_contact_cell(grid):
     bed.shell.bed.slides = 0
     for panels in (bed.shell.points, bed.shell.areas, bed.shell.spans, bed.shell.probes):
         panels.zero_()
-    bed.shell.points.numpy()[0] = [1, 0, 0.68]
+    bed.shell.points.numpy()[0] = [0.1, 0, 0.68]
+    bed.shell.enclose()
     bed.shell.areas.numpy()[0] = [0.05, 0, 0]
-    bed.pose.numpy()[0, 1] = [-1, 0, -0.685, 0, 0, 0, 1]
+    bed.pose.numpy()[0, 1] = [-0.1, 0, -0.685, 0, 0, 0, 1]
     bed.v.numpy()[0, 1, 3] = 0.005
     cells = bed.shell.bed.subcells.numpy().reshape(1, *bed.h.shape[1:], 17)
     row, part = divmod(round(0.3 / (dx / 4) + 2 * bed.h.shape[1] - 0.5), 4)
@@ -388,7 +389,8 @@ def test_drag_caps_each_column_before_averaging(grid):
     assert partial == pytest.approx(deep / 2)
 
 
-def test_cheek_moves_a_single_high_contact_cell_without_flattening_its_neighbours(grid):
+@pytest.mark.parametrize("edge", [False, True])
+def test_cheek_moves_a_single_high_contact_cell_without_flattening_its_neighbours(grid, edge):
     _, dx = grid
     bed = Bed(grid)
     shell = bed.shell
@@ -399,17 +401,21 @@ def test_cheek_moves_a_single_high_contact_cell_without_flattening_its_neighbour
     shell.bed.slides = 0
     shell.probes.numpy()[0, 0] = [0, 0, 0, 1]
     shell.areas.numpy()[0] = [0, 0, -1]
-    bed.pose.numpy()[0, 1] = [dx / 8, dx / 8, 0, 0, 0, 0, 1]
+    bed.pose.numpy()[0, 1] = [dx / 8, dx / 4 if edge else dx / 8, 0, 0, 0, 0, 1]
     bed.v.numpy()[0, 1, 4] = 0.3
     mid = bed.h.shape[1] // 2
     cell = shell.bed.subcells.numpy()[0, mid, mid]
     cell[0] = 0.065
+    if edge:
+        cell[1] = -0.18
+    neighbours = cell[1:16].copy()
+    total = cell[:16].mean()
     cell[16] = bed.h.numpy()[0, mid, mid] = cell[:16].mean()
     shell.bed.uneven.numpy()[0] = cell[0] - cell[16]
     bed.apply()
     assert 0.025 <= cell[0] < 0.065 - 1e-4
-    np.testing.assert_allclose(cell[1:16], 0, atol=1e-7)
-    assert bed.h.numpy().sum() == pytest.approx(0.065 / 16, abs=1e-7)
+    np.testing.assert_allclose(cell[1:16], neighbours, atol=1e-7)
+    assert bed.h.numpy().sum() == pytest.approx(total, abs=1e-7)
     assert cell[16] == pytest.approx(cell[:16].mean(), abs=1e-7)
 
 
