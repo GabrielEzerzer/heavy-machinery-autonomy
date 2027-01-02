@@ -420,7 +420,8 @@ class Newton:
     The engine's launches up to the first search direction are noted and left out. One kernel does
     them all where the engine would multiply that direction by the inertia matrix. After a line
     search a site that has already met one of the cheaper stopping tests is done whatever its next
-    direction would be, so that one is left out.
+    direction would be, so that one is left out. A recorded step reads places each time it runs, so
+    whoever keeps the recording keeps that array too.
     """
 
     def __init__(self, model, data):

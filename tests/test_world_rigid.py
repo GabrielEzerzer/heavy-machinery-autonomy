@@ -1,12 +1,16 @@
 """The step written for this machine gives every bit of what the general engine gives."""
 
+import gc
+import weakref
 from dataclasses import is_dataclass
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from hma.world.scenario import Scenario
 from hma.world.trials import Trials
+from hma.world.worlds import Worlds
 
 pytestmark = pytest.mark.cuda
 
@@ -114,3 +118,23 @@ def test_another_machine_is_refused(field, value):
         d = mjw.make_data(model, nworld=SITES, nconmax=128, njmax=rows)
         with pytest.raises(ValueError, match="Expected"):
             _joined(model, m, d)
+
+
+def test_a_recorded_step_owns_what_it_reads(monkeypatch):
+    from hma.world import batch
+
+    tables = []
+
+    class Watched(batch.Newton):
+        def __init__(self, *args):
+            super().__init__(*args)
+            tables.append(weakref.ref(self.places))
+
+    monkeypatch.setattr(batch, "Newton", Watched)
+    job = Scenario(7, sensor_seed=7)
+    env = Worlds(1, dx=0.1)
+    env.reset({0: job})
+    env.step(job.commands()[:1])
+    gc.collect()
+    assert tables and all(table() is not None for table in tables)
+    env.close()

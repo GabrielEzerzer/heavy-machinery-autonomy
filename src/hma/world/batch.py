@@ -221,7 +221,9 @@ class Batch:
             for a in vars(self.m).values()
             if isinstance(a, wp.array) and a.size and wp.types.type_is_int(a.dtype)
         }
-        replace = Newton(self.m, self.d).table() | rigid.table(self.model, self.m, self.d)
+        newton = Newton(self.m, self.d)
+        self._places = newton.places
+        replace = newton.table() | rigid.table(self.model, self.m, self.d)
         return Fused(self.count, _NO_CONTACT, constants, 4, replace, _APART)
 
     def _capture(self, commands):
