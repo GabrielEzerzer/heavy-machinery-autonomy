@@ -357,6 +357,8 @@ def _pass(w, number, failures):
         if cut > 1e-8:
             source = _cut_source(w, previous)
         w.step()
+        if w.airborne > 0 and _buried(w):
+            failures.append(f"Airborne material underground at frame {w.index}")
         if cut > 1e-8:
             failures.extend(_cut_faults(source, cut, min(tip[2], previous[2]), cuts, w.index))
         travel = tip - previous
@@ -448,6 +450,31 @@ def _lay(w, ground, cells, heights):
     ground.reshape(n, side, n, side)[row, :, col] = heights.reshape(-1, side, side)
 
 
+def _crossed_cells(start, end, dx, n):
+    """Split each horizontal flight at grid lines and bound its height in each crossed cell.
+
+    The chord lies below a ballistic trajectory, so its lower endpoint on each interval
+    is a conservative lower bound. Include both endpoints for hits on cell boundaries.
+    """
+    a, b = (start[:, :2] + 10) / dx, (end[:, :2] + 10) / dx
+    lower = np.floor(np.minimum(a, b)).astype(int).clip(0, n - 1)
+    upper = np.floor(np.maximum(a, b)).astype(int).clip(0, n - 1)
+    times = [np.zeros((len(a), 2)), np.ones((len(a), 2))]
+    for axis in (0, 1):
+        count = upper[:, axis] - lower[:, axis]
+        lines = np.arange(1, count.max() + 1)
+        offset = lower[:, axis, None] + lines - a[:, axis, None]
+        step = (b - a)[:, axis, None]
+        mask = lines <= count[:, None]
+        times.append(np.divide(offset, step, out=np.ones_like(offset), where=mask))
+    t = np.sort(np.column_stack(times).clip(0, 1), axis=1)
+    z = start[:, 2, None] + t * (end - start)[:, 2, None]
+    mid = 0.5 * (t[:, 1:] + t[:, :-1])
+    xy = a[:, None] + mid[:, :, None] * (b - a)[:, None]
+    i, j = np.floor(xy).astype(int).clip(0, n - 1).transpose(2, 0, 1)
+    return i, j, np.minimum(z[:, :-1], z[:, 1:])
+
+
 def _landing(w, frame, ground, cells, heights, impacts, exchange, failures):
     """Check vanished slots against the ground before and after the recorded interval."""
     start, end, landed = impacts
@@ -456,13 +483,11 @@ def _landing(w, frame, ground, cells, heights, impacts, exchange, failures):
     dx = w._dx * len(w.height) / len(ground)
     lo = np.minimum(start, end)[:, :2]
     hi = np.maximum(start, end)[:, :2]
-    first = np.floor((lo + 10) / dx).astype(int).clip(0, len(ground) - 1)
-    last = np.floor((hi + 10) / dx).astype(int).clip(0, len(ground) - 1)
-    areas = [(slice(x, u + 1), slice(y, v + 1)) for (x, y), (u, v) in zip(first, last, strict=True)]
-    top = np.array([ground[area].max() for area in areas])
+    x, y, low = _crossed_cells(start, end, dx, len(ground))
+    top = ground[x, y]
     _lay(w, ground, cells, heights)
-    top = np.maximum(top, [ground[area].max() for area in areas])
-    if np.any(np.minimum(start[:, 2], end[:, 2]) > top + dx):
+    top = np.maximum(top, ground[x, y])
+    if np.any(np.all(low > top + dx, axis=1)):
         failures.append(f"Packet disappeared above ground at frame {frame}")
     ids, net, gross = exchange
     local = _near(_centres(w, ids), end[:, :2])
