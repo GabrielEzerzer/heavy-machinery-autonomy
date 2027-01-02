@@ -30,12 +30,13 @@ def _landing():
         kg: wp.float64,
         change: wp.array(dtype=wp.float64),
     ):
-        w = wp.tid()
-        for k in range(air.particles.shape[1]):
+        w, lane = wp.tid()
+        for k in range(wp.where(lane == 0, air.particles.shape[1], 0)):
             if air.particles[w, k, 3] != wp.float64(0.0):
                 air.hits[w, air.count[w]] = k
                 air.count[w] += 1
-        flight.resolve(air, h, c, parts, uneven, dx, dt, kg, change, w)
+        flight.wait_block()
+        flight.resolve(air, h, c, parts, uneven, dx, dt, kg, change, w, lane)
 
     return kernel
 
@@ -43,7 +44,9 @@ def _landing():
 def step(state, height, compaction, hz, parts=None, uneven=None):
     """Fly and land the soil in the air for one step, as the cutter does."""
     inputs = [state, height, compaction, parts, uneven, DX, 1 / hz, KG_PER_M, None]
-    wp.launch(_landing(), len(height), inputs, device=height.device)
+    lanes = 256 if height.device.is_cuda else 1
+    shape = {"dim": len(height), "block_dim": lanes, "device": height.device}
+    wp.launch_tiled(_landing(), inputs=inputs, **shape)
 
 
 def impact(

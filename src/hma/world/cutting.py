@@ -15,6 +15,7 @@ from hma.world.column import SAMPLES as _SAMPLES
 from hma.world.column import SIDE as _SIDE
 from hma.world.column import surface as _surface
 from hma.world.faults import MachineFault
+from hma.world.lanes import put
 from hma.world.material import SAND
 
 wp.set_module_options({"enable_backward": False})
@@ -141,11 +142,6 @@ def _rise(sweep: _Sweep, room: wp.float64, scale: wp.float64):
 
 @wp.func_native("WP_TILE_SYNC();")
 def _wait(): ...
-
-
-@wp.func_native("tile.data(i) = value;")
-def _put(tile: Any, i: int, value: Any):
-    """Write to block memory without the barrier that comes with an assignment in Warp."""
 
 
 @wp.func_native("""
@@ -347,7 +343,7 @@ def _sweep(
         count = wp.min(_LANES, total - first)
         for item in range(lane, count, wp.block_dim()):
             i, j = box[0] + (first + item) // box[3], box[1] + (first + item) % box[3]
-            _put(cells, item, _cell(bed, w, i, j, previous, edge, lip, commit))
+            put(cells, item, _cell(bed, w, i, j, previous, edge, lip, commit))
         _wait()
         if lane == 0:
             for item in range(count):
@@ -537,7 +533,7 @@ def _cut(
     room = wp.float64(soil.capacity) - carried
     for reading in range(lane, _TEETH, lanes):
         drag = _resistance(bed, soil, state.error, w, origin, edge, span, twist, reading)
-        _put(readings, reading, drag)
+        put(readings, reading, drag)
     _wait()
     contact = wp.spatial_vector()
     if first:
@@ -596,7 +592,7 @@ def _cut(
                     scoop = actual.scoop
                 credit -= cost
                 advance[w].start = bucket
-            _put(cutting, 0, int(cut > wp.float64(0.0)))
+            put(cutting, 0, int(cut > wp.float64(0.0)))
         _wait()
         if cutting[0] != 0:
             removed = _sweep(bed, state.error, cells, w, lane, start, edge, lip, True)
@@ -743,19 +739,21 @@ def _dig(
                 slot = wp.atomic_add(state.count, w, 1)
                 state.hits[w, slot] = k
     _wait()
+    flight.resolve(
+        state,
+        bed.height,
+        bed.compaction,
+        bed.subcells,
+        bed.uneven,
+        cell,
+        step,
+        bed.kg_per_m,
+        bed_change,
+        w,
+        lane,
+    )
+    _wait()
     if lane == 0:
-        flight.resolve(
-            state,
-            bed.height,
-            bed.compaction,
-            bed.subcells,
-            bed.uneven,
-            cell,
-            step,
-            bed.kg_per_m,
-            bed_change,
-            w,
-        )
         _spill_work(state, pose, velocity, wrench, dt, w)
 
 
