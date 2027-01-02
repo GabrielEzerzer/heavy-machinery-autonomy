@@ -22,6 +22,28 @@ def test_cell_averages_preserve_the_width_and_position_of_the_wall():
         assert h[0, -1] == pytest.approx(-0.09)
 
 
+def test_offset_wall_keeps_its_position_inside_a_column():
+    from hma.world.refinement import _bed, _cells, _trench, _wall
+    from hma.world.shell import Shell
+
+    model = articulated_model(tracks=True, soil_dx=0.025)
+    offset = (0.017, -0.022)
+    side = np.array([0, 1])
+    for dx in (0.1, 0.05):
+        bed = Shell(model, 1, dx, 1 / 256, "cpu").bed
+        (height, *_), _, _ = _bed(dx, 0)
+        n = len(height.numpy()[0])
+        _wall(height, bed, offset, side, None)
+        cells, width = _cells(height, bed)
+        np.testing.assert_allclose(cells, _trench(width, len(cells), offset, side), atol=1e-7)
+        np.testing.assert_allclose(height.numpy()[0], _trench(dx, n, offset, side), atol=1e-7)
+        assert bed.uneven.numpy()[0] > 0
+        _wall(height, bed, offset, side, dx)
+        steps, _ = _cells(height, bed)
+        np.testing.assert_allclose(steps, _trench(dx, n, offset, side).repeat(4, 0).repeat(4, 1))
+        assert not np.array_equal(cells, steps)
+
+
 def test_rotated_draw_and_deeper_retrace_match_prism_mass_and_pay_for_pickup():
     from hma.world.refinement import _compare, draw
 

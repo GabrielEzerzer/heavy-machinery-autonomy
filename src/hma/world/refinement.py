@@ -33,7 +33,7 @@ def _trench(dx, n, offset, side):
 
 
 def _faces(model):
-    """Sample each cheek independently of the solver at about one point per 16 mm²."""
+    """Sample each cheek independently of the solver at about one point per 16 mmÂ²."""
     triangles = np.vstack([_triangles(model, model.geom(f"bucket_cheek_{k}")) for k in (1, 2)])
     a, b, c = triangles.transpose(1, 0, 2)
     area = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
@@ -139,7 +139,30 @@ def _energy(height, compaction, shell):
     return np.array([raised, shell.stored.numpy().sum(dtype=float)])
 
 
-def sweep(model, dx, *, trench=True, offset=(0, 0), yaw=0, hz=256):
+def _wall(height, bed, offset, side, wall_dx):
+    """Integrate the known walls on contact cells, or give all grids the same stepped wall."""
+    h = height.numpy()[0]
+    n = len(h)
+    width = bed.dx / bed.parts
+    if wall_dx is None:
+        wall_dx = width
+    repeat = round(wall_dx / width)
+    if repeat < 1 or abs(repeat * width - wall_dx) > 1e-8 or n * bed.parts % repeat:
+        raise ValueError("The wall spacing must tile the contact grid")
+    wall = _trench(wall_dx, n * bed.parts // repeat, offset, side)
+    cells = wall.repeat(repeat, axis=0).repeat(repeat, axis=1)
+    if bed.parts == 1:
+        h[:] = cells
+        return
+    parts = cells.reshape(n, SIDE, n, SIDE).swapaxes(1, 2).reshape(n, n, -1)
+    h[:] = parts.mean(axis=2)
+    state = bed.subcells.numpy()[0, :n, :n]
+    state[:, :, :-1] = parts
+    state[:, :, -1] = h
+    bed.uneven.numpy()[0] = (state[:, :, :-1] - h[:, :, None]).max()
+
+
+def sweep(model, dx, *, trench=True, offset=(0, 0), yaw=0, hz=256, wall_dx=None):
     """Repeat the same 250 mm push, then reverse through the start to the opposite wall.
 
     No soil slides on any grid, so the walls stand until the steel moves them.
@@ -152,7 +175,7 @@ def sweep(model, dx, *, trench=True, offset=(0, 0), yaw=0, hz=256):
     side = np.array([-forward[1], forward[0]])
     h = height.numpy()[0]
     if trench:
-        h[:] = _trench(dx, len(h), offset, side)
+        _wall(height, shell.bed, offset, side, wall_dx)
     p = pose.numpy()[0, 1]
     p[2] = 0.65 if trench else 0.75
     s, c = np.sin(angle / 2), np.cos(angle / 2)
@@ -264,6 +287,17 @@ def qualify(hz=256):
                 rows.append({"case": case, **args, **result})
                 label = f"{case} {row['pass']} at {row['cell_mm']:g} mm"
                 failures.extend(f"{label} failed {flag}" for flag in flags)
+    for offset in ((0.017, -0.009), (0.017, -0.022)):
+        for dx in (0.1, 0.05):
+            args = dict(offset=offset, hz=hz, wall_dx=dx)
+            fine = next(sweep(model, _GRIDS[-1], **args))
+            coarse = next(sweep(model, dx, **args))
+            result, flags = _compare(coarse, fine)
+            reference, checks = _compare(fine, fine)
+            rows.append({"case": "stepped", **args, **result, "reference": reference})
+            label = f"stepped push at {dx * 1000:g} mm, y={offset[1]:g} m"
+            failures.extend(f"{label} failed {flag}" for flag in flags)
+            failures.extend(f"{label} reference failed {flag}" for flag in checks)
     return {"hz": hz, "rows": rows, "failures": failures}
 
 
