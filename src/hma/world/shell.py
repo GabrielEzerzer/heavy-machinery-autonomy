@@ -721,18 +721,22 @@ def _commit(
     bed: _Bed,
     start: wp.vec2i,
     box: wp.vec4i,
+    touched: wp.vec4i,
     bed_change: wp.array(dtype=wp.float64),
     w: int,
     lane: int,
     lanes: int,
 ):
-    """Move the exchanged soil in a box of columns and return the work it takes to raise it."""
+    """Move the exchanged soil in the touched part of a box of columns and return its work."""
     pushed = wp.float64(0.0)
     parts = bed.parts
     share = 1.0 / float(parts * parts)
     rise = wp.float32(0.0)
     rows, side = box[2] - box[0], box[3] - box[1]
     for k in range(lane, rows * side, lanes):
+        i, j = box[0] + k // side, box[1] + k % side
+        if i < touched[0] or j < touched[1] or i >= touched[2] or j >= touched[3]:
+            continue
         gain, loss = wp.int32(0), wp.int32(0)
         for part in range(parts * parts):
             u = (box[0] + k // side) * parts - start[0] + part // parts
@@ -744,7 +748,6 @@ def _commit(
             bed.relief[w, u, v] = 0.0
         if gain == 0 and loss == 0:
             continue
-        i, j = box[0] + k // side, box[1] + k % side
         h = bed.height[w, i, j]
         c = bed.compaction[w, i, j]
         released = 0.0
@@ -811,21 +814,28 @@ def _nearby(bed: _Bed, bucket: wp.transform):
 
 
 @wp.func
-def _peaks(bed: _Bed, m: _Motion, w: int, lane: int, lanes: int):
-    """Note the highest soil in every group of contact cells under the bucket."""
+def _under(bed: _Bed, m: _Motion):
+    """First and last groups of contact cells that panels of the bucket can stand over."""
     box, n = _around(bed, m.bucket), _cells(bed)
     half, margin = 0.5 * float(n), m.size + 1
-    first, last = wp.vec2i(), wp.vec2i()
+    out = wp.vec4i()
     for axis in range(2):
         start = wp.max(m.start[axis], 0) // _SIDE
         low = int(wp.floor(box[axis] / bed.cell + half)) - margin
         high = int(wp.floor(box[axis + 2] / bed.cell + half)) + margin
-        first[axis] = wp.clamp(low, 0, n - 1) // _SIDE
-        last[axis] = wp.min(wp.clamp(high, 0, n - 1) // _SIDE, start + bed.tops.shape[1] - 1)
-        first[axis] = wp.max(first[axis], start)
-    rows, cols = wp.max(0, last[0] - first[0] + 1), wp.max(0, last[1] - first[1] + 1)
+        out[axis] = wp.max(wp.clamp(low, 0, n - 1) // _SIDE, start)
+        end = start + bed.tops.shape[1] - 1
+        out[axis + 2] = wp.min(wp.clamp(high, 0, n - 1) // _SIDE, end)
+    return out
+
+
+@wp.func
+def _peaks(bed: _Bed, m: _Motion, w: int, lane: int, lanes: int):
+    """Note the highest soil in every group of contact cells under the bucket."""
+    box, n = _under(bed, m), _cells(bed)
+    rows, cols = wp.max(0, box[2] - box[0] + 1), wp.max(0, box[3] - box[1] + 1)
     for k in range(lane, rows * cols, lanes):
-        i, j = first[0] + k // cols, first[1] + k % cols
+        i, j = box[0] + k // cols, box[1] + k % cols
         top = wp.float32(-_DEPTH)
         for part in range(_SIDE * _SIDE):
             row, col = i * _SIDE + part // _SIDE, j * _SIDE + part % _SIDE
@@ -1067,11 +1077,23 @@ def _shift(
     if moved:
         i, j, wide = start[0] // bed.parts, start[1] // bed.parts, side // bed.parts
         whole = wp.vec4i(i, j, i + wide, j + wide)
-        for k in range(lane, side * side, lanes):
-            _push(bed, pose, w, k // side, k % side)
+        box = _under(bed, bed.motion[w])
+        row, col = wp.max(box[0] * _SIDE, start[0]), wp.max(box[1] * _SIDE, start[1])
+        rows = wp.min(box[2] * _SIDE + _SIDE, start[0] + side) - row
+        cols = wp.min(box[3] * _SIDE + _SIDE, start[1] + side) - col
+        rows, cols = wp.max(0, rows), wp.max(0, cols)
+        for k in range(lane, rows * cols, lanes):
+            _push(bed, pose, w, row + k // cols - start[0], col + k % cols - start[1])
         _wait()
+        reach = int(wp.ceil((_RUNOUT + 0.25 * _WIDTH) / bed.cell)) + 1
+        touched = wp.vec4i(
+            wp.max(0, row - reach) // bed.parts,
+            wp.max(0, col - reach) // bed.parts,
+            (row + rows + reach) // bed.parts + 1,
+            (col + cols + reach) // bed.parts + 1,
+        )
         for k in range(lane, _LANES, lanes):
-            _put(parts, k, _commit(bed, start, whole, bed_change, w, k, _LANES))
+            _put(parts, k, _commit(bed, start, whole, touched, bed_change, w, k, _LANES))
         _wait()
     if bed.parts > 1 and bed.count[w] > 0:
         rows, cols = int(wp.ceil(0.4 / bed.cell)), int(wp.ceil(2.0 * _WIDTH / bed.cell))
@@ -1090,7 +1112,7 @@ def _shift(
             for k in range(lane, rows * cols, lanes):
                 _slide(bed, zone, start, w, row + k // cols, col + k % cols)
             _wait()
-            _commit(bed, start, zone, bed_change, w, lane, lanes)
+            _commit(bed, start, zone, zone, bed_change, w, lane, lanes)
             _wait()
         for k in range(lane, rows * cols, lanes):
             bed.steel[w, row + k // cols - start[0], col + k % cols - start[1]] = wp.inf
