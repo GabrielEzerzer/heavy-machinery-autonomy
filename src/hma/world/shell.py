@@ -485,14 +485,14 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
 
 
 @wp.func
-def _hold(bed: _Bed, start: wp.vec2i, w: int, p: wp.vec3, e: float):
+def _hold(bed: _Bed, start: wp.vec2i, w: int, p: wp.vec3):
     """Note how low steel stands in a contact cell, where it holds back a slide."""
     half = 0.5 * float(_cells(bed))
     u = int(wp.floor(p[0] / bed.cell + half)) - start[0]
     v = int(wp.floor(p[1] / bed.cell + half)) - start[1]
     if u >= 0 and v >= 0 and u < bed.steel.shape[1] and v < bed.steel.shape[2]:
-        if p[2] - e < bed.steel[w, u, v]:
-            wp.atomic_min(bed.steel, w, u, v, p[2] - e)
+        if p[2] < bed.steel[w, u, v]:
+            wp.atomic_min(bed.steel, w, u, v, p[2])
 
 
 @wp.func
@@ -511,7 +511,9 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
         return out
     r = m.turn @ bed.points[k]
     if bed.parts > 1:
-        _hold(bed, m.start, w, origin + r, e)
+        for i in range(9):
+            probe = bed.probes[k, i]
+            _hold(bed, m.start, w, origin + m.turn @ wp.vec3(probe[0], probe[1], probe[2]))
     speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
     at = _place(bed, m, r)
     if _off(bed, at):
@@ -983,7 +985,7 @@ def _shift(
             t = float(k // (cols + 1)) / float(rows)
             y = _WIDTH * (float(k % (cols + 1)) / float(cols) - 0.5)
             point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
-            _hold(bed, start, w, wp.transform_point(pose[w, 1], point), 0.0)
+            _hold(bed, start, w, wp.transform_point(pose[w, 1], point))
         zone = _nearby(bed, pose[w, 1])
         if lane == 0:
             bed.zone[w] = zone
