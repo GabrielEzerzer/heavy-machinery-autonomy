@@ -166,6 +166,34 @@ def test_spill_meets_the_rising_bed_before_the_next_step(device, first):
     assert (heights**2).sum() * KG_PER_M * G / 2 < 0.5
 
 
+def test_distant_airborne_spill_cannot_change_a_pour(device):
+    from hma.world import flight
+    from test_world_cutting import Bed
+
+    @wp.kernel(module="unique")
+    def release(state: flight.Flight):
+        w = wp.tid()
+        v = wp.vec3d(0.0, 0.0, -2.0)
+        first = wp.vec3d(0.0125, 0.0125, 0.0075)
+        second = wp.vec3d(0.1125, 0.0125, 0.0082)
+        flight.emit(state, w, 2, first, v, wp.float64(0.35), wp.vec3())
+        flight.emit(state, w, 3, second, v, wp.float64(0.35), wp.vec3())
+        if w == 1:
+            far = wp.vec3d(1.0, 0.0, 0.5)
+            flight.emit(state, w, 0, far, v, wp.float64(0.2), wp.vec3())
+
+    dt = 1 / 256
+    bed = Bed(device, count=2, dx=0.025, dt=dt)
+    air = bed.tool._flight
+    wp.launch(release, 2, [air], device=device)
+    bed.step(0, 1.0)
+    bed.tool.check()
+    np.testing.assert_array_equal(bed.h.numpy()[0], bed.h.numpy()[1])
+    np.testing.assert_array_equal(air.live.numpy(), [0, 1])
+    assert air.particles.numpy()[1, 0, 2] == pytest.approx(0.5 - 2 * dt - G * dt**2 / 2)
+    assert air.velocity.numpy()[1, 0, 2] == pytest.approx(-2 - G * dt)
+
+
 def test_immediate_pour_keeps_launch_impulse_and_cannot_charge_spill_work(device):
     from test_world_cutting import Bed
 
