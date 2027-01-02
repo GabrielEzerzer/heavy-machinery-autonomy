@@ -867,6 +867,7 @@ def _shaved_wall(dx=0.025, passes=((0.0078, -0.15), (0.0, -0.02)), pace=1 / 256,
         soil=_SAND,
         hz=hz,
         after=after,
+        _lip_samples=tool._bed.samples,
         _dx=dx,
         height=np.zeros((n, n)),
         _offsets=np.arange(len(steps) + 1) * n * n,
@@ -884,7 +885,12 @@ def _shaved_wall(dx=0.025, passes=((0.0078, -0.15), (0.0, -0.02)), pace=1 / 256,
 def _samples(cell, n, dx):
     k = np.arange(16)
     offset = np.column_stack((k, k % 4 * 4 + 3 - k // 4)) - 7.5
-    return (np.array(divmod(cell, n)) + 0.5 - n / 2) * dx + offset * dx / 16
+    centre = (np.array(divmod(cell, n)) + 0.5 - n / 2) * dx
+    if dx == 0.025:
+        return centre + offset * dx / 16
+    return np.vstack(
+        [centre + np.array([i, j]) * dx / 4 + offset * dx / 32 for i in (-1, 1) for j in (-1, 1)]
+    )
 
 
 @pytest.mark.usefixtures("exact")
@@ -927,7 +933,7 @@ def test_cut_above_cell_mean_needs_standing_soil_under_the_lip():
 @pytest.mark.parametrize("short", [1e-3, 2e-5])
 @pytest.mark.usefixtures("exact")
 def test_standing_soil_just_past_the_lip_supplies_nothing(dx, short):
-    edge, pitch, half = -4 * dx * round(0.1 / dx), dx / 16, 0.425
+    edge, pitch, half = -4 * dx * round(0.1 / dx), dx / (32 if dx > 0.025 else 16), 0.425
     passes = ((edge + pitch + half, -0.15), (edge + pitch / 2 + short + half, -0.05))
     w, ends, shaved, _ = _shaved_wall(dx, passes)
     assert not shaved
@@ -939,7 +945,7 @@ def test_standing_soil_just_past_the_lip_supplies_nothing(dx, short):
             if not np.isfinite(when).any():
                 continue
             crossed += 1
-            assert np.isfinite(when).sum() < 16
+            assert np.isfinite(when).sum() < w._lip_samples
             at = w._cut_offsets[frame]
             claim = SimpleNamespace(**vars(w))
             claim._cut_offsets = w._cut_offsets + (np.arange(len(w._cut_offsets)) > frame)
@@ -989,7 +995,7 @@ def test_lip_that_stops_moving_forward_drops_its_claim(dx, step):
         claim = dict(zip(w._cut_cells[picked], w._cut_kg[picked], strict=True))
         tip, across = ends[frame]
         on = (tip + [-0.01 * dx, 0, 0], across)
-        within_a_cell = np.linalg.norm(tip - ends[frame - 1][0]) < dx
+        within_a_cell = np.linalg.norm(tip - ends[frame - 1][0]) < (dx / 2 if dx > 0.025 else dx)
         moving = _continued(w, ends, frame, [(ends[frame], {}, {}), (on, {}, claim)])
         assert moving == within_a_cell
         off = (tip + dx * np.array(step), across)

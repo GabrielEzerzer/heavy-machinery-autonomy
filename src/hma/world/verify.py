@@ -193,7 +193,7 @@ def _beneath(lips, n, dx):
     return (np.arange(lo[0], hi[0] + 1)[:, None] * n + np.arange(lo[1], hi[1] + 1)).ravel()
 
 
-def _crossings(path, points, raised=(), reach=np.inf):
+def _crossings(path, points, raised=(), reach=np.inf, count=_SAMPLES):
     """Find the lowest lip height over each point and when, by the cutter's own edge rules.
 
     Before the newest stretch, add the soil raised since and skip crossings out of reach.
@@ -215,13 +215,13 @@ def _crossings(path, points, raised=(), reach=np.inf):
         swept = swept[under]
         floor[swept] = np.minimum(floor[swept], height[under])
         when[swept] = np.minimum(when[swept], i + t[under, 0])
-    return floor.reshape(-1, _SAMPLES), when.reshape(-1, _SAMPLES)
+    return floor.reshape(-1, count), when.reshape(-1, count)
 
 
 def _standing_cuts(w, lips=None):
     """Yield whether soil the lip crossed was standing high enough to supply each frame's pickup.
 
-    A recording keeps cell means, but the bucket cuts 16 samples in each cell. Rebuild them from
+    The bucket cuts 16 samples in each column or in each of its quadrants. Rebuild them from
     the lip path and the recorded pickup. Soil moved by anything else shifts a cell's samples
     together. Only samples in the newest stretch get the full height allowance. Pickup can lag, so
     an earlier crossing still supplies soil that stood there then, while the lip keeps moving
@@ -239,9 +239,15 @@ def _standing_cuts(w, lips=None):
     n, dx = len(w.height), w._dx
     k = np.arange(_SAMPLES)
     lattice = (np.column_stack((k, k % 4 * 4 + 3 - k // 4)) - (_SAMPLES - 1) / 2) * dx / _SAMPLES
+    count = getattr(w, "_lip_samples", _SAMPLES)
+    lag = dx
+    if count == 4 * _SAMPLES:
+        lag = dx / 2
+        corners = np.array([[-1, -1], [-1, 1], [1, -1], [1, 1]]) * (dx / 4)
+        lattice = (corners[:, None] + lattice / 2).reshape(-1, 2)
     height = np.zeros(n * n) if w.job is None else w.job.bed(dx).ravel().astype(float)
     compaction, mean, moved = np.zeros((3, n * n))
-    samples = np.zeros((n * n, _SAMPLES))
+    samples = np.zeros((n * n, count))
     doubtful = np.zeros(n * n, bool)
     unexplained = 0.0
 
@@ -257,15 +263,17 @@ def _standing_cuts(w, lips=None):
     def arrived(end, cells):
         under, before = end[2:4]
         at = np.searchsorted(under, cells).clip(max=len(under) - 1)
-        return np.where(under[at] == cells, moved[cells] - before[at], 0).repeat(_SAMPLES)
+        return np.where(under[at] == cells, moved[cells] - before[at], 0).repeat(count)
 
     def swept(start, end, cells):
-        return np.minimum(*(_crossings((start, lip), points(cells))[0] for lip in (end, end[4])))
+        return np.minimum(
+            *(_crossings((start, lip), points(cells), count=count)[0] for lip in (end, end[4]))
+        )
 
     path, picked = [], False
     ends, earlier = (_lips(w), _lips(w, 1 / w.hz)) if lips is None else (lips, lips)
     for frame, (lip, seen) in enumerate(zip(ends, earlier, strict=True)):
-        for start, end in _follow(path, lip, dx, picked):
+        for start, end in _follow(path, lip, lag, picked):
             cells, before = end[2:4]
             floor = swept(start, end, cells)
             local = level(cells)
@@ -286,17 +294,17 @@ def _standing_cuts(w, lips=None):
             local = level(cells)
             above = height[cells] + 2
             strain = np.divide(compaction[cells], above, out=np.zeros_like(above), where=above > 0)
-            unit = w.soil.density * dx**2 * (1 + strain) / _SAMPLES
+            unit = w.soil.density * dx**2 * (1 + strain) / count
             cut = w._cut_kg[change] / unit
             raised = [arrived(end, cells) for end in path[1:-1]]
-            floor, when = _crossings(path, points(cells), raised, dx)
+            floor, when = _crossings(path, points(cells), raised, lag, count)
             newest = swept(start, path[-1], cells)
             floor = np.minimum(floor, newest)
             depth = np.maximum(0, local - floor)
             reach = np.maximum(
                 depth + np.minimum(depth, _ABOVE_SOIL_M), local - newest + _ABOVE_SOIL_M
             )
-            within = np.minimum(reach.sum(axis=1), above * _SAMPLES)
+            within = np.minimum(reach.sum(axis=1), above * count)
             stray = (np.maximum(0, cut - within) * unit).sum()
             if stray <= _STRAY_KG and unexplained + stray <= _STRAY_TOTAL_KG:
                 unexplained += stray
@@ -309,7 +317,7 @@ def _standing_cuts(w, lips=None):
             left = np.take_along_axis(local, order, axis=1) - taken
             np.put_along_axis(local, order, left, axis=1)
             samples[cells], mean[cells] = local, height[cells] - taken.mean(axis=1)
-            moved[cells] += cut / _SAMPLES
+            moved[cells] += cut / count
         change = slice(*w._offsets[frame : frame + 2])
         cells = w._cells[change]
         moved[cells] += w._values[change, 0] - height[cells]

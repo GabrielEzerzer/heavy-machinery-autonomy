@@ -420,6 +420,18 @@ class Dig:
                 )
                 if prefix + "parts" in a:
                     self._parts = a[prefix + "parts"]
+                self._lip_samples = 16
+                if prefix + "lip_samples" in a:
+                    count = a[prefix + "lip_samples"]
+                    if (
+                        self._parts is None
+                        or a.files.count(prefix + "lip_samples") != 1
+                        or count.shape != ()
+                        or count.dtype.kind not in "iu"
+                        or count.item() != 64
+                    ):
+                        raise ValueError("Invalid lip sample count")
+                    self._lip_samples = count.item()
                 keys = [prefix + k for k in ("cut_offsets", "cut_cells", "cut_kg")]
                 if any(k in a for k in keys):
                     if any(a.files.count(k) != 1 for k in keys):

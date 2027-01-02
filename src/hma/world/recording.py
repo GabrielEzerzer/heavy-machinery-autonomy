@@ -108,7 +108,9 @@ class Trace:
         def offsets(rows):
             return np.cumsum([0, *map(len, rows)])
 
-        contact = dict(parts=np.vstack(self.contact)) if self.contact else {}
+        contact = (
+            dict(parts=np.vstack(self.contact), lip_samples=4 * SAMPLES) if self.contact else {}
+        )
         return dict(
             **contact,
             frames=self.frames,
