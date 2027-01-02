@@ -743,10 +743,19 @@ def _dig(
     _wait()
     if state.live[w] != 0:
         for k in range(lane, state.particles.shape[1], wp.block_dim()):
-            flight.fly(state, bed.height, cell, step, w, k)
+            if state.spill[w] == 0:
+                flight.fly(state, bed.height, cell, step, w, k)
+            elif state.particles[w, k, 3] != F(0.0):
+                slot = wp.atomic_add(state.count, w, 1)
+                state.hits[w, slot] = k
     _wait()
     if lane == 0:
-        flight.settle(state, bed.height, cell, bed.kg_per_m, bed.compaction, bed_change, w)
+        if state.spill[w] != 0:
+            flight.resolve(
+                state, bed.height, bed.compaction, cell, step, bed.kg_per_m, bed_change, w
+            )
+        else:
+            flight.settle(state, bed.height, cell, bed.kg_per_m, bed.compaction, bed_change, w)
         _spill_work(state, pose, velocity, wrench, dt, w)
 
 
@@ -824,7 +833,7 @@ class Cutting:
         self._bed.uneven = self.uneven
         self._bed.kg_per_m = self._kg_per_m
         self._bed.dx = dx
-        self._flight = flight.allocate(count, dt, self.device)
+        self._flight = flight.allocate(count, dt, self.device, n)
         self.airborne = self._flight.airborne
         self.particles = self._flight.particles
 
