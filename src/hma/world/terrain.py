@@ -231,7 +231,7 @@ class Terrain:
             self.screen = ContactScreen(self)
             self.payload = Payload(count, dt, self.device)
             self.slopes = Avalanche(
-                count, dx, dt, self.device, soil, self.bounds, self.shell.bed.zone
+                count, dx, dt, self.device, soil, self.bounds, self.shell.bed.zone, self.tool
             )
             self.idle = Idle(self)
             self.tool.busy = self.shell.bed.busy = self.slopes.busy = self.idle.busy

@@ -656,3 +656,20 @@ def test_cuda_contact_does_not_depend_on_who_does_the_work(grid):
             bed.apply()
         assert all(bed.state() == beds[0].state() for bed in beds)
     assert beds[0].f.numpy().any()
+
+
+def test_blade_holds_soil_back_where_no_panel_touches(grid):
+    """The panels are lifted away, so only the blade stands in the bank."""
+    held = []
+    for height in (0.6, 3.0):
+        bed = Bed(grid)
+        bed.shell.points.numpy()[:, 2] -= 5
+        bed.shell.enclose()
+        h = bed.h.numpy()
+        h[0, h.shape[1] // 2 :] = 0.2
+        h[0, : h.shape[1] // 2] = -0.2
+        bed.pose.numpy()[0, 1] = [0, 0, height, 0, 1, 0, 0]
+        bed.apply()
+        assert bed.shell.bed.count.numpy()[0] == 0
+        held.append(bed.shell.bed.zone.numpy()[0].any())
+    assert held == [True, False]

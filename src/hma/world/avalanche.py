@@ -1,5 +1,10 @@
 """Surface soil above repose diffuses downhill with an assumed 50 mm mobile layer.
 Each pair exchanges loose mass in float32 height increments for a two-metre bed.
+
+Where wide columns keep contact cells, those slide instead, at the same diffusivity. The step
+between two level columns is ground the grid does not resolve, so it stays until it is above repose
+over a whole column. Around a bucket that reaches below the soil the shell moves the contact cells,
+because only it knows their steel.
 """
 
 import math
@@ -7,6 +12,8 @@ import math
 import numpy as np
 import warp as wp
 
+from hma.world.column import SAMPLES, SIDE, ground
+from hma.world.column import parts as _parts
 from hma.world.cutting import _TIP, _WIDTH
 from hma.world.lanes import wait_block
 from hma.world.material import SAND
@@ -22,12 +29,16 @@ _REACH = 2.0
 _CLEAR = 1.0e-4
 _BLOCK = 16
 _LANES = 256
+_SLIDERS = 4096
+_ACTIVE = 4096
+_WHOLE = SAMPLES
 _Strip = wp.types.vector(length=_BLOCK + 2, dtype=float)
 
 
 @wp.struct
 class _Slope:
     clock: wp.array(dtype=int)
+    due: wp.array(dtype=int)
     busy: wp.array(dtype=int)
     zone: wp.array(dtype=wp.vec4i)
     height: wp.array3d(dtype=float)
@@ -43,6 +54,23 @@ class _Slope:
     lo: wp.vec3
     hi: wp.vec3
     dx: float
+    rise: float
+    rate: float
+
+
+@wp.struct
+class _Fine:
+    """The columns in which contact cells slide, listed at every pass."""
+
+    rough: wp.array3d(dtype=int)
+    subcells: wp.array4d(dtype=float)
+    uneven: wp.array(dtype=float)
+    steep: wp.array3d(dtype=int)
+    listed: wp.array3d(dtype=int)
+    columns: wp.array(dtype=wp.vec3i)
+    count: wp.array(dtype=int)
+    net: wp.array2d(dtype=int)
+    out: wp.array2d(dtype=int)
     rise: float
     rate: float
 
@@ -69,6 +97,7 @@ def _tick(s: _Slope, period: int):
     c = (s.clock[w] + 1) % period
     s.clock[w] = c
     if c == 0:
+        s.due[0] = 1
         s.has_ceiling[w] = 0
         s.window_max[w] = -wp.inf
         s.strip_count[w] = 0
@@ -80,6 +109,13 @@ def _reset(s: _Slope, mask: wp.array(dtype=wp.bool)):
     if mask[w]:
         s.clock[w] = 0
         s.dirty_ceiling[w] = 1
+
+
+@wp.kernel
+def _rest(s: _Slope):
+    w = wp.tid()
+    if s.clock[w] == 0:
+        s.dirty_ceiling[w] = 0
 
 
 @wp.func
@@ -459,9 +495,171 @@ def _commit(s: _Slope, with_pose: int, bed_change: wp.array(dtype=wp.float64)):
         _store(s, w, 0, wp.vec2i(0, 1), with_pose, 1, bed_change)
 
 
+@wp.kernel
+def _survey(s: _Slope, f: _Fine):
+    """Find the columns whose contact cells stand at different heights."""
+    w, i, j = wp.tid()
+    if s.clock[w] != 0:
+        return
+    first = f.subcells[w, i, j, 0]
+    rough = wp.int32(0)
+    for k in range(1, SAMPLES):
+        if f.subcells[w, i, j, k] != first:
+            rough = 1
+            break
+    f.rough[w, i, j] = rough
+    f.steep[w, i, j] = 0
+    f.listed[w, i, j] = -1
+
+
+@wp.func
+def _free(s: _Slope, f: _Fine, w: int, i: int, j: int, x: int, y: int):
+    """Whether the contact cells of two columns may slide here."""
+    if f.rough[w, i, j] == 0 and f.rough[w, x, y] == 0:
+        rise = s.rise * wp.where(x != i and y != j, _DIAGONAL, 1.0)
+        if wp.abs(s.height[w, x, y] - s.height[w, i, j]) <= rise:
+            return False
+    zone = s.zone[w]
+    return not (s.busy[w] != 0 and _within(zone, i, j) and _within(zone, x, y))
+
+
+@wp.func
+def _level(s: _Slope, f: _Fine, w: int, row: int, col: int):
+    return ground(s.height, f.subcells, SIDE, w, row, col)
+
+
+@wp.func
+def _amount(s: _Slope, f: _Fine, w: int, low: wp.vec2i, drop: float, diagonal: bool):
+    """What slides down between two contact cells in a sweep, into the column at low."""
+    excess = drop - f.rise * wp.where(diagonal, _DIAGONAL, 1.0)
+    if excess <= 0.0:
+        return 0
+    excess = wp.min(excess, wp.max(0.0, drop - 0.5 * s.compaction[w, low[0], low[1]]))
+    return _WHOLE * int(wp.round(excess * f.rate * wp.where(diagonal, 0.5, 1.0)))
+
+
+@wp.kernel
+def _find(s: _Slope, f: _Fine):
+    """Mark the columns with a contact cell steep enough for soil to slide."""
+    w, i, j = wp.tid()
+    if s.clock[w] != 0:
+        return
+    n = s.height.shape[1]
+    h = s.height[w, i, j]
+    near = f.rough[w, i, j] != 0
+    for x in range(wp.max(0, i - 1), wp.min(i + 2, n)):
+        for y in range(wp.max(0, j - 1), wp.min(j + 2, n)):
+            near = near or f.rough[w, x, y] != 0 or wp.abs(s.height[w, x, y] - h) > s.rise
+    if not near:
+        return
+    for k in range(SAMPLES):
+        row, col = i * SIDE + k // SIDE, j * SIDE + k % SIDE
+        local = _level(s, f, w, row, col)
+        for q in range(9):
+            u, v = row + q // 3 - 1, col + q % 3 - 1
+            if q == 4 or u < 0 or v < 0 or u >= n * SIDE or v >= n * SIDE:
+                continue
+            other = _level(s, f, w, u, v)
+            x, y = u // SIDE, v // SIDE
+            low = wp.where(other < local, wp.vec2i(x, y), wp.vec2i(i, j))
+            if _amount(s, f, w, low, wp.abs(other - local), q % 2 == 0) > 0:
+                if _free(s, f, w, i, j, x, y):
+                    f.steep[w, i, j] = 1
+                    return
+
+
+@wp.kernel
+def _list(s: _Slope, f: _Fine):
+    """List the steep columns and those around them. What finds no room waits for the next pass."""
+    w, i, j = wp.tid()
+    if s.clock[w] != 0:
+        return
+    n = s.height.shape[1]
+    near = wp.int32(0)
+    for x in range(wp.max(0, i - 1), wp.min(i + 2, n)):
+        for y in range(wp.max(0, j - 1), wp.min(j + 2, n)):
+            near |= f.steep[w, x, y]
+    if near != 0:
+        slot = wp.atomic_add(f.count, 0, 1)
+        if slot < f.columns.shape[0]:
+            f.columns[slot] = wp.vec3i(w, i, j)
+            f.listed[w, i, j] = slot
+
+
+@wp.kernel
+def _compare(s: _Slope, f: _Fine, lanes: int):
+    """Work out what every listed contact cell gains and loses, in whole units of its column."""
+    n = s.height.shape[1]
+    for slot in range(wp.tid(), wp.min(f.count[0], f.columns.shape[0]), lanes):
+        at = f.columns[slot]
+        w, i, j = at[0], at[1], at[2]
+        for k in range(SAMPLES):
+            row, col = i * SIDE + k // SIDE, j * SIDE + k % SIDE
+            h = _level(s, f, w, row, col)
+            incoming, outgoing = wp.int32(0), wp.int32(0)
+            for q in range(9):
+                u, v = row + q // 3 - 1, col + q % 3 - 1
+                if q == 4 or u < 0 or v < 0 or u >= n * SIDE or v >= n * SIDE:
+                    continue
+                other = _level(s, f, w, u, v)
+                x, y = u // SIDE, v // SIDE
+                low = wp.where(other < h, wp.vec2i(x, y), wp.vec2i(i, j))
+                amount = _amount(s, f, w, low, wp.abs(other - h), q % 2 == 0)
+                if amount == 0 or f.listed[w, x, y] < 0 or not _free(s, f, w, i, j, x, y):
+                    continue
+                if other < h:
+                    outgoing += amount
+                else:
+                    incoming += amount
+            f.net[slot, k] = incoming - outgoing
+            f.out[slot, k] = outgoing
+
+
+@wp.kernel
+def _move(s: _Slope, f: _Fine, lanes: int, bed_change: wp.array(dtype=wp.float64)):
+    """Move the compared soil. Soil that leaves loosens as it does between whole columns."""
+    for slot in range(wp.tid(), wp.min(f.count[0], f.columns.shape[0]), lanes):
+        at = f.columns[slot]
+        w, i, j = at[0], at[1], at[2]
+        net, loss, moved = wp.int32(0), wp.int32(0), wp.int32(0)
+        for k in range(SAMPLES):
+            net += f.net[slot, k]
+            loss += f.out[slot, k]
+            moved |= f.net[slot, k] | f.out[slot, k]
+        if moved == 0:
+            continue
+        h = s.height[w, i, j]
+        c = s.compaction[w, i, j]
+        released = wp.float32(0.0)
+        if loss > 0:
+            lost = float(loss) / float(SAMPLES)
+            released = wp.min(c, wp.round(lost * c / (2.0 + h + c)) / _UNITS)
+        level = h + released + float(net // SAMPLES) / _UNITS
+        peak = wp.float32(-wp.inf)
+        for k in range(SAMPLES):
+            row, col = i * SIDE + k // SIDE, j * SIDE + k % SIDE
+            local = _level(s, f, w, row, col) + float(f.net[slot, k]) / _UNITS
+            if released > 0.0:
+                local += released * float(SAMPLES) * float(f.out[slot, k]) / float(loss)
+            f.subcells[w, i, j, k] = local
+            peak = wp.max(peak, local)
+        slid = wp.float64(level) - wp.float64(h)
+        slid += wp.float64(c - released) - wp.float64(c)
+        f.subcells[w, i, j, SAMPLES] = level
+        s.height[w, i, j] = level
+        s.compaction[w, i, j] = c - released
+        if peak - level > f.uneven[w]:
+            wp.atomic_max(f.uneven, w, peak - level)
+        if bed_change and slid != wp.float64(0.0):
+            wp.atomic_add(bed_change, w, slid)
+
+
 class Avalanche:
-    def __init__(self, count, dx, dt, device, soil=SAND, bounds=None, zone=None):
-        """Slides between the columns of a zone are left to the one who sets it."""
+    def __init__(self, count, dx, dt, device, soil=SAND, bounds=None, zone=None, tool=None):
+        """Slides between the columns of a zone are left to the one who sets it.
+
+        A cutting tool brings the contact cells it keeps within wide columns.
+        """
         self.device = wp.get_device(device)
         self.clock = wp.zeros(count, dtype=int, device=self.device)
         n = round(20 / dx)
@@ -479,6 +677,7 @@ class Avalanche:
         s.busy = self.busy
         s.zone = wp.zeros(count, dtype=wp.vec4i, device=self.device) if zone is None else zone
         s.clock, s.dirty_ceiling = self.clock, self._dirty_ceiling
+        s.due = wp.zeros(1, dtype=int, device=self.device)
         s.surface = wp.empty((count, n, n), dtype=wp.vec2, device=self.device)
         self.ceiling = wp.full((count, side, side), wp.inf, dtype=float, device=self.device)
         s.ceiling = self.ceiling
@@ -493,6 +692,29 @@ class Avalanche:
         s.rate = min(1 / 8, _DIFFUSIVITY * self.period * dt / (2 * dx**2)) * _UNITS
         self.change = None
         self._lanes = _LANES if self.device.is_cuda else 1
+        self.cells = None
+        if tool is not None and _parts(dx) > 1:
+            self._divide(tool, soil, dt)
+
+    def _divide(self, tool, soil, dt):
+        s, device = self._slope, self.device
+        shape = count, n, _ = s.surface.shape
+        self.cells = f = _Fine()
+        f.subcells, f.uneven = tool._subcells, tool.uneven
+        f.rough = wp.zeros(shape, dtype=int, device=device)
+        f.steep = wp.zeros(shape, dtype=int, device=device)
+        f.listed = wp.empty(shape, dtype=int, device=device)
+        room = count * min(n * n, _ACTIVE)
+        f.columns = wp.empty(room, dtype=wp.vec3i, device=device)
+        f.count = wp.zeros(1, dtype=int, device=device)
+        f.net = wp.empty((room, SAMPLES), dtype=int, device=device)
+        f.out = wp.empty_like(f.net)
+        cell = s.dx / SIDE
+        rate = _DIFFUSIVITY * self.period * dt / (2 * cell**2)
+        self.sweeps = math.ceil(8 * rate)
+        f.rise = s.rise / SIDE
+        f.rate = rate / self.sweeps * _UNITS / _WHOLE
+        self._sliders = min(_SLIDERS, room) if device.is_cuda else 1
 
     def apply(self, height, compaction, pose=None, steel=None):
         self.tick()
@@ -504,10 +726,13 @@ class Avalanche:
         wp.launch(kernel, shape, [self._slope, *args], device=self.device)
 
     def tick(self):
+        self._slope.due.zero_()
         self._launch(_tick, self.clock.shape, self.period)
 
     def steel(self, height, pose, steel):
-        """Hold back the soil under the bucket's steel."""
+        """Hold back the soil under the bucket's steel, unless its zone does so cell by cell."""
+        if self.cells is not None:
+            return
         self._slope.height, self._slope.busy = height, self.busy
         shape = {"dim": steel.group_count.shape, "block_dim": self._lanes, "device": self.device}
         parts = steel.group_count.shape[1]
@@ -518,14 +743,31 @@ class Avalanche:
         """Let slopes above repose run."""
         count, n, _ = height.shape
         self._slope.height, self._slope.compaction = height, compaction
+        self._slope.busy = self.busy
         active = self._dummy_pose if pose is None else pose
         inputs = [self._slope, active, int(pose is not None), self.change]
+        if self.cells is not None:
+            self.cells.count.zero_()
+            wp.capture_if(self._slope.due, on_true=self._look)
+            wp.capture_if(self.cells.count, on_true=self._run)
+            return
         if self.device.is_cuda:
             shape = {"dim": count, "block_dim": _LANES, "device": self.device}
             wp.launch_tiled(_relax_cuda, inputs=inputs, **shape)
         else:
             self._launch(_relax_cpu, (count, n), active)
             self._launch(_commit, count, *inputs[2:])
+
+    def _look(self):
+        self._launch(_rest, self.clock.shape)
+        for kernel in (_survey, _find, _list):
+            self._launch(kernel, self._slope.height.shape, self.cells)
+
+    def _run(self):
+        """Let the listed contact cells slide for as long as whole columns do in a pass."""
+        for _ in range(self.sweeps):
+            self._launch(_compare, self._sliders, self.cells, self._sliders)
+            self._launch(_move, self._sliders, self.cells, self._sliders, self.change)
 
     def reset(self, mask=None):
         if mask is None:
