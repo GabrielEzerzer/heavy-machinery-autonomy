@@ -424,17 +424,15 @@ class Audit:
 
 
 @wp.func
-def _reached(
+def _highest(
     h: wp.array3d[float],
     pose: wp.transform,
     c: wp.vec3,
     e: wp.vec3,
     dx: float,
-    known: float,
-    uneven: float,
     w: int,
 ):
-    """Whether any soil a sample in the box can read may stand deeper in the box than is known."""
+    """The highest soil that a sample in the box can read and the lowest the box reaches."""
     turn = wp.quat_to_matrix(wp.transform_get_rotation(pose))
     p = wp.transform_point(pose, c)
     reach = wp.vec3(
@@ -449,17 +447,11 @@ def _reached(
     left = wp.min(int(wp.clamp(y - reach[1] / dx, 0.0, edge)), n - 2)
     bottom = wp.min(int(wp.clamp(x + reach[0] / dx, 0.0, edge)), n - 2) + 1
     right = wp.min(int(wp.clamp(y + reach[1] / dx, 0.0, edge)), n - 2) + 1
-    low = p[2] - reach[2] + known - uneven
-    width = right + 1 - left
-    cells = width * (bottom + 1 - top)
-    for start in range(0, cells, _GROUP):
-        clear = wp.int32(0)
-        for j in range(_GROUP):
-            k = wp.min(start + j, cells - 1)
-            clear += wp.where(h[w, top + k // width, left + k % width] <= low, 1, 0)
-        if clear < _GROUP:
-            return True
-    return False
+    peak = wp.float32(-wp.inf)
+    for i in range(top, bottom + 1):
+        for j in range(left, right + 1):
+            peak = wp.max(peak, h[w, i, j])
+    return wp.vec2(peak, p[2] - reach[2])
 
 
 @wp.kernel
@@ -490,7 +482,9 @@ def _overlap(
     above = wp.float32(0.0)
     if side > 1:
         above = wp.max(uneven[w], 0.0)
-    if not _reached(h, link, centre[b], half[b], dx, known, above, w):
+    found = _highest(h, link, centre[b], half[b], dx, w)
+    top = found[0] + above - known
+    if top <= found[1]:
         return
     n = h.shape[1] * side
     width = dx / float(side)
@@ -500,6 +494,8 @@ def _overlap(
     for start in range(first[b], last + 1, _GROUP):
         for q in range(_GROUP):
             p = wp.transform_point(link, points[wp.min(start + q, last)])
+            if p[2] > top + _CLEAR:
+                continue
             x = wp.clamp(p[0] / width + 0.5 * float(n - 1), 0.0, float(n - 1))
             y = wp.clamp(p[1] / width + 0.5 * float(n - 1), 0.0, float(n - 1))
             if b < runners:
