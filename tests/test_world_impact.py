@@ -138,6 +138,35 @@ def test_simultaneous_impacts_respect_layers_already_deposited(device):
     assert state.airborne.numpy()[0] == 1
 
 
+@pytest.mark.parametrize("first", [0, 10])
+def test_spill_meets_the_rising_bed_before_the_next_step(device, first):
+    from test_world_cutting import Bed
+
+    from hma.world import flight
+
+    @wp.kernel(module="unique")
+    def release(state: flight.Flight, low: int):
+        state.cursor[0] = low
+        origin = wp.vec3d(0.05, 0.05, 0.0005)
+        flight.emit(state, 0, 0, origin, wp.vec3d(0.0, 0.0, -1.0), wp.float64(1.0), wp.vec3())
+        state.cursor[0] = 10 - low
+        above = wp.vec3d(0.05, 0.05, 0.002)
+        flight.emit(state, 0, 0, above, wp.vec3d(0.5, 0.0, -0.15), wp.float64(0.2), wp.vec3())
+
+    bed = Bed(device, dx=DX, dt=1 / 256)
+    air = bed.tool._flight
+    wp.launch(release, 1, [air, first], device=device)
+    bed.step(0, 1.0)
+    bed.tool.check()
+    assert air.airborne.numpy()[0] == 0
+    assert air.live.numpy()[0] == 0
+    assert air.required_work.numpy()[0] == 0
+    heights = bed.h.numpy()[0].astype(float)
+    assert heights[100, 100] > 0.002
+    assert heights.sum() * KG_PER_M == pytest.approx(1.2, abs=1e-6)
+    assert (heights**2).sum() * KG_PER_M * G / 2 < 0.5
+
+
 def test_immediate_pour_keeps_launch_impulse_and_cannot_charge_spill_work(device):
     from test_world_cutting import Bed
 
