@@ -613,30 +613,30 @@ def _list(s: _Slope, f: _Fine):
 def _compare(s: _Slope, f: _Fine, lanes: int):
     """Work out what every listed contact cell gains and loses, in whole units of its column."""
     n = s.height.shape[1]
-    for slot in range(wp.tid(), f.count[0], lanes):
+    for task in range(wp.tid(), f.count[0] * SAMPLES, lanes):
+        slot, k = task // SAMPLES, task % SAMPLES
         at = f.columns[slot]
         w, i, j = at[0], at[1], at[2]
-        for k in range(SAMPLES):
-            row, col = i * SIDE + k // SIDE, j * SIDE + k % SIDE
-            h = _level(s, f, w, row, col)
-            incoming, outgoing = wp.int32(0), wp.int32(0)
-            for q in range(9):
-                u, v = row + q // 3 - 1, col + q % 3 - 1
-                if q == 4 or u < 0 or v < 0 or u >= n * SIDE or v >= n * SIDE:
-                    continue
-                other = _level(s, f, w, u, v)
-                x, y = u // SIDE, v // SIDE
-                low = wp.where(other < h, wp.vec2i(x, y), wp.vec2i(i, j))
-                high = wp.where(other < h, wp.vec2i(i, j), wp.vec2i(x, y))
-                amount = _amount(s, f, w, high, low, wp.abs(other - h), q % 2 == 0)
-                if amount == 0 or f.listed[w, x, y] < 0 or not _free(s, w, i, j, x, y):
-                    continue
-                if other < h:
-                    outgoing += amount
-                else:
-                    incoming += amount
-            f.net[slot, k] = incoming - outgoing
-            f.out[slot, k] = outgoing
+        row, col = i * SIDE + k // SIDE, j * SIDE + k % SIDE
+        h = _level(s, f, w, row, col)
+        incoming, outgoing = wp.int32(0), wp.int32(0)
+        for q in range(9):
+            u, v = row + q // 3 - 1, col + q % 3 - 1
+            if q == 4 or u < 0 or v < 0 or u >= n * SIDE or v >= n * SIDE:
+                continue
+            other = _level(s, f, w, u, v)
+            x, y = u // SIDE, v // SIDE
+            low = wp.where(other < h, wp.vec2i(x, y), wp.vec2i(i, j))
+            high = wp.where(other < h, wp.vec2i(i, j), wp.vec2i(x, y))
+            amount = _amount(s, f, w, high, low, wp.abs(other - h), q % 2 == 0)
+            if amount == 0 or f.listed[w, x, y] < 0 or not _free(s, w, i, j, x, y):
+                continue
+            if other < h:
+                outgoing += amount
+            else:
+                incoming += amount
+        f.net[slot, k] = incoming - outgoing
+        f.out[slot, k] = outgoing
 
 
 @wp.kernel
@@ -790,8 +790,9 @@ class Avalanche:
 
     def _run(self):
         """Let the listed contact cells slide for as long as whole columns do in a pass."""
+        workers = self._sliders * SAMPLES if self.device.is_cuda else 1
         for _ in range(self.sweeps):
-            self._launch(_compare, self._sliders, self.cells, self._sliders)
+            self._launch(_compare, workers, self.cells, workers)
             self._launch(_move, self._sliders, self.cells, self._sliders, self.change)
 
     def reset(self, mask=None):
