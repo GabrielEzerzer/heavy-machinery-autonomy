@@ -464,7 +464,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     pace = wp.length(scrape)
     if pace == 0.0:
         return wp.spatial_vector()
-    rate = wp.min(4.0 * bed.dt * pace / (m.width * bed.cell), (under[0] - _YIELD_DEPTH) / under[1])
+    rate = wp.min(4.0 * bed.dt * pace / (width * bed.cell), (under[0] - _YIELD_DEPTH) / under[1])
     for c in range(size * size):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
