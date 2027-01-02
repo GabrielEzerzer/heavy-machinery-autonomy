@@ -26,7 +26,7 @@ _NO_CONTACT = (
     "_efc_contact_update",
     "_update_gradient_JTCJ_dense",
 )
-_APART = "_overlap", "_relax_cuda"
+_APART = "_overlap", "_relax_cuda", "_press"
 
 
 @wp.struct
@@ -302,6 +302,7 @@ class Batch:
             )
             if self.monitor is not None:
                 self.monitor.observe()
+        self._memory = getattr(joined, "memory", None)
         return capture.graph
 
     def _gather(self):
