@@ -82,6 +82,7 @@ class _Bed:
     flow: wp.array3d(dtype=wp.vec2l)
     depth: wp.array3d(dtype=float)
     relief: wp.array3d(dtype=float)
+    steel: wp.array3d(dtype=float)
     out: wp.array3d(dtype=int)
     gain: wp.array3d(dtype=int)
     has_stored: wp.array(dtype=int)
@@ -481,6 +482,17 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
 
 
 @wp.func
+def _hold(bed: _Bed, m: _Motion, w: int, p: wp.vec3, e: float):
+    """Note how low steel stands in a contact cell, where it holds back a slide."""
+    half = 0.5 * float(_cells(bed))
+    u = int(wp.floor(p[0] / bed.cell + half)) - m.start[0]
+    v = int(wp.floor(p[1] / bed.cell + half)) - m.start[1]
+    if u >= 0 and v >= 0 and u < bed.steel.shape[1] and v < bed.steel.shape[2]:
+        if p[2] - e < bed.steel[w, u, v]:
+            wp.atomic_min(bed.steel, w, u, v, p[2] - e)
+
+
+@wp.func
 def _react(bed: _Bed, m: _Motion, w: int, k: int):
     """What a panel feels and does to the soil."""
     out = _Reaction()
@@ -495,6 +507,8 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     if origin[2] + wp.dot(m.turn[2], bed.points[k]) - e >= m.upper:
         return out
     r = m.turn @ bed.points[k]
+    if bed.parts > 1:
+        _hold(bed, m, w, origin + r, e)
     speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
     at = _place(bed, m, r, speed)
     if _off(bed, at):
@@ -712,8 +726,14 @@ def _commit(
 
 
 @wp.func
-def _slump(bed: _Bed, w: int, i: int, j: int):
-    """Let soil above repose run between the parts of a column, as it does between columns."""
+def _slump(bed: _Bed, w: int, i: int, j: int, u: int, v: int):
+    """Let soil above repose run between the parts of a column unless steel stands in its way."""
+    steel = _Parts()
+    for k in range(_SAMPLES):
+        a, b = u * _SIDE + k // _SIDE, v * _SIDE + k % _SIDE
+        steel[k] = bed.steel[w, a, b]
+        if steel[k] < wp.inf:
+            bed.steel[w, a, b] = wp.inf
     n = bed.height.shape[1]
     if i < 0 or j < 0 or i >= n or j >= n:
         return
@@ -738,6 +758,9 @@ def _slump(bed: _Bed, w: int, i: int, j: int):
                     continue
                 near = wp.where(way == 0 or way == 2, 1.0, _ROOT2)
                 delta = parts[k] - parts[x * _SIDE + y]
+                held = wp.min(steel[k], steel[x * _SIDE + y])
+                if held <= wp.max(parts[k], parts[x * _SIDE + y]):
+                    continue
                 excess = wp.abs(delta) - bed.rise * near
                 if excess > 0.0:
                     amount = wp.round(excess * bed.slide * wp.where(near > 1.0, 0.5, 1.0) * _UNITS)
@@ -941,7 +964,8 @@ def _shift(
         wide = side // bed.parts
         start = _start(pose[w, 1], bed.dx, bed.height.shape[1], wide)
         for k in range(lane, wide * wide, lanes):
-            _slump(bed, w, start[0] + k // wide, start[1] + k % wide)
+            u, v = k // wide, k % wide
+            _slump(bed, w, start[0] + u, start[1] + v, u, v)
     if lane != 0:
         return
     total, resistance = wp.spatial_vector(), wp.spatial_vector()
@@ -1026,6 +1050,7 @@ class Shell:
         bed.flow = wp.zeros(shape, dtype=wp.vec2l, device=device)
         bed.depth = wp.zeros(shape, dtype=float, device=device)
         bed.relief = wp.zeros(shape, dtype=float, device=device)
+        bed.steel = wp.full(shape, wp.inf, dtype=float, device=device)
         bed.out = wp.zeros(shape, dtype=int, device=device)
         bed.gain = wp.zeros(shape, dtype=int, device=device)
         bed.busy = wp.ones(count, dtype=int, device=device)
@@ -1082,3 +1107,4 @@ class Shell:
                 wp.launch(_flatten, bed.subcells.shape, args, device=device)
         for array in (bed.flow, bed.depth, bed.relief, bed.out, bed.gain):
             array.zero_()
+        bed.steel.fill_(wp.inf)
