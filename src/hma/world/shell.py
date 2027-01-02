@@ -31,7 +31,6 @@ _FLUX = 2.0**36
 _EXACT = 2.0**24
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _LANES = 256
-PANEL = None
 _WARP = 32
 _FINDERS = 32768
 _WARPS = 1024
@@ -1041,7 +1040,7 @@ class Shell:
         parts = _parts(dx)
         cell = dx / parts
         dense = _samples(model, min(cell / 2, _YIELD_DEPTH / 3))
-        points, areas, spans, probes = _panels(*dense, PANEL or cell / 2)
+        points, areas, spans, probes = _panels(*dense, cell / 2)
         steel = np.unique(dense[0].astype(np.float32), axis=0)
         self.steel = _steel(steel, count, device)
         self.probes = wp.array(probes, dtype=wp.vec4, device=device)
