@@ -164,6 +164,26 @@ def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie
 
 
 @wp.func
+def _part(offset: wp.vec2, outward: wp.vec2, radius: float, dx: float, k: int):
+    """The weight of one part of a wide column."""
+    part = wp.vec2(float(k // SIDE) - 1.5, float(k % SIDE) - 1.5) / float(SIDE)
+    margin = wp.max(0.75 / float(SIDE), 0.06 / dx)
+    return _weight(offset + part, outward, radius, margin, 0.0)[0]
+
+
+@wp.func
+def _mean_weight(offset: wp.vec2, outward: wp.vec2, radius: float, tie: float, dx: float):
+    """The weight of a column. A wide one averages its parts, as soil can land beside an edge."""
+    if dx <= 1.001 * CELL:
+        return _weight(offset, outward, radius, wp.max(0.75, 0.06 / dx), tie)
+    total = F(0.0)
+    for k in range(SAMPLES):
+        total += _part(offset, outward, radius, dx, k)
+    total /= F(SAMPLES)
+    return total, total > F(tie)
+
+
+@wp.func
 def _lay(
     subcells: wp.array4d(dtype=float),
     uneven: wp.array(dtype=float),
@@ -178,13 +198,10 @@ def _lay(
     dx: F,
 ):
     """Share what lands on a wide column between its parts by where they lie in the clump."""
-    margin = wp.max(0.75 / float(SIDE), 0.06 / float(dx))
     weights = _Parts()
     total = wp.float32(0.0)
     for k in range(SAMPLES):
-        part = wp.vec2(float(k // SIDE), float(k % SIDE)) - wp.vec2(1.5, 1.5)
-        local, _ = _weight(offset + part / float(SIDE), outward, radius, margin, 0.0)
-        weights[k] = float(local)
+        weights[k] = float(_part(offset, outward, radius, float(dx), k))
         total += weights[k]
     mean = subcells[w, i, j, SAMPLES]
     after = before + lift
@@ -217,10 +234,12 @@ def _deposit(
     y = float(state.particles[w, k, 1] / dx) + 0.5 * float(n - 1)
     outward = state.outward[w, k]
     tie = _TIE / float(dx)
-    margin = wp.max(0.75, 0.06 / float(dx))
     r = wp.max(1.0, 0.30 / float(dx))
-    i0, i1 = wp.max(0, int(x - r)), wp.min(n, int(x + r) + 1)
-    j0, j1 = wp.max(0, int(y - r)), wp.min(n, int(y + r) + 1)
+    reach = r
+    if dx > F(1.001 * CELL):
+        reach += 0.5
+    i0, i1 = wp.max(0, int(x - reach)), wp.min(n, int(x + reach) + 1)
+    j0, j1 = wp.max(0, int(y - reach)), wp.min(n, int(y + reach) + 1)
     weight = F(0.0)
     moment = F(0.0)
     squared = F(0.0)
@@ -228,7 +247,7 @@ def _deposit(
     for i in range(i0, i1):
         for j in range(j0, j1):
             offset = wp.vec2(float(i) - x, float(j) - y)
-            local, interior = _weight(offset, outward, r, margin, tie)
+            local, interior = _mean_weight(offset, outward, r, tie, float(dx))
             if local > F(0.0):
                 h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j])
                 if not wp.isfinite(h):
@@ -260,7 +279,7 @@ def _deposit(
                 for j in range(j0, j1):
                     h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
                     offset = wp.vec2(float(i) - x, float(j) - y)
-                    _, interior = _weight(offset, outward, r, margin, tie)
+                    _, interior = _mean_weight(offset, outward, r, tie, float(dx))
                     if h < level and interior:
                         total += h
                         squares += h * h
@@ -292,7 +311,7 @@ def _deposit(
     for i in range(i0, i1):
         for j in range(j0, j1):
             offset = wp.vec2(float(i) - x, float(j) - y)
-            local, interior = _weight(offset, outward, r, margin, tie)
+            local, interior = _mean_weight(offset, outward, r, tie, float(dx))
             if local > F(0.0):
                 depth = spread * scale * local
                 if spread < F(1.0) and interior:
