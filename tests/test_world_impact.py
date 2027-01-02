@@ -255,7 +255,12 @@ def test_dragging_through_a_shallow_groove_pays_for_stacked_side_spill(device, y
     assert mass + bed.tool.airborne.numpy()[0] == pytest.approx(0, abs=0.001)
 
 
-def pressed(device, clumps, *, away=(0, 0, 0), speed=0.2, drift=None, fresh=None):
+@pytest.fixture(params=["isolated", "coupled"])
+def pressed(request):
+    return lambda *args, **kwargs: _press(request.param, *args, **kwargs)
+
+
+def _press(mode, device, clumps, *, away=(0, 0, 0), speed=0.2, drift=None, fresh=None):
     """Land (slot, z, mass) side spill in one step beside a bucket moving at `speed`."""
     from hma.world import cutting, flight
 
@@ -278,10 +283,31 @@ def pressed(device, clumps, *, away=(0, 0, 0), speed=0.2, drift=None, fresh=None
     state.launch.fill_(launch)
     height = wp.zeros((1, 21, 21), dtype=float, device=device)
     args = [state, height, wp.float64(DX)]
-    wp.launch(flight.advance, (1, 8), [*args, wp.float64(1 / 256), 8], device=device)
-    wp.launch(
-        flight.land, 1, [*args, wp.float64(KG_PER_M), wp.zeros_like(height), None], device=device
-    )
+    if mode == "isolated":
+        wp.launch(flight.advance, (1, 8), [*args, wp.float64(1 / 256), 8], device=device)
+        wp.launch(
+            flight.land,
+            1,
+            [*args, wp.float64(KG_PER_M), wp.zeros_like(height), None],
+            device=device,
+        )
+    else:
+
+        @wp.kernel(module="unique")
+        def land_step(
+            air: flight.Flight,
+            h: wp.array3d(dtype=float),
+            c: wp.array3d(dtype=float),
+            dx: wp.float64,
+            dt: wp.float64,
+            kg: wp.float64,
+        ):
+            flight.resolve(air, h, c, dx, dt, kg, None, wp.tid())
+
+        state.count.fill_(len(clumps))
+        state.hits[0, : len(clumps)].assign(np.array([p[0] for p in clumps], np.int32))
+        inputs = [state, height, wp.zeros_like(height), DX, 1 / 256, KG_PER_M]
+        wp.launch(land_step, 1, inputs, device=device)
     paid = state.launch.numpy()["spill_work"][0]
     pose = wp.zeros((1, 2), dtype=wp.transform, device=device)
     pose.fill_(wp.transform_identity())
@@ -303,7 +329,7 @@ def pressed(device, clumps, *, away=(0, 0, 0), speed=0.2, drift=None, fresh=None
 
 
 @pytest.mark.parametrize("lane", [0, 1])
-def test_spill_stacked_on_an_earlier_clump_pushes_back_on_the_bucket_once(device, lane):
+def test_spill_stacked_on_an_earlier_clump_pushes_back_on_the_bucket_once(device, lane, pressed):
     state, _, paid, force = pressed(device, [(lane, 0, 1)])
     assert state.error.numpy()[0] == paid == force == 0
     state, bed, paid, force = pressed(device, [(lane, 0, 1), (10 + lane, 0, 1)])
@@ -315,7 +341,7 @@ def test_spill_stacked_on_an_earlier_clump_pushes_back_on_the_bucket_once(device
     assert state.required_work.numpy()[0] == pytest.approx(0, abs=1e-12)
 
 
-def test_same_step_spill_leaves_the_allowance_of_later_landings_alone(device):
+def test_same_step_spill_leaves_the_allowance_of_later_landings_alone(device, pressed):
     late_first = pressed(device, [(0, -1e-3, 1), (11, -1e-3, 1)], speed=0.08, fresh=10)
     late_last = pressed(device, [(1, -1e-3, 1), (7670, -1e-3, 1)], speed=0.08, fresh=0)
     for state, bed, paid, _ in (late_first, late_last):
@@ -340,7 +366,7 @@ def test_same_step_spill_leaves_the_allowance_of_later_landings_alone(device):
     ],
     ids=["pour", "left behind", "lifted", "reversed", "retreat", "almost still"],
 )
-def test_bucket_cannot_pay_for_soil_it_no_longer_carries_along(device, slot, change):
+def test_bucket_cannot_pay_for_soil_it_no_longer_carries_along(device, slot, change, pressed):
     state, bed, paid, force = pressed(device, [(slot, -0.003, 1)], **change)
     assert state.error.numpy()[0] == 4
     assert paid == force == 0
