@@ -71,6 +71,8 @@ def _has_trace(data, count, steps, declared):
         fields.update(("cut_offsets", "cut_cells", "cut_kg"))
     if any(key.endswith("_parts") for key in channels):
         fields.add("parts")
+        if any(key.endswith("_lip_samples") for key in channels):
+            fields.add("lip_samples")
     expected = {f"w{i}_{field}" for i in range(count) for field in fields}
     missing = (expected | {"signals"}).difference(data.files)
     if missing:

@@ -32,6 +32,19 @@ def trace(tmp_path_factory):
     return path
 
 
+def test_replay_reads_the_lip_spacing_from_the_recording(trace, tmp_path):
+    with np.load(trace) as archive:
+        data = dict(archive)
+    assert data.pop("w0_lip_samples").item() == 64
+    old = tmp_path / "old.npz"
+    np.savez(old, **data)
+    assert not verify(old)["failures"]
+    bad = tmp_path / "invalid.npz"
+    np.savez(bad, **data, w0_lip_samples=32)
+    with pytest.raises(ValueError, match="lip sample count"):
+        verify(bad)
+
+
 def test_unscheduled_driver_preserves_false_finish(trace):
     report = verify(trace)
     assert report["resistance_includes_weight"] is False
