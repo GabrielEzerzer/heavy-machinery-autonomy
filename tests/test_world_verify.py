@@ -989,7 +989,8 @@ def test_soil_that_arrives_after_the_lip_adds_no_credit(dx):
 @pytest.mark.parametrize("step", [(0, 0, 0), (0, 0, 0.5), (0, 0, 4), (0.01, 0, 0.5)])
 @pytest.mark.usefixtures("exact")
 def test_lip_that_stops_moving_forward_drops_its_claim(dx, step):
-    w, ends, shaved, _ = _shaved_wall(dx)
+    w, ends, shaved, _ = _shaved_wall(dx, pace=1 / 512 if dx == 0.05 else 1 / 256)
+    assert len(shaved) > 2
     for frame in shaved[:-1]:
         picked = slice(*w._cut_offsets[frame : frame + 2])
         claim = dict(zip(w._cut_cells[picked], w._cut_kg[picked], strict=True))
