@@ -43,8 +43,8 @@ _MASS = 1 << 28
 _ENERGY = 1 << 27
 _WORK = 1 << 26
 _BLOCK = 32
-_PIECES = 8
-_SPAN = 4
+_EDGE = 4, 4
+_FACE = 16, 2
 _GROUP = 8
 _PART = 1024
 _Soil = wp.types.vector(length=2 * _GROUP, dtype=float)
@@ -626,38 +626,41 @@ def _steel(
     """Measure edges of bucket steel, given by two corners, or faces, given by three."""
     w, b = wp.tid()
     link = pose[w, 1]
-    known = peak[w, 1]
+    deepest = peak[w, 1]
+    nearest = wp.float32(wp.inf)
     if b < runners:
-        known = wp.min(known, peak[w, 0])
-    above = wp.float32(0.0)
-    if side > 1:
-        above = wp.max(uneven[w], 0.0)
+        nearest = peak[w, 0]
     found = _highest(h, link, centre[b], half[b], dx, w)
-    if found[0] + above - known <= found[1]:
+    top = found[0]
+    if side > 1:
+        top += wp.max(uneven[w], 0.0)
+    if top - wp.min(deepest, nearest) <= found[1]:
         return
     width = dx / float(side)
     middle = 0.5 * float(h.shape[1] * side - 1)
     scale, origin = wp.vec3(1.0 / width, 1.0 / width, 1.0), wp.vec3(middle, middle, 0.0)
     border = wp.vec3(0.5, 0.5, 0.0)
-    nearest = wp.float32(0.0)
-    deepest = wp.float32(0.0)
     for s in range(first[b], first[b + 1]):
         p = wp.cw_mul(wp.transform_point(link, corners[s, 0]), scale) + origin
         q = wp.cw_mul(wp.transform_point(link, corners[s, 1]), scale) + origin
-        if corners.shape[1] == 2:
-            deepest = wp.max(deepest, _along(h, subcells, side, w, p, q, False))
-            if b < runners:
-                p, q = p + border, q + border
-                nearest = wp.max(nearest, _along(h, subcells, side, w, p, q, True))
-        else:
+        r = q
+        if corners.shape[1] == 3:
             r = wp.cw_mul(wp.transform_point(link, corners[s, 2]), scale) + origin
-            deepest = wp.max(deepest, _within(h, subcells, side, w, p, q, r, False))
-            if b < runners:
-                p, q, r = p + border, q + border, r + border
+        most = top - wp.min(p[2], wp.min(q[2], r[2])) + _CLEAR
+        if not most <= deepest:
+            if corners.shape[1] == 2:
+                deepest = wp.max(deepest, _along(h, subcells, side, w, p, q, False))
+            else:
+                deepest = wp.max(deepest, _within(h, subcells, side, w, p, q, r, False))
+        if not most <= nearest:
+            p, q, r = p + border, q + border, r + border
+            if corners.shape[1] == 2:
+                nearest = wp.max(nearest, _along(h, subcells, side, w, p, q, True))
+            else:
                 nearest = wp.max(nearest, _within(h, subcells, side, w, p, q, r, True))
-    if nearest > 0.0:
+    if b < runners and nearest > peak[w, 0]:
         wp.atomic_max(peak, w, 0, nearest)
-    if deepest > 0.0:
+    if deepest > peak[w, 1]:
         wp.atomic_max(peak, w, 1, deepest)
 
 
@@ -779,8 +782,9 @@ class ContactScreen:
             np.vstack(list(_triangles(terrain.model, names)))
             for names in (("runner",), ("shell", "cheek"))
         ]
-        for pieces in ([_edges(faces) for faces in steel], steel):
-            groups = [_blocks(_halved(p, _SPAN * dx / side), _PIECES) for p in pieces]
+        edges = [_edges(faces) for faces in steel]
+        for pieces, (span, size) in ((edges, _EDGE), (steel, _FACE)):
+            groups = [_blocks(_halved(p, span * dx / side), size) for p in pieces]
             inputs = [*bed, *_boxed(groups, device), len(groups[0]), self.peak, *soil]
             self._launches.append((_steel, (terrain.count, sum(map(len, groups))), inputs))
 
