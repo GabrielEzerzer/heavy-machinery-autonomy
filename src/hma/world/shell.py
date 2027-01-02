@@ -34,7 +34,6 @@ _WARPS = 1024
 STEEL_BLOCK = STEEL_GROUP = 16
 _SEARCHERS = 32
 _ROOT2 = math.sqrt(2.0)
-_Parts = wp.types.vector(length=_SAMPLES, dtype=wp.float32)
 _Sum = wp.types.vector(length=12, dtype=wp.int64)
 _Span = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
 
@@ -79,6 +78,9 @@ class _Bed:
     rise: float
     slide: float
     slides: int
+    low: wp.vec3
+    high: wp.vec3
+    zone: wp.array(dtype=wp.vec4i)
     flow: wp.array3d(dtype=wp.vec2l)
     depth: wp.array3d(dtype=float)
     relief: wp.array3d(dtype=float)
@@ -666,22 +668,24 @@ def _push(bed: _Bed, pose: wp.array2d(dtype=wp.transform), w: int, u: int, v: in
 @wp.func
 def _commit(
     bed: _Bed,
-    pose: wp.array2d(dtype=wp.transform),
+    start: wp.vec2i,
+    box: wp.vec4i,
     bed_change: wp.array(dtype=wp.float64),
     w: int,
     lane: int,
+    lanes: int,
 ):
+    """Move the exchanged soil in a box of columns and return the work it takes to raise it."""
     pushed = wp.float64(0.0)
     parts = bed.parts
-    side = bed.flow.shape[1] // parts
     share = 1.0 / float(parts * parts)
-    start = _start(pose[w, 1], bed.dx, bed.height.shape[1], side)
     rise = wp.float32(0.0)
-    for k in range(lane, side * side, _LANES):
+    rows, side = box[2] - box[0], box[3] - box[1]
+    for k in range(lane, rows * side, lanes):
         gain, loss = wp.int32(0), wp.int32(0)
         for part in range(parts * parts):
-            u = k // side * parts + part // parts
-            v = k % side * parts + part % parts
+            u = (box[0] + k // side) * parts - start[0] + part // parts
+            v = (box[1] + k % side) * parts - start[1] + part % parts
             gain += bed.gain[w, u, v]
             loss += bed.out[w, u, v]
             bed.flow[w, u, v] = wp.vec2l(wp.int64(0), wp.int64(0))
@@ -689,7 +693,7 @@ def _commit(
             bed.relief[w, u, v] = 0.0
         if gain == 0 and loss == 0:
             continue
-        i, j = start[0] + k // side, start[1] + k % side
+        i, j = box[0] + k // side, box[1] + k % side
         h = bed.height[w, i, j]
         c = bed.compaction[w, i, j]
         released = 0.0
@@ -704,8 +708,8 @@ def _commit(
         pushed += wp.float64(bed.compaction[w, i, j]) - wp.float64(c)
         peak = wp.float32(-_DEPTH)
         for part in range(parts * parts):
-            u = k // side * parts + part // parts
-            v = k % side * parts + part % parts
+            u = (box[0] + k // side) * parts - start[0] + part // parts
+            v = (box[1] + k % side) * parts - start[1] + part % parts
             if parts > 1:
                 local = _surface(bed.subcells[w, i, j, part], bed.subcells[w, i, j, _SAMPLES], h)
                 local += float(bed.gain[w, u, v] - bed.out[w, u, v]) / _UNITS
@@ -726,53 +730,60 @@ def _commit(
 
 
 @wp.func
-def _slump(bed: _Bed, w: int, i: int, j: int, u: int, v: int):
-    """Let soil above repose run between the parts of a column unless steel stands in its way."""
-    steel = _Parts()
-    for k in range(_SAMPLES):
-        a, b = u * _SIDE + k // _SIDE, v * _SIDE + k % _SIDE
-        steel[k] = bed.steel[w, a, b]
-        if steel[k] < wp.inf:
-            bed.steel[w, a, b] = wp.inf
+def _nearby(bed: _Bed, bucket: wp.transform):
+    """First and last columns around the bucket in which slides follow the contact cells."""
+    low, high = wp.vec2(wp.inf, wp.inf), wp.vec2(-wp.inf, -wp.inf)
+    for k in range(8):
+        corner = wp.vec3(
+            bed.low[0] if (k & 1) == 0 else bed.high[0],
+            bed.low[1] if (k & 2) == 0 else bed.high[1],
+            bed.low[2] if (k & 4) == 0 else bed.high[2],
+        )
+        p = wp.transform_point(bucket, corner)
+        low = wp.min(low, wp.vec2(p[0], p[1]))
+        high = wp.max(high, wp.vec2(p[0], p[1]))
     n = bed.height.shape[1]
-    if i < 0 or j < 0 or i >= n or j >= n:
-        return
-    parts = _Parts()
-    mean, top = bed.subcells[w, i, j, _SAMPLES], bed.height[w, i, j]
-    low, high = wp.float32(wp.inf), wp.float32(-wp.inf)
-    for k in range(_SAMPLES):
-        parts[k] = bed.subcells[w, i, j, k]
-        low, high = wp.min(low, parts[k]), wp.max(high, parts[k])
-    if high - low <= bed.rise:
-        return
-    for k in range(_SAMPLES):
-        parts[k] = _surface(parts[k], mean, top)
-    moved = wp.int32(0)
-    for _ in range(bed.slides):
-        after = parts
-        for k in range(_SAMPLES):
-            row, col = k // _SIDE, k % _SIDE
-            for way in range(4):
-                x, y = row + wp.min(way, 1), col + wp.where(way == 0, 1, way - 2)
-                if x >= _SIDE or y < 0 or y >= _SIDE:
-                    continue
-                near = wp.where(way == 0 or way == 2, 1.0, _ROOT2)
-                delta = parts[k] - parts[x * _SIDE + y]
-                held = wp.min(steel[k], steel[x * _SIDE + y])
-                if held <= wp.max(parts[k], parts[x * _SIDE + y]):
-                    continue
-                excess = wp.abs(delta) - bed.rise * near
-                if excess > 0.0:
-                    amount = wp.round(excess * bed.slide * wp.where(near > 1.0, 0.5, 1.0) * _UNITS)
-                    amount = wp.sign(delta) * amount / _UNITS
-                    after[k] -= amount
-                    after[x * _SIDE + y] += amount
-                    moved = 1
-        parts = after
-    if moved != 0:
-        for k in range(_SAMPLES):
-            bed.subcells[w, i, j, k] = parts[k]
-        bed.subcells[w, i, j, _SAMPLES] = top
+    half = 0.5 * float(n)
+    return wp.vec4i(
+        wp.max(0, int(wp.floor(low[0] / bed.dx + half)) - 1),
+        wp.max(0, int(wp.floor(low[1] / bed.dx + half)) - 1),
+        wp.min(n, int(wp.floor(high[0] / bed.dx + half)) + 2),
+        wp.min(n, int(wp.floor(high[1] / bed.dx + half)) + 2),
+    )
+
+
+@wp.func
+def _slide(bed: _Bed, zone: wp.vec4i, start: wp.vec2i, w: int, row: int, col: int):
+    """Exchange soil above repose with the contact cells around one unless steel stands between."""
+    u, v = row - start[0], col - start[1]
+    h, steel = _ground(bed, w, row, col), bed.steel[w, u, v]
+    incoming, outgoing = wp.int32(0), wp.int32(0)
+    for k in range(9):
+        x, y = row + k // 3 - 1, col + k % 3 - 1
+        i, j = x // _SIDE, y // _SIDE
+        inside = x >= 0 and y >= 0 and i >= zone[0] and j >= zone[1]
+        if k == 4 or not inside or i >= zone[2] or j >= zone[3]:
+            continue
+        diagonal = x != row and y != col
+        other = _ground(bed, w, x, y)
+        drop = wp.abs(other - h)
+        excess = drop - bed.rise * wp.where(diagonal, _ROOT2, 1.0)
+        if excess <= 0.0:
+            continue
+        if wp.min(steel, bed.steel[w, x - start[0], y - start[1]]) <= wp.max(h, other):
+            continue
+        if other < h:
+            receiver = bed.compaction[w, i, j]
+        else:
+            receiver = bed.compaction[w, row // _SIDE, col // _SIDE]
+        excess = wp.min(excess, wp.max(0.0, drop - 0.5 * receiver))
+        amount = int(wp.round(excess * bed.slide * wp.where(diagonal, 0.5, 1.0)))
+        if other < h:
+            outgoing += amount
+        else:
+            incoming += amount
+    bed.gain[w, u, v] = incoming
+    bed.out[w, u, v] = outgoing
 
 
 @wp.func
@@ -951,29 +962,41 @@ def _shift(
         for k in range(lane, 3, lanes):
             bed.dealt[k] = 0
     if bed.near[w] == 0:
+        if lane == 0 and bed.parts > 1:
+            bed.zone[w] = wp.vec4i()
         return
+    start = _window(bed, pose[w, 1])
     moved = bed.moved[w] != 0
     if moved:
+        i, j, wide = start[0] // bed.parts, start[1] // bed.parts, side // bed.parts
+        whole = wp.vec4i(i, j, i + wide, j + wide)
         for k in range(lane, side * side, lanes):
             _push(bed, pose, w, k // side, k % side)
         _wait()
         for k in range(lane, _LANES, lanes):
-            _put(parts, k, _commit(bed, pose, bed_change, w, k))
+            _put(parts, k, _commit(bed, start, whole, bed_change, w, k, _LANES))
         _wait()
     if bed.parts > 1:
-        wide = side // bed.parts
-        window = _window(bed, pose[w, 1])
         rows, cols = int(wp.ceil(0.4 / bed.cell)), int(wp.ceil(2.0 * _WIDTH / bed.cell))
         for k in range(lane, (rows + 1) * (cols + 1), lanes):
             t = float(k // (cols + 1)) / float(rows)
             y = _WIDTH * (float(k % (cols + 1)) / float(cols) - 0.5)
             point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
-            _hold(bed, window, w, wp.transform_point(pose[w, 1], point), 0.0)
+            _hold(bed, start, w, wp.transform_point(pose[w, 1], point), 0.0)
+        zone = _nearby(bed, pose[w, 1])
+        if lane == 0:
+            bed.zone[w] = zone
         _wait()
-        start = _start(pose[w, 1], bed.dx, bed.height.shape[1], wide)
-        for k in range(lane, wide * wide, lanes):
-            u, v = k // wide, k % wide
-            _slump(bed, w, start[0] + u, start[1] + v, u, v)
+        row, col = zone[0] * bed.parts, zone[1] * bed.parts
+        rows, cols = zone[2] * bed.parts - row, zone[3] * bed.parts - col
+        for _ in range(bed.slides):
+            for k in range(lane, rows * cols, lanes):
+                _slide(bed, zone, start, w, row + k // cols, col + k % cols)
+            _wait()
+            _commit(bed, start, zone, bed_change, w, lane, lanes)
+            _wait()
+        for k in range(lane, rows * cols, lanes):
+            bed.steel[w, row + k // cols - start[0], col + k % cols - start[1]] = wp.inf
     if lane != 0:
         return
     total, resistance = wp.spatial_vector(), wp.spatial_vector()
@@ -1054,7 +1077,11 @@ class Shell:
         bed.rise = cell * (soil.friction + soil.cohesion / (soil.density * 9.81 * _SLIP_DEPTH))
         rate = _DIFFUSIVITY * dt / (2 * cell**2)
         bed.slides = math.ceil(8 * rate)
-        bed.slide = rate / bed.slides
+        bed.slide = rate / bed.slides * _UNITS
+        lip = np.array(_TIP) + [[-0.134, -0.5 * _WIDTH, -0.124], [0, 0.5 * _WIDTH, 0]]
+        bed.low = wp.vec3(*np.minimum(steel.min(axis=0), lip[0]))
+        bed.high = wp.vec3(*np.maximum(steel.max(axis=0), lip[1]))
+        bed.zone = wp.zeros(count, dtype=wp.vec4i, device=device)
         bed.flow = wp.zeros(shape, dtype=wp.vec2l, device=device)
         bed.depth = wp.zeros(shape, dtype=float, device=device)
         bed.relief = wp.zeros(shape, dtype=float, device=device)
@@ -1116,3 +1143,4 @@ class Shell:
         for array in (bed.flow, bed.depth, bed.relief, bed.out, bed.gain):
             array.zero_()
         bed.steel.fill_(wp.inf)
+        bed.zone.zero_()

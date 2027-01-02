@@ -222,7 +222,8 @@ class Bed:
         self.shell = Shell(model, 1, dx, dt, device, soil, self.tool)
         self.payload = Payload(1, dt, device)
         points = self.shell.steel.points.numpy()
-        self.slopes = Avalanche(1, dx, dt, device, soil, (points.min(axis=0), points.max(axis=0)))
+        bounds = points.min(axis=0), points.max(axis=0)
+        self.slopes = Avalanche(1, dx, dt, device, soil, bounds, self.shell.bed.zone)
         if dx < 0.025:
             rate = _DIFFUSIVITY * dt / (2 * dx**2)
             if rate > 1 / 8:

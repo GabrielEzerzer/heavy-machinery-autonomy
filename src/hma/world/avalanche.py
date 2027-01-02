@@ -29,6 +29,7 @@ _Strip = wp.types.vector(length=_BLOCK + 2, dtype=float)
 class _Slope:
     clock: wp.array(dtype=int)
     busy: wp.array(dtype=int)
+    zone: wp.array(dtype=wp.vec4i)
     height: wp.array3d(dtype=float)
     compaction: wp.array3d(dtype=float)
     surface: wp.array3d(dtype=wp.vec2)
@@ -268,11 +269,18 @@ def _window(s: _Slope, pose: wp.array2d(dtype=wp.transform), w: int):
 
 
 @wp.func
+def _within(zone: wp.vec4i, i: int, j: int):
+    return i >= zone[0] and j >= zone[1] and i < zone[2] and j < zone[3]
+
+
+@wp.func
 def _slide(s: _Slope, w: int, i: int, j: int, h: float, origin: wp.vec2i):
     incoming = wp.int32(0)
     outgoing = wp.int32(0)
     c = wp.float32(0.0)
     c_loaded = wp.int32(0)
+    zone = s.zone[w]
+    fine = s.busy[w] != 0 and _within(zone, i, j)
     for x in range(wp.max(0, i - 1), wp.min(i + 2, s.height.shape[1])):
         for y in range(wp.max(0, j - 1), wp.min(j + 2, s.height.shape[2])):
             hn = s.height[w, x, y]
@@ -280,6 +288,8 @@ def _slide(s: _Slope, w: int, i: int, j: int, h: float, origin: wp.vec2i):
             diagonal = x != i and y != j
             excess = wp.abs(delta) - s.rise * (_DIAGONAL if diagonal else 1.0)
             if excess > 0.0:
+                if fine and _within(zone, x, y):
+                    continue
                 if s.has_ceiling[w] != 0:
                     c0 = _ceil_at(s, w, i, j, origin)
                     c1 = _ceil_at(s, w, x, y, origin)
@@ -450,7 +460,8 @@ def _commit(s: _Slope, with_pose: int, bed_change: wp.array(dtype=wp.float64)):
 
 
 class Avalanche:
-    def __init__(self, count, dx, dt, device, soil=SAND, bounds=None):
+    def __init__(self, count, dx, dt, device, soil=SAND, bounds=None, zone=None):
+        """Slides between the columns of a zone are left to the one who sets it."""
         self.device = wp.get_device(device)
         self.clock = wp.zeros(count, dtype=int, device=self.device)
         n = round(20 / dx)
@@ -465,6 +476,8 @@ class Avalanche:
         hz = 32 if dx >= 0.1 else 64 if dx >= 0.05 else 256
         self.period = max(1, round(1 / (dt * hz)))
         self._slope = s = _Slope()
+        s.busy = self.busy
+        s.zone = wp.zeros(count, dtype=wp.vec4i, device=self.device) if zone is None else zone
         s.clock, s.dirty_ceiling = self.clock, self._dirty_ceiling
         s.surface = wp.empty((count, n, n), dtype=wp.vec2, device=self.device)
         self.ceiling = wp.full((count, side, side), wp.inf, dtype=float, device=self.device)

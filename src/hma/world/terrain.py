@@ -229,7 +229,9 @@ class Terrain:
             self.invalid = wp.zeros(count, dtype=wp.bool)
             self.screen = ContactScreen(self)
             self.payload = Payload(count, dt, self.device)
-            self.slopes = Avalanche(count, dx, dt, self.device, soil, self.bounds)
+            self.slopes = Avalanche(
+                count, dx, dt, self.device, soil, self.bounds, self.shell.bed.zone
+            )
             self.idle = Idle(self)
             self.tool.busy = self.shell.bed.busy = self.slopes.busy = self.idle.busy
             if self.device.is_cpu:
