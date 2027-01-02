@@ -236,6 +236,67 @@ def test_lifting_compacted_soil_costs_work_and_downhill_flow_cannot_drive_tool(g
     np.testing.assert_allclose(costs[1] - costs[0], rise.clip(min=0), atol=1e-4)
 
 
+def _lifted(bed, cells, packed):
+    """Energy the soil gained since it had these contact cells and this compaction."""
+    change = 0.0
+    for sign, h, c in ((1, bed.contact_cells(), bed.c.numpy().astype(float)), (-1, cells, packed)):
+        c = np.broadcast_to(c[:, :, None, :, None], (*c.shape[:2], 4, c.shape[2], 4))
+        change += sign * (h + 2 + c.reshape(h.shape)) * (h - 2)
+    return change.sum(axis=(1, 2)) * SAND.density * (bed.shell.bed.dx / 4) ** 2 * 9.81 / 2
+
+
+def test_slow_push_pays_to_raise_soil_onto_a_tall_contact_cell(grid):
+    bed, dx = Bed(grid), grid[1]
+    bed.shell.bed.slides = 0
+    for panels in (bed.shell.points, bed.shell.areas, bed.shell.spans, bed.shell.probes):
+        panels.zero_()
+    bed.shell.points.numpy()[0] = [1, 0, 0.68]
+    bed.shell.areas.numpy()[0] = [0.05, 0, 0]
+    bed.pose.numpy()[0, 1] = [-1, 0, -0.685, 0, 0, 0, 1]
+    bed.v.numpy()[0, 1, 3] = 0.005
+    cells = bed.shell.bed.subcells.numpy().reshape(1, *bed.h.shape[1:], 17)
+    row, part = divmod(round(0.3 / (dx / 4) + 2 * bed.h.shape[1] - 0.5), 4)
+    middle = bed.h.shape[1] // 2
+    cells[0, row, middle - 2 : middle + 2, :16] = -0.2
+    cells[0, row, middle - 2 : middle + 2, 4 * part : 4 * part + 4] = 0.6
+    bed.shell.bed.uneven.fill_(0.6)
+    before = bed.contact_cells()
+    bed.apply()
+    paid = -bed.f.numpy()[0, 1, 3] * 0.005 * bed.shell.dt
+    assert abs(bed.h.numpy()).sum() > 0
+    assert paid >= _lifted(bed, before, np.zeros(bed.h.shape))[0] - 1e-6
+
+
+def test_steel_pays_for_the_lift_of_every_contact_cell(grid):
+    """Level pushes up a bank, inside and across the edge of the bed, then one that presses down."""
+    _, dx = grid
+    costs = []
+    for soil in (SAND, replace(SAND, density=2 * SAND.density)):
+        rng = np.random.default_rng(3)
+        bed = Bed(grid, 3, soil=soil)
+        bed.shell.bed.slides = 0
+        within = rng.uniform(-0.15, 0.15, (*bed.h.shape, 16))
+        within -= within.mean(axis=3, keepdims=True)
+        bed.h.numpy()[:] = rng.uniform(-0.1, 0.1, bed.h.shape)
+        bed.h.numpy()[:, :, bed.h.shape[2] // 2 + round(0.6 / dx) :] += 0.5
+        bed.c.numpy()[:] = rng.uniform(0, 0.1, bed.h.shape)
+        cells = bed.shell.bed.subcells.numpy()
+        cells[..., :16] = bed.h.numpy()[..., None] + within
+        cells[..., 16] = bed.h.numpy()
+        bed.shell.bed.uneven.fill_(0.3)
+        bed.pose.numpy()[:, 1, 2] = 0.7
+        bed.pose.numpy()[1, 1, 0] = 0.6 - 10
+        bed.v.numpy()[:, 1, 4] = 0.5
+        bed.v.numpy()[2, 1, 5] = -0.2
+        before, packed = bed.contact_cells(), bed.c.numpy().astype(float)
+        bed.apply()
+        lifted = _lifted(bed, before, packed)
+        costs.append(-(bed.f.numpy()[:, 1] * bed.v.numpy()[:, 1]).sum(axis=1) * bed.shell.dt)
+        assert (lifted > 0.01).all()
+        assert (costs[-1] >= lifted + bed.shell.stored.numpy().sum(axis=1)).all()
+    np.testing.assert_allclose((costs[1] - costs[0])[:2], lifted[:2], rtol=1e-3)
+
+
 def test_breakout_increases_with_burial_and_adhesion_and_ceases_in_air(grid):
     pull = []
     for soil in (SAND, SOILS["clay"]):

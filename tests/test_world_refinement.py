@@ -73,5 +73,5 @@ def test_wide_cells_push_a_wall_as_their_contact_cells_do():
 
     model = articulated_model(tracks=True, soil_dx=0.025)
     fine, wide = (next(sweep(model, dx)) for dx in (0.025, 0.1))
-    for key in ("moved_kg", "work_j", "peak_force_n", "interpolated_mm"):
+    for key in ("moved_kg", "work_j", "rise_j", "peak_force_n", "interpolated_mm"):
         assert wide[key] == pytest.approx(fine[key], rel=0.02)

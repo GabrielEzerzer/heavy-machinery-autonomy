@@ -540,6 +540,14 @@ def _buried(world, data):
     _packets(data, _quiet_flight(data))[:, 2] -= 1
 
 
+def _scraped(world, data):
+    frame = _quiet_flight(data)
+    w = _at(world, data, frame)
+    packet = _packets(data, frame)[0]
+    i, j = ((packet[:2] + 10) / 0.025).astype(int)
+    packet[2] = w.ground[i, j] - 0.04
+
+
 def _hidden_landing(world, data):
     frame = _quiet_flight(data)
     _edit(data, frame, _SIDE, 1, until=frame + 1)
@@ -580,6 +588,7 @@ _PASS = [
     (_detached, _SAND, {"Release away from bucket"}),
     (_gained, _SAND, {"Load changed in swing"}),
     (_buried, _SAND, {"Airborne material underground"}),
+    (_scraped, _SAND, {"Airborne material underground"}),
     (_hidden_landing, _SAND, {"Delivery and flight disagree"}),
     (_retained, _SAND, {"Pass 1 did not empty into the receiving area"}),
     (_retained, _STICKY, set()),
@@ -610,6 +619,32 @@ def test_packet_above_bed_cannot_vanish(recording):
     last = start + np.flatnonzero(affected)[-1]
     arrival = np.searchsorted(world._packet_offsets, last, side="right")
     failures = _found(checks._terrain_events, world)
+    assert failures == [f"Packet disappeared above ground at frame {arrival}"]
+
+
+def test_tall_cell_beside_a_packet_does_not_hide_that_it_vanished(recording, world):
+    data = deepcopy(recording.data)
+    starts, slots = data["packet_offsets"], data["slots"]
+    first, stop = starts[[_AT["Tip 1"], _AT["Return 1"]]]
+    path = first + np.flatnonzero(slots[first:stop] == slots[first])
+    arrival = int(np.searchsorted(starts, path[-1], side="right"))
+    w = _at(world, data, arrival - 1)
+    ground = w.ground.copy()
+    w.step()
+    x, y, z = data["particles"][path[-1], :3] + data["packet_velocity"][path[-1]] / FPS
+    i, j = int((x + 10) / 0.025), int((y + 10) / 0.025)
+    near = slice(i - 1, i + 2), slice(j - 1, j + 2)
+    top = max(ground[near].max(), w.ground[near].max())
+    data["particles"][path, 2] += top + 0.14 + 4.905 / FPS**2 - z
+    a, b = data["offsets"][arrival : arrival + 2]
+    row = a + np.searchsorted(data["cells"][a:b], i // 4 * 200 + j // 4)
+    assert row < b and data["cells"][row] == i // 4 * 200 + j // 4
+    parts = data["parts"][row]
+    tall = (i + 2) % 4 * 4 + (j + 2) % 4
+    rise = top + 0.2 - parts[tall]
+    parts -= rise / 15
+    parts[tall] += rise * 16 / 15
+    failures = _found(checks._terrain_events, _load(world, data))
     assert failures == [f"Packet disappeared above ground at frame {arrival}"]
 
 
