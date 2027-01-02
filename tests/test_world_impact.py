@@ -106,6 +106,15 @@ def test_dissipative_flat_impact_preserves_spread_at_centre_and_edge(device, cen
     assert state.required_work.numpy()[0] == 0
 
 
+def test_fast_spill_lands_where_it_meets_the_face_of_a_bank(device):
+    bed = np.zeros((11, 11), np.float32)
+    bed[6:] = 0.2
+    _, delta, _ = land(device, bed, [(0.04, 0, 0.05, 1)], velocity=(8, 0, -0.1))
+    i, j = np.indices(bed.shape)
+    weights = np.maximum(0, 3 - np.hypot(i - 5.5, j - 5))
+    np.testing.assert_allclose(delta, weights / (KG_PER_M * weights.sum()), atol=1e-7)
+
+
 def test_short_drop_at_corner_uses_only_available_low_ground(device):
     x, _ = np.indices((11, 11))
     bed = (-0.25 + 0.5 * DX * x).astype(np.float32)

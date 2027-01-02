@@ -919,6 +919,16 @@ def _reset(
         has_stored[w] = 0
 
 
+@wp.kernel
+def _flatten(
+    mask: wp.array(dtype=wp.bool), subcells: wp.array4d(dtype=float), uneven: wp.array(dtype=float)
+):
+    w, i, j, k = wp.tid()
+    if mask[w]:
+        subcells[w, i, j, k] = 0.0
+        uneven[w] = 0.0
+
+
 class Shell:
     def __init__(self, model, count, dx, dt, device, soil=SAND, tool=None):
         """A wide column is felt and moved in the parts its cutting tool keeps, or in its own."""
@@ -999,6 +1009,9 @@ class Shell:
         if mask is None:
             self.stored.zero_()
             bed.has_stored.zero_()
+            if self._own:
+                bed.subcells.zero_()
+                bed.uneven.zero_()
         else:
             mask = np.asarray(mask)
             if mask.shape != (self.stored.shape[0],) or mask.dtype != np.bool_:
@@ -1007,5 +1020,8 @@ class Shell:
             selected = wp.array(mask, dtype=wp.bool, device=device)
             args = [selected, self.stored, bed.has_stored]
             wp.launch(_reset, self.stored.shape, args, device=device)
+            if self._own:
+                args = [selected, bed.subcells, bed.uneven]
+                wp.launch(_flatten, bed.subcells.shape, args, device=device)
         for array in (bed.flow, bed.depth, bed.relief, bed.out, bed.gain):
             array.zero_()
