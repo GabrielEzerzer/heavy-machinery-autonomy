@@ -140,9 +140,8 @@ def test_simultaneous_impacts_respect_layers_already_deposited(device):
 
 @pytest.mark.parametrize("first", [0, 10])
 def test_spill_meets_the_rising_bed_before_the_next_step(device, first):
-    from test_world_cutting import Bed
-
     from hma.world import flight
+    from test_world_cutting import Bed
 
     @wp.kernel(module="unique")
     def release(state: flight.Flight, low: int):
