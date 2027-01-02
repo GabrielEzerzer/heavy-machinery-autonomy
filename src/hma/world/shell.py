@@ -448,6 +448,10 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     if low <= -_DEPTH:
         return wp.spatial_vector()
     under = wp.vec3()
+    reach = (width - 1.0) * 0.5
+    slide = bed.dt / bed.cell
+    ahead = x + wp.clamp(slide * speed[0], -reach, reach)
+    across = y + wp.clamp(slide * speed[1], -reach, reach)
     local = wp.vec2()
     for c in range(size * size):
         row, col = left + c % size, back + c // size
@@ -456,7 +460,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
             ground = _ground(bed, w, row, col)
             low = wp.min(low, ground)
             contact = ground - floor
-            share = _cover(row, x, 1.0) * _cover(col, y, 1.0)
+            share = _cover(row, ahead, 1.0) * _cover(col, across, 1.0)
             local += share * wp.vec2(contact, wp.max(0.0, contact - _YIELD_DEPTH))
             if contact > 0.0:
                 under += weight * wp.vec3(contact, wp.max(0.0, contact - _YIELD_DEPTH), 1.0)
@@ -484,7 +488,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
             u, v = row - m.start[0], col - m.start[1]
             if contact > _YIELD_DEPTH:
                 exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
-                share = _cover(row, x, 1.0) * _cover(col, y, 1.0)
+                share = _cover(row, ahead, 1.0) * _cover(col, across, 1.0)
                 hit = wp.min(1.0, share * contact / _YIELD_DEPTH)
                 fraction = wp.min(1.0, wp.max(rate * exposure, direct * hit))
                 amount = fraction * (contact - _YIELD_DEPTH)
