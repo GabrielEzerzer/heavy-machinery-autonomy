@@ -12,7 +12,7 @@ import warp as wp
 
 from hma.machine.mass import FRONT
 from hma.world.column import CELL, SAMPLES, SIDE, ground
-from hma.world.lanes import put, wait_block
+from hma.world.lanes import fused, product, put, wait_block
 
 wp.set_module_options({"enable_backward": False})
 
@@ -178,8 +178,11 @@ def _pushed(launch: Launch, lane: int, point: wp.vec3d, velocity: wp.vec3d, cost
 
 @wp.func
 def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie: float):
-    taper = wp.max(0.0, radius - wp.length(offset))
-    side = wp.max(0.0, margin + wp.dot(offset, outward))
+    """The share of a packet a cell takes. Each product rounds the same way wherever this is used."""
+    apart = fused(offset[1], offset[1], product(offset[0], offset[0]))
+    taper = wp.max(0.0, radius - wp.sqrt(apart))
+    ahead = fused(outward[1], offset[1], product(outward[0], offset[0]))
+    side = wp.max(0.0, margin + ahead)
     return F(taper * side), wp.min(taper, side) > tie
 
 
@@ -237,6 +240,14 @@ def _spot(state: Flight, w: int, k: int, n: int, cell: F):
 def _share(spot: _Spot, row: int, col: int):
     offset = wp.vec2(float(row) - spot.x, float(col) - spot.y)
     return _weight(offset, spot.outward, spot.radius, spot.margin, spot.tie)
+
+
+@wp.func
+def _laid(spot: _Spot, row: int, col: int):
+    """The same share as soil is laid, which has always rounded its products the other way round."""
+    offset = wp.vec2(float(col) - spot.y, float(row) - spot.x)
+    outward = wp.vec2(spot.outward[1], spot.outward[0])
+    return _weight(offset, outward, spot.radius, spot.margin, spot.tie)
 
 
 @wp.func
@@ -385,7 +396,7 @@ def _deposit(
             peak = wp.float32(-2.0)
             for part in range(parts * parts):
                 row, col = i * parts + part // parts, j * parts + part % parts
-                local, interior = _share(spot, row, col)
+                local, interior = _laid(spot, row, col)
                 depth = F(0.0)
                 if local > F(0.0):
                     depth = spread * scale * local
