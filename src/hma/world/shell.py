@@ -960,9 +960,9 @@ def _shift(
     if w == 0:
         for k in range(lane, 3, lanes):
             bed.dealt[k] = 0
+    if lane == 0 and bed.parts > 1:
+        bed.zone[w] = wp.vec4i()
     if bed.near[w] == 0:
-        if lane == 0 and bed.parts > 1:
-            bed.zone[w] = wp.vec4i()
         return
     start = _window(bed, pose[w, 1])
     moved = bed.moved[w] != 0
@@ -975,7 +975,7 @@ def _shift(
         for k in range(lane, _LANES, lanes):
             _put(parts, k, _commit(bed, start, whole, bed_change, w, k, _LANES))
         _wait()
-    if bed.parts > 1:
+    if bed.parts > 1 and bed.count[w] > 0:
         rows, cols = int(wp.ceil(0.4 / bed.cell)), int(wp.ceil(2.0 * _WIDTH / bed.cell))
         for k in range(lane, (rows + 1) * (cols + 1), lanes):
             t = float(k // (cols + 1)) / float(rows)
