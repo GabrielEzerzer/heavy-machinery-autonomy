@@ -11,7 +11,6 @@ import warp as wp
 from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world import flight
 from hma.world.balance import PAYLOAD_CENTRE
-from hma.world.column import CELL as _CELL
 from hma.world.column import SAMPLES as _SAMPLES
 from hma.world.column import SIDE as _SIDE
 from hma.world.column import surface as _surface
@@ -52,10 +51,6 @@ def _entering(sweep: wp.vec3, span: wp.vec3, mouth: wp.vec3):
 
 @wp.func
 def _sample(point: wp.vec3, dx: float, k: int):
-    if dx > 1.001 * _CELL:
-        centre = 0.5 * float(_SIDE - 1)
-        offset = wp.vec3(float(k // _SIDE) - centre, float(k % _SIDE) - centre, 0.0)
-        return point + (dx / float(_SIDE)) * offset
     row = (k % _SIDE) * _SIDE + _SIDE - 1 - k // _SIDE
     scale = dx / float(_SAMPLES)
     mid = 0.5 * float(_SAMPLES - 1)

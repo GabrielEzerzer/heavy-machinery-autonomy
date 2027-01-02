@@ -444,6 +444,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     if low <= -_DEPTH:
         return wp.spatial_vector()
     under = wp.vec3()
+    local = wp.vec2()
     for c in range(size * size):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
@@ -451,10 +452,12 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
             ground = _ground(bed, w, row, col)
             low = wp.min(low, ground)
             contact = ground - floor
+            share = _cover(row, x, 1.0) * _cover(col, y, 1.0)
+            local += share * wp.vec2(contact, wp.max(0.0, contact - _YIELD_DEPTH))
             if contact > 0.0:
                 under += weight * wp.vec3(contact, wp.max(0.0, contact - _YIELD_DEPTH), 1.0)
     under = under / (width * width)
-    if under[0] <= _YIELD_DEPTH:
+    if under[1] <= 0.0 or wp.max(under[0], local[0]) <= _YIELD_DEPTH:
         return wp.spatial_vector()
     behind = m.lip - wp.transform_get_translation(m.bucket) - r
     scrape = wp.vec3(speed[0], speed[1], 0.0)
@@ -464,7 +467,11 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     pace = wp.length(scrape)
     if pace == 0.0:
         return wp.spatial_vector()
-    rate = wp.min(4.0 * bed.dt * pace / (width * bed.cell), (under[0] - _YIELD_DEPTH) / under[1])
+    travel = 4.0 * bed.dt * pace / bed.cell
+    rate = wp.min(travel / width, wp.max(0.0, under[0] - _YIELD_DEPTH) / under[1])
+    direct = wp.float32(0.0)
+    if local[0] > _YIELD_DEPTH and local[1] > 0.0:
+        direct = wp.min(travel, (local[0] - _YIELD_DEPTH) / local[1])
     for c in range(size * size):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
@@ -473,7 +480,10 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
             u, v = row - m.start[0], col - m.start[1]
             if contact > _YIELD_DEPTH:
                 exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
-                amount = wp.min(1.0, rate * exposure) * (contact - _YIELD_DEPTH)
+                share = _cover(row, x, 1.0) * _cover(col, y, 1.0)
+                hit = wp.min(1.0, share * contact / _YIELD_DEPTH)
+                fraction = wp.min(1.0, wp.max(rate * exposure, direct * hit))
+                amount = fraction * (contact - _YIELD_DEPTH)
                 if amount > bed.relief[w, u, v]:
                     _raise(bed.relief, w, u, v, amount)
     face = (probe[3] * under[2] / wp.max(0.01, pace)) * scrape
