@@ -449,7 +449,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
         return wp.spatial_vector()
     under = wp.vec3()
     reach = (width - 1.0) * 0.5
-    slide = bed.dt / bed.cell
+    slide = 0.5 * bed.dt / bed.cell
     ahead = x + wp.clamp(slide * speed[0], -reach, reach)
     across = y + wp.clamp(slide * speed[1], -reach, reach)
     local = wp.vec2()
