@@ -63,6 +63,7 @@ class _Motion:
 class _Bed:
     dx: float
     cell: float
+    inverse: float
     parts: int
     dt: float
     height: wp.array3d(dtype=float)
@@ -309,6 +310,35 @@ def _raise(a: wp.array3d(dtype=float), w: int, u: int, v: int, value: float):
     """Atomic maximum of floats that are never negative, which order as integers do."""
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+float* low = &wp::index(a, w, u, v);
+const int bits = __float_as_int(value);
+if (bits < 0)
+    atomicMax((unsigned*)low, (unsigned)bits);
+else
+    atomicMin((int*)low, bits);
+#else
+wp::atomic_min(a, w, u, v, value);
+#endif
+""")
+def _lower(a: wp.array3d(dtype=float), w: int, u: int, v: int, value: float):
+    """Atomic minimum of floats in one step, as those below zero order backwards as integers."""
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+const float near = __fmul_rn(length, inverse);
+return __fmaf_rn(__fmaf_rn(-cell, near, length), inverse, near);
+#else
+return length / cell;
+#endif
+""")
+def _across(length: float, cell: float, inverse: float) -> float:
+    """A length in contact cells, rounded as a division is, from the rounded inverse of a cell."""
+    ...
+
+
 @wp.func
 def _ground(bed: _Bed, w: int, row: int, col: int):
     """The soil in one contact cell, which is a part of a wide column the lip has shaped."""
@@ -351,13 +381,12 @@ def _wet(depth: float, e: float):
 
 
 @wp.func
-def _patch(h: float, floor: float, e: float, stiffness: float, drag_limit: float):
-    middle = h - floor
+def _patch(middle: float, e: float, stiffness: float, sunk: float):
     depth = _mean(middle, e)
     return wp.vec3(
         depth,
         _wet(middle, e),
-        stiffness * (depth - _mean(middle - drag_limit / stiffness, e)),
+        stiffness * (depth - _mean(middle - sunk, e)),
     )
 
 
@@ -377,7 +406,8 @@ def _place(bed: _Bed, m: _Motion, r: wp.vec3):
     """The row, column and height a panel meets the soil at, where the lip has already cut."""
     half = 0.5 * float(_cells(bed) - 1)
     p = wp.transform_get_translation(m.bucket) + r
-    return wp.vec3(p[0] / bed.cell + half, p[1] / bed.cell + half, p[2])
+    x, y = _across(p[0], bed.cell, bed.inverse), _across(p[1], bed.cell, bed.inverse)
+    return wp.vec3(x + half, y + half, p[2])
 
 
 @wp.func
@@ -440,9 +470,8 @@ def _touches(bed: _Bed, m: _Motion, w: int, k: int):
     far = wp.vec2i(left + m.size - 1, back + m.size - 1)
     if under >= _top(bed, m, w, wp.vec2i(left, back), far):
         return False
-    for c in range(m.size * m.size):
-        row, col = left + c % m.size, back + c // m.size
-        if row >= 0 and row < n and col >= 0 and col < n:
+    for col in range(wp.max(back, 0), wp.min(back + m.size, n)):
+        for row in range(wp.max(left, 0), wp.min(left + m.size, n)):
             if under < _level(bed, m, w, row, col):
                 return True
     return False
@@ -477,15 +506,16 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     if low <= -_DEPTH:
         return wp.spatial_vector()
     under = wp.vec3()
-    for c in range(size * size):
-        row, col = left + c % size, back + c // size
-        weight = _cover(row, x, width) * _cover(col, y, width)
-        if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            ground = _level(bed, m, w, row, col)
-            low = wp.min(low, ground)
-            contact = ground - floor
-            if contact > 0.0:
-                under += weight * wp.vec3(contact, wp.max(0.0, contact - _YIELD_DEPTH), 1.0)
+    for col in range(wp.max(back, 0), wp.min(back + size, n)):
+        beside = _cover(col, y, width)
+        for row in range(wp.max(left, 0), wp.min(left + size, n)):
+            weight = _cover(row, x, width) * beside
+            if weight > 0.0:
+                ground = _level(bed, m, w, row, col)
+                low = wp.min(low, ground)
+                contact = ground - floor
+                if contact > 0.0:
+                    under += weight * wp.vec3(contact, wp.max(0.0, contact - _YIELD_DEPTH), 1.0)
     under = under / (width * width)
     if under[0] <= _YIELD_DEPTH:
         return wp.spatial_vector()
@@ -498,13 +528,13 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     if pace == 0.0:
         return wp.spatial_vector()
     rate = wp.min(4.0 * bed.dt * pace / (width * bed.cell), (under[0] - _YIELD_DEPTH) / under[1])
-    for c in range(size * size):
-        row, col = left + c % size, back + c // size
-        weight = _cover(row, x, width) * _cover(col, y, width)
-        if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
+    for col in range(wp.max(back, 0), wp.min(back + size, n)):
+        beside = _cover(col, y, width)
+        for row in range(wp.max(left, 0), wp.min(left + size, n)):
+            weight = _cover(row, x, width) * beside
             contact = _level(bed, m, w, row, col) - floor
             u, v = row - m.start[0], col - m.start[1]
-            if contact > _YIELD_DEPTH:
+            if weight > 0.0 and contact > _YIELD_DEPTH:
                 exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
                 amount = wp.min(1.0, rate * exposure) * (contact - _YIELD_DEPTH)
                 if amount > bed.relief[w, u, v]:
@@ -517,11 +547,11 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
 def _hold(bed: _Bed, start: wp.vec2i, w: int, p: wp.vec3):
     """Note how low steel stands in a contact cell, where it holds back a slide."""
     half = 0.5 * float(_cells(bed))
-    u = int(wp.floor(p[0] / bed.cell + half)) - start[0]
-    v = int(wp.floor(p[1] / bed.cell + half)) - start[1]
+    u = int(wp.floor(_across(p[0], bed.cell, bed.inverse) + half)) - start[0]
+    v = int(wp.floor(_across(p[1], bed.cell, bed.inverse) + half)) - start[1]
     if u >= 0 and v >= 0 and u < bed.steel.shape[1] and v < bed.steel.shape[2]:
         if p[2] < bed.steel[w, u, v]:
-            wp.atomic_min(bed.steel, w, u, v, p[2])
+            _lower(bed.steel, w, u, v, p[2])
 
 
 @wp.func
@@ -595,12 +625,16 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     patch = wp.vec3()
     if _level(bed, m, w, int(x + 0.5), int(y + 0.5)) <= -_DEPTH:
         return out
-    for c in range(size * size):
-        row, col = left + c % size, back + c // size
-        weight = _cover(row, x, width) * _cover(col, y, width)
-        if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            ground = _level(bed, m, w, row, col)
-            patch += weight * _patch(ground, floor, e, bed.stiffness, drag_limit)
+    first = wp.vec2i(wp.max(left, 0), wp.max(back, 0))
+    last = wp.vec2i(wp.min(left + size, n), wp.min(back + size, n))
+    sunk = drag_limit / bed.stiffness
+    for col in range(first[1], last[1]):
+        beside = _cover(col, y, width)
+        for row in range(first[0], last[0]):
+            weight = _cover(row, x, width) * beside
+            if weight > 0.0:
+                middle = _level(bed, m, w, row, col) - floor
+                patch += weight * _patch(middle, e, bed.stiffness, sunk)
     patch = patch / (width * width)
     if patch[1] <= 0.0:
         return out
@@ -615,10 +649,12 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
         travel = wp.normalize(push)
         volume = sweep * bed.dt / (width * width * patch[1])
         flux = travel * (volume / (bed.cell * bed.cell) * _FLUX)
-        for c in range(size * size):
-            row, col = left + c % size, back + c // size
-            weight = _cover(row, x, width) * _cover(col, y, width)
-            if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
+        for col in range(first[1], last[1]):
+            beside = _cover(col, y, width)
+            for row in range(first[0], last[0]):
+                weight = _cover(row, x, width) * beside
+                if weight == 0.0:
+                    continue
                 middle = _level(bed, m, w, row, col) - floor
                 moved = flux * (weight * _wet(middle, e))
                 cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
@@ -1197,6 +1233,7 @@ class Shell:
         shape = count, side * parts, side * parts
         self.bed = bed = _Bed()
         bed.dx, bed.dt, bed.cell, bed.parts = dx, dt, cell, parts
+        bed.inverse = 1 / float(np.float32(cell))
         self._own = tool is None and parts > 1
         if self._own:
             n = round(20 / dx)
