@@ -11,7 +11,7 @@ import warp as wp
 from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world import balance
 from hma.world.balance import PAYLOAD_CENTRE
-from hma.world.cutting import _TOOTH, _WIDTH
+from hma.world.cutting import _SAMPLES, _SIDE, _TOOTH, _WIDTH, _surface
 from hma.world.footprint import _DAMPING, _DEPTH
 from hma.world.material import SAND
 
@@ -21,11 +21,13 @@ _RUNOUT = 0.3
 _MOBILIZED = 0.5
 _YIELD_DEPTH = 0.025
 _LAYER = 0.01
+_FINE = 0.025
 _UNITS = 2.0**23
 _FLUX = 2.0**36
 _EXACT = 2.0**24
 _CENTRE = wp.vec3(*PAYLOAD_CENTRE)
 _LANES = 256
+PANEL = None
 _WARP = 32
 _FINDERS = 32768
 _WARPS = 1024
@@ -54,9 +56,13 @@ class _Motion:
 @wp.struct
 class _Bed:
     dx: float
+    cell: float
+    parts: int
     dt: float
     height: wp.array3d(dtype=float)
     compaction: wp.array3d(dtype=float)
+    subcells: wp.array4d(dtype=float)
+    uneven: wp.array(dtype=float)
     points: wp.array(dtype=wp.vec3)
     areas: wp.array(dtype=wp.vec3)
     spans: wp.array(dtype=_Span)
@@ -284,6 +290,22 @@ def _raise(a: wp.array3d(dtype=float), w: int, u: int, v: int, value: float):
 
 
 @wp.func
+def _ground(bed: _Bed, w: int, row: int, col: int):
+    """The soil in one contact cell, which is a part of a wide column the lip has shaped."""
+    if bed.parts == 1:
+        return bed.height[w, row, col]
+    i, j = row // _SIDE, col // _SIDE
+    k = (row % _SIDE) * _SIDE + col % _SIDE
+    return _surface(bed.subcells[w, i, j, k], bed.subcells[w, i, j, _SAMPLES], bed.height[w, i, j])
+
+
+@wp.func
+def _cells(bed: _Bed):
+    """Contact cells along a side of the bed."""
+    return bed.height.shape[1] * bed.parts
+
+
+@wp.func
 def _mean(depth: float, e: float):
     """Mean over a panel of the depth of its steel below a level, where only soil counts."""
     if depth >= e:
@@ -328,16 +350,16 @@ def _cover(cell: int, centre: float, width: float):
 @wp.func
 def _place(bed: _Bed, m: _Motion, r: wp.vec3, speed: wp.vec3):
     """The row, column and height a panel meets the soil at, at most one cell ahead of it."""
-    half = 0.5 * float(bed.height.shape[1] - 1)
+    half = 0.5 * float(_cells(bed) - 1)
     motion = bed.dt * wp.vec3(speed[0], speed[1], 0.0)
-    motion = motion * (bed.dx / wp.max(bed.dx, wp.length(motion)))
+    motion = motion * (bed.cell / wp.max(bed.cell, wp.length(motion)))
     p = wp.transform_get_translation(m.bucket) + r + motion
-    return wp.vec3(p[0] / bed.dx + half, p[1] / bed.dx + half, p[2])
+    return wp.vec3(p[0] / bed.cell + half, p[1] / bed.cell + half, p[2])
 
 
 @wp.func
 def _off(bed: _Bed, at: wp.vec3):
-    edge = float(bed.height.shape[1]) - 0.5
+    edge = float(_cells(bed)) - 0.5
     return at[0] < -0.5 or at[0] >= edge or at[1] < -0.5 or at[1] >= edge
 
 
@@ -353,14 +375,14 @@ def _touches(bed: _Bed, m: _Motion, w: int, k: int):
         return False
     r = m.turn @ bed.points[k]
     at = _place(bed, m, r, wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r))
-    n = bed.height.shape[1]
+    n = _cells(bed)
     left = int(wp.floor(at[0] - 0.5 * (m.width - 1.0)))
     back = int(wp.floor(at[1] - 0.5 * (m.width - 1.0)))
     top = wp.float32(-_DEPTH)
     for c in range(m.size * m.size):
         row, col = left + c % m.size, back + c // m.size
         if row >= 0 and row < n and col >= 0 and col < n:
-            top = wp.max(top, bed.height[w, row, col])
+            top = wp.max(top, _ground(bed, w, row, col))
     return under < top
 
 
@@ -384,7 +406,7 @@ def _bites(bed: _Bed, m: _Motion, w: int, k: int):
         at = _place(bed, m, r, wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r))
         low = wp.min(low, at)
         high = wp.max(high, wp.vec2(at[0], at[1]))
-    last = bed.height.shape[1] - 1
+    last = _cells(bed) - 1
     reach = 0.5 * (m.width - 1.0)
     edge = float(last)
     left = int(wp.floor(wp.clamp(low[0], 0.0, edge) - reach))
@@ -394,7 +416,7 @@ def _bites(bed: _Bed, m: _Motion, w: int, k: int):
     top = wp.float32(-_DEPTH)
     for row in range(wp.max(left, 0), wp.min(right, last + 1)):
         for col in range(wp.max(back, 0), wp.min(front, last + 1)):
-            top = wp.max(top, bed.height[w, row, col])
+            top = wp.max(top, _ground(bed, w, row, col))
     return top - wp.max(-_DEPTH, low[2]) > 0.999 * _YIELD_DEPTH
 
 
@@ -407,13 +429,13 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     at = _place(bed, m, r, speed)
     if _off(bed, at):
         return wp.spatial_vector()
-    n, width, size = bed.height.shape[1], m.width, m.size
+    n, width, size = _cells(bed), m.width, m.size
     x = wp.clamp(at[0], 0.0, float(n - 1))
     y = wp.clamp(at[1], 0.0, float(n - 1))
     floor = wp.max(-_DEPTH, at[2])
     left = int(wp.floor(x - 0.5 * (width - 1.0)))
     back = int(wp.floor(y - 0.5 * (width - 1.0)))
-    low = bed.height[w, int(x + 0.5), int(y + 0.5)]
+    low = _ground(bed, w, int(x + 0.5), int(y + 0.5))
     if low <= -_DEPTH:
         return wp.spatial_vector()
     under = wp.vec3()
@@ -421,8 +443,9 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
         if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            low = wp.min(low, bed.height[w, row, col])
-            contact = bed.height[w, row, col] - floor
+            ground = _ground(bed, w, row, col)
+            low = wp.min(low, ground)
+            contact = ground - floor
             if contact > 0.0:
                 under += weight * wp.vec3(contact, wp.max(0.0, contact - _YIELD_DEPTH), 1.0)
     under = under / (width * width)
@@ -436,12 +459,12 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     pace = wp.length(scrape)
     if pace == 0.0:
         return wp.spatial_vector()
-    rate = wp.min(4.0 * bed.dt * pace / (width * bed.dx), (under[0] - _YIELD_DEPTH) / under[1])
+    rate = wp.min(4.0 * bed.dt * pace / (width * bed.cell), (under[0] - _YIELD_DEPTH) / under[1])
     for c in range(size * size):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
         if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            contact = bed.height[w, row, col] - floor
+            contact = _ground(bed, w, row, col) - floor
             u, v = row - m.start[0], col - m.start[1]
             if contact > _YIELD_DEPTH:
                 exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
@@ -459,7 +482,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     bucket, twist = m.bucket, m.twist
     width, size = m.width, m.size
     origin = wp.transform_get_translation(bucket)
-    n = bed.height.shape[1]
+    n = _cells(bed)
     energy = bed.stored[w, k]
     if energy != 0.0:
         bed.stored[w, k] = 0.0
@@ -483,13 +506,14 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     sliding = push if tooth and drawing else horizontal
     drag_limit = _DAMPING * wp.length(sliding)
     patch = wp.vec3()
-    if bed.height[w, int(x + 0.5), int(y + 0.5)] <= -_DEPTH:
+    if _ground(bed, w, int(x + 0.5), int(y + 0.5)) <= -_DEPTH:
         return out
     for c in range(size * size):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
         if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            patch += weight * _patch(bed.height[w, row, col], floor, e, bed.stiffness, drag_limit)
+            ground = _ground(bed, w, row, col)
+            patch += weight * _patch(ground, floor, e, bed.stiffness, drag_limit)
     patch = patch / (width * width)
     if patch[1] <= 0.0:
         return out
@@ -503,12 +527,12 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
         out.moved = 1
         travel = wp.normalize(push)
         volume = sweep * bed.dt / (width * width * patch[1])
-        flux = travel * (volume / (bed.dx * bed.dx) * _FLUX)
+        flux = travel * (volume / (bed.cell * bed.cell) * _FLUX)
         for c in range(size * size):
             row, col = left + c % size, back + c // size
             weight = _cover(row, x, width) * _cover(col, y, width)
             if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-                middle = bed.height[w, row, col] - floor
+                middle = _ground(bed, w, row, col) - floor
                 moved = flux * (weight * _wet(middle, e))
                 cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
                 u, v = row - m.start[0], col - m.start[1]
@@ -547,6 +571,13 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
 
 
 @wp.func
+def _window(bed: _Bed, bucket: wp.transform):
+    """The first contact cell of the soil a bucket can move."""
+    start = _start(bucket, bed.dx, bed.height.shape[1], bed.flow.shape[1] // bed.parts)
+    return wp.vec2i(start[0] * bed.parts, start[1] * bed.parts)
+
+
+@wp.func
 def _motion(
     bed: _Bed,
     pose: wp.array2d(dtype=wp.transform),
@@ -564,8 +595,8 @@ def _motion(
     m.forward = wp.normalize(wp.vec3(m.span[1], -m.span[0], 0.0))
     m.across = wp.vec3(-m.forward[1], m.forward[0], 0.0)
     m.lip = wp.transform_point(m.bucket, wp.vec3(0.0, 0.0, BUCKET_LENGTH))
-    m.start = _start(m.bucket, bed.dx, bed.height.shape[1], bed.flow.shape[1])
-    m.width = wp.max(1.0, 2.0 * _YIELD_DEPTH / bed.dx)
+    m.start = _window(bed, m.bucket)
+    m.width = wp.max(1.0, 2.0 * _YIELD_DEPTH / bed.cell)
     m.size = int(wp.ceil(m.width)) + 1
     return m
 
@@ -578,12 +609,12 @@ def _push(bed: _Bed, pose: wp.array2d(dtype=wp.transform), w: int, u: int, v: in
     relief = bed.relief[w, u, v]
     if wp.length_sq(move) == 0.0 and relief == 0.0:
         return
-    n = bed.height.shape[1]
-    start = _start(pose[w, 1], bed.dx, n, bed.flow.shape[1])
+    n = _cells(bed)
+    start = _window(bed, pose[w, 1])
     i, j = start[0] + u, start[1] + v
-    h, c = bed.height[w, i, j], bed.compaction[w, i, j]
+    h, c = _ground(bed, w, i, j), bed.compaction[w, i // bed.parts, j // bed.parts]
     depth = wp.min(_MOBILIZED * wp.length(move), bed.depth[w, u, v])
-    offset = wp.normalize(move) * (_RUNOUT / bed.dx)
+    offset = wp.normalize(move) * (_RUNOUT / bed.cell)
     if relief > depth:
         depth = relief
         bucket = pose[w, 1]
@@ -591,10 +622,12 @@ def _push(bed: _Bed, pose: wp.array2d(dtype=wp.transform), w: int, u: int, v: in
         span = wp.transform_vector(bucket, wp.vec3(0.0, 1.0, 0.0))
         side = wp.normalize(wp.vec2(span[0], span[1]))
         mid = 0.5 * float(n - 1)
-        r = wp.vec2((float(i) - mid) * bed.dx - centre[0], (float(j) - mid) * bed.dx - centre[1])
+        r = wp.vec2(
+            (float(i) - mid) * bed.cell - centre[0], (float(j) - mid) * bed.cell - centre[1]
+        )
         lateral = wp.dot(side, r)
         runout = _RUNOUT + 0.5 * wp.max(0.0, 0.5 * _WIDTH - wp.abs(lateral))
-        offset = side * (runout / bed.dx if lateral >= 0.0 else -runout / bed.dx)
+        offset = side * (runout / bed.cell if lateral >= 0.0 else -runout / bed.cell)
     units = int(wp.floor(depth * (1.0 + c / (_DEPTH + h)) * _UNITS))
     a, b = int(wp.floor(offset[0])), int(wp.floor(offset[1]))
     x, y = offset[0] - float(a), offset[1] - float(b)
@@ -620,33 +653,54 @@ def _commit(
     lane: int,
 ):
     pushed = wp.float64(0.0)
-    side = bed.flow.shape[1]
+    parts = bed.parts
+    side = bed.flow.shape[1] // parts
+    share = 1.0 / float(parts * parts)
     start = _start(pose[w, 1], bed.dx, bed.height.shape[1], side)
     rise = wp.float32(0.0)
     for k in range(lane, side * side, _LANES):
-        u, v = k // side, k % side
-        gain = wp.int32(bed.gain[w, u, v])
-        loss = wp.int32(bed.out[w, u, v])
-        bed.flow[w, u, v] = wp.vec2l(wp.int64(0), wp.int64(0))
-        bed.depth[w, u, v] = 0.0
-        bed.relief[w, u, v] = 0.0
-        bed.gain[w, u, v] = 0
-        bed.out[w, u, v] = 0
+        gain, loss = wp.int32(0), wp.int32(0)
+        for part in range(parts * parts):
+            u = k // side * parts + part // parts
+            v = k % side * parts + part % parts
+            gain += bed.gain[w, u, v]
+            loss += bed.out[w, u, v]
+            bed.flow[w, u, v] = wp.vec2l(wp.int64(0), wp.int64(0))
+            bed.depth[w, u, v] = 0.0
+            bed.relief[w, u, v] = 0.0
         if gain == 0 and loss == 0:
             continue
-        i, j = start[0] + u, start[1] + v
+        i, j = start[0] + k // side, start[1] + k % side
         h = bed.height[w, i, j]
         c = bed.compaction[w, i, j]
         released = 0.0
         if loss > 0:
-            released = wp.min(c, wp.round(float(loss) * c / (_DEPTH + h + c)) / _UNITS)
-        dm = float(gain - loss) / _UNITS
+            released = wp.min(c, wp.round(share * float(loss) * c / (_DEPTH + h + c)) / _UNITS)
+        dm = share * float(gain - loss) / _UNITS
         dh = dm + released
         rise += 0.5 * (dm * (2.0 * h + dm) + released * (_DEPTH + h + dm) + dh * c)
         bed.height[w, i, j] = wp.max(-_DEPTH, h + dh)
         bed.compaction[w, i, j] = c - released
         pushed += wp.float64(bed.height[w, i, j]) - wp.float64(h)
         pushed += wp.float64(bed.compaction[w, i, j]) - wp.float64(c)
+        peak = wp.float32(-_DEPTH)
+        for part in range(parts * parts):
+            u = k // side * parts + part // parts
+            v = k % side * parts + part % parts
+            if parts > 1:
+                local = _surface(bed.subcells[w, i, j, part], bed.subcells[w, i, j, _SAMPLES], h)
+                local += float(bed.gain[w, u, v] - bed.out[w, u, v]) / _UNITS
+                if loss > 0:
+                    local += released * (float(bed.out[w, u, v]) / (share * float(loss)))
+                local = wp.max(-_DEPTH, local)
+                bed.subcells[w, i, j, part] = local
+                peak = wp.max(peak, local)
+            bed.gain[w, u, v] = 0
+            bed.out[w, u, v] = 0
+        if parts > 1:
+            bed.subcells[w, i, j, _SAMPLES] = bed.height[w, i, j]
+            if peak - bed.height[w, i, j] > bed.uneven[w]:
+                wp.atomic_max(bed.uneven, w, peak - bed.height[w, i, j])
     if bed_change and pushed != wp.float64(0.0):
         wp.atomic_add(bed_change, w, pushed)
     return bed.weight * bed.dx * bed.dx * rise
@@ -677,7 +731,8 @@ def _approach(
         if lane == 0:
             bed.has_stored[w] = 0
         return
-    lanes, side, n = wp.block_dim(), bed.flow.shape[1], bed.height.shape[1]
+    lanes, side = wp.block_dim(), bed.flow.shape[1] // bed.parts
+    n = bed.height.shape[1]
     parts = wp.tile_empty(shape=_LANES, dtype=float, storage="shared")
     start = _start(pose[w, 1], bed.dx, n, side)
     peak = wp.float32(-_DEPTH)
@@ -696,6 +751,8 @@ def _approach(
     _wait()
     for k in range(wp.min(16, lanes)):
         peak = wp.max(peak, parts[k])
+    if bed.parts > 1:
+        peak += bed.uneven[w]
     if _box_min_z(pose[w, 1], lo, hi) - 1.0e-5 < peak:
         for axis in range(lane, 12, lanes):
             bed.felt[w, axis] = wp.int64(0)
@@ -863,9 +920,12 @@ def _reset(
 
 
 class Shell:
-    def __init__(self, model, count, dx, dt, device, soil=SAND):
-        dense = _samples(model, min(dx / 2, _YIELD_DEPTH / 3))
-        points, areas, spans, probes = _panels(*dense, dx / 2)
+    def __init__(self, model, count, dx, dt, device, soil=SAND, tool=None):
+        """A wide column is felt and moved in the parts its cutting tool keeps, or in its own."""
+        parts = _SIDE if dx > 1.001 * _FINE else 1
+        cell = dx / parts
+        dense = _samples(model, min(cell / 2, _YIELD_DEPTH / 3))
+        points, areas, spans, probes = _panels(*dense, PANEL or cell / 2)
         steel = np.unique(dense[0].astype(np.float32), axis=0)
         self.steel = _steel(steel, count, device)
         self.probes = wp.array(probes, dtype=wp.vec4, device=device)
@@ -878,9 +938,16 @@ class Shell:
         self.change = None
         reach = np.linalg.norm(steel, axis=1).max() + _RUNOUT + 0.25 * _WIDTH + _YIELD_DEPTH
         side = 2 * int(np.ceil(reach / dx)) + 5
-        shape = count, side, side
+        shape = count, side * parts, side * parts
         self.bed = bed = _Bed()
-        bed.dx, bed.dt = dx, dt
+        bed.dx, bed.dt, bed.cell, bed.parts = dx, dt, cell, parts
+        self._own = tool is None and parts > 1
+        if self._own:
+            n = round(20 / dx)
+            bed.subcells = wp.zeros((count, n, n, _SAMPLES + 1), dtype=float, device=device)
+            bed.uneven = wp.zeros(count, dtype=float, device=device)
+        elif parts > 1:
+            bed.subcells, bed.uneven = tool._subcells, tool.uneven
         bed.points, bed.areas, bed.stored = self.points, self.areas, self.stored
         bed.spans, bed.probes = self.spans, self.probes
         bed.stiffness = soil.stiffness

@@ -219,7 +219,7 @@ class Bed:
         self.velocity = wp.zeros((1, 2), dtype=wp.spatial_vector, device=device)
         self.wrench = wp.zeros_like(self.velocity)
         self.tool = Cutting(1, dx, dt, device, soil)
-        self.shell = Shell(model, 1, dx, dt, device, soil)
+        self.shell = Shell(model, 1, dx, dt, device, soil, self.tool)
         self.payload = Payload(1, dt, device)
         points = self.shell.steel.points.numpy()
         self.slopes = Avalanche(1, dx, dt, device, soil, (points.min(axis=0), points.max(axis=0)))

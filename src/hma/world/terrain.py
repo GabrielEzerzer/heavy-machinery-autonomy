@@ -223,7 +223,7 @@ class Terrain:
             self.resistance = wp.zeros(count, dtype=float)
             self.tracks = Footprint(count, dx, dt, self.device, soil)
             self.tool = Cutting(count, dx, dt, self.device, soil)
-            self.shell = Shell(model, count, dx, dt, self.device, soil)
+            self.shell = Shell(model, count, dx, dt, self.device, soil, self.tool)
             points = self.shell.steel.points.numpy()
             self.bounds = (wp.vec3(*points.min(axis=0)), wp.vec3(*points.max(axis=0)))
             self.invalid = wp.zeros(count, dtype=wp.bool)
