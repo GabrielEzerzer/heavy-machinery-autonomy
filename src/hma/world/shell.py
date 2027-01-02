@@ -73,6 +73,7 @@ class _Bed:
     areas: wp.array(dtype=wp.vec3)
     spans: wp.array(dtype=_Span)
     probes: wp.array2d(dtype=wp.vec4)
+    distinct: wp.array(dtype=int)
     centre: wp.array(dtype=wp.vec3)
     half: wp.array(dtype=wp.vec4)
     stored: wp.array2d(dtype=float)
@@ -93,6 +94,7 @@ class _Bed:
     relief: wp.array3d(dtype=float)
     steel: wp.array3d(dtype=float)
     tops: wp.array3d(dtype=float)
+    soil: wp.array3d(dtype=float)
     out: wp.array3d(dtype=int)
     gain: wp.array3d(dtype=int)
     has_stored: wp.array(dtype=int)
@@ -249,9 +251,9 @@ def _panels(points, areas, size):
     areas = total(areas)
     out = (areas * (centre - np.array(PAYLOAD_CENTRE))).sum(axis=1) > 0
     out &= centre[:, 2] < BUCKET_LENGTH - _TOOTH
-    probes = _probes(points, which, centre, areas / whole)
+    probes, distinct = _probes(points, which, centre, areas / whole)
     probes[:, :, 3] *= (out * np.linalg.norm(areas, axis=1))[:, None]
-    return centre, areas, spans, probes
+    return centre, areas, spans, probes, distinct
 
 
 def _probes(points, which, centre, facing):
@@ -273,7 +275,7 @@ def _probes(points, which, centre, facing):
     same = (probes[:, :, None] == probes[:, None]).all(axis=3)
     share = np.where(same.argmax(axis=2) == np.arange(9), same.sum(axis=2) / 9, 0)
     order = np.argsort(-share, axis=1, kind="stable")[:, :, None]
-    return np.take_along_axis(np.dstack([probes, share]), order, axis=1)
+    return np.take_along_axis(np.dstack([probes, share]), order, axis=1), (share > 0).sum(axis=1)
 
 
 @wp.func_native("WP_TILE_SYNC();")
@@ -322,6 +324,15 @@ def _ground(bed: _Bed, w: int, row: int, col: int):
 def _cells(bed: _Bed):
     """Contact cells along a side of the bed."""
     return bed.height.shape[1] * bed.parts
+
+
+@wp.func
+def _level(bed: _Bed, m: _Motion, w: int, row: int, col: int):
+    """The soil in one contact cell before the bucket moves it, as noted for those under it."""
+    u, v = row - m.start[0], col - m.start[1]
+    if u < 0 or v < 0 or u >= bed.soil.shape[1] or v >= bed.soil.shape[2]:
+        return _ground(bed, w, row, col)
+    return bed.soil[w, u, v]
 
 
 @wp.func
@@ -437,7 +448,7 @@ def _touches(bed: _Bed, m: _Motion, w: int, k: int):
     for c in range(m.size * m.size):
         row, col = left + c % m.size, back + c // m.size
         if row >= 0 and row < n and col >= 0 and col < n:
-            if under < _ground(bed, w, row, col):
+            if under < _level(bed, m, w, row, col):
                 return True
     return False
 
@@ -450,30 +461,6 @@ def _heading(m: _Motion, point: wp.vec3, z: float, horizontal: wp.vec3):
     if tooth or (drawing and z >= m.lip[2] + point[1] * m.span[2]):
         return wp.dot(horizontal, m.across) * m.across
     return horizontal
-
-
-@wp.func
-def _bites(bed: _Bed, m: _Motion, w: int, k: int):
-    """Whether soil anywhere near a panel stands high enough over its steel to yield."""
-    low, high = wp.vec3(wp.inf, wp.inf, wp.inf), wp.vec2(-wp.inf, -wp.inf)
-    for i in range(9):
-        probe = bed.probes[k, i]
-        r = m.turn @ wp.vec3(probe[0], probe[1], probe[2])
-        at = _place(bed, m, r)
-        low = wp.min(low, at)
-        high = wp.max(high, wp.vec2(at[0], at[1]))
-    last = _cells(bed) - 1
-    reach = 0.5 * (m.width - 1.0)
-    edge = float(last)
-    left = int(wp.floor(wp.clamp(low[0], 0.0, edge) - reach))
-    back = int(wp.floor(wp.clamp(low[1], 0.0, edge) - reach))
-    right = int(wp.floor(wp.clamp(high[0], 0.0, edge) - reach)) + m.size
-    front = int(wp.floor(wp.clamp(high[1], 0.0, edge) - reach)) + m.size
-    top = wp.float32(-_DEPTH)
-    for row in range(wp.max(left, 0), wp.min(right, last + 1)):
-        for col in range(wp.max(back, 0), wp.min(front, last + 1)):
-            top = wp.max(top, _ground(bed, w, row, col))
-    return top - wp.max(-_DEPTH, low[2]) > 0.999 * _YIELD_DEPTH
 
 
 @wp.func
@@ -491,7 +478,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     floor = wp.max(-_DEPTH, at[2])
     left = int(wp.floor(x - 0.5 * (width - 1.0)))
     back = int(wp.floor(y - 0.5 * (width - 1.0)))
-    low = _ground(bed, w, int(x + 0.5), int(y + 0.5))
+    low = _level(bed, m, w, int(x + 0.5), int(y + 0.5))
     if low <= -_DEPTH:
         return wp.spatial_vector()
     under = wp.vec3()
@@ -499,7 +486,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
         if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            ground = _ground(bed, w, row, col)
+            ground = _level(bed, m, w, row, col)
             low = wp.min(low, ground)
             contact = ground - floor
             if contact > 0.0:
@@ -520,7 +507,7 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
         if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            contact = _ground(bed, w, row, col) - floor
+            contact = _level(bed, m, w, row, col) - floor
             u, v = row - m.start[0], col - m.start[1]
             if contact > _YIELD_DEPTH:
                 exposure = wp.min(1.0, weight * contact / _YIELD_DEPTH)
@@ -543,6 +530,44 @@ def _hold(bed: _Bed, start: wp.vec2i, w: int, p: wp.vec3):
 
 
 @wp.func
+def _bites(bed: _Bed, m: _Motion, w: int, k: int):
+    """Hold back slides with a panel and see if soil near it stands high enough to yield."""
+    origin = wp.transform_get_translation(m.bucket)
+    lowest = origin[2] + wp.dot(m.turn[2], bed.points[k]) - _half(m.turn[2], bed.spans[k])
+    holds = bed.parts > 1 and not lowest >= m.upper
+    outer = bed.probes[k, 0][3] > 0.0
+    if not holds and not outer:
+        return False
+    low, high = wp.vec3(wp.inf, wp.inf, wp.inf), wp.vec2(-wp.inf, -wp.inf)
+    for i in range(bed.distinct[k]):
+        probe = bed.probes[k, i]
+        r = m.turn @ wp.vec3(probe[0], probe[1], probe[2])
+        if holds:
+            _hold(bed, m.start, w, origin + r)
+        at = _place(bed, m, r)
+        low = wp.min(low, at)
+        high = wp.max(high, wp.vec2(at[0], at[1]))
+    if not outer:
+        return False
+    last = _cells(bed) - 1
+    reach = 0.5 * (m.width - 1.0)
+    edge = float(last)
+    left = int(wp.floor(wp.clamp(low[0], 0.0, edge) - reach))
+    back = int(wp.floor(wp.clamp(low[1], 0.0, edge) - reach))
+    right = int(wp.floor(wp.clamp(high[0], 0.0, edge) - reach)) + m.size
+    front = int(wp.floor(wp.clamp(high[1], 0.0, edge) - reach)) + m.size
+    floor = wp.max(-_DEPTH, low[2])
+    top = _top(bed, m, w, wp.vec2i(left, back), wp.vec2i(right - 1, front - 1))
+    if top - floor <= 0.999 * _YIELD_DEPTH:
+        return False
+    for row in range(wp.max(left, 0), wp.min(right, last + 1)):
+        for col in range(wp.max(back, 0), wp.min(front, last + 1)):
+            if _level(bed, m, w, row, col) - floor > 0.999 * _YIELD_DEPTH:
+                return True
+    return False
+
+
+@wp.func
 def _react(bed: _Bed, m: _Motion, w: int, k: int):
     """What a panel feels and does to the soil."""
     out = _Reaction()
@@ -557,10 +582,6 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     if origin[2] + wp.dot(m.turn[2], bed.points[k]) - e >= m.upper:
         return out
     r = m.turn @ bed.points[k]
-    if bed.parts > 1:
-        for i in range(9):
-            probe = bed.probes[k, i]
-            _hold(bed, m.start, w, origin + m.turn @ wp.vec3(probe[0], probe[1], probe[2]))
     speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
     at = _place(bed, m, r)
     if _off(bed, at):
@@ -577,13 +598,13 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
     sliding = push if tooth and drawing else horizontal
     drag_limit = _DAMPING * wp.length(sliding)
     patch = wp.vec3()
-    if _ground(bed, w, int(x + 0.5), int(y + 0.5)) <= -_DEPTH:
+    if _level(bed, m, w, int(x + 0.5), int(y + 0.5)) <= -_DEPTH:
         return out
     for c in range(size * size):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)
         if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-            ground = _ground(bed, w, row, col)
+            ground = _level(bed, m, w, row, col)
             patch += weight * _patch(ground, floor, e, bed.stiffness, drag_limit)
     patch = patch / (width * width)
     if patch[1] <= 0.0:
@@ -603,7 +624,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
             row, col = left + c % size, back + c // size
             weight = _cover(row, x, width) * _cover(col, y, width)
             if weight > 0.0 and row >= 0 and row < n and col >= 0 and col < n:
-                middle = _ground(bed, w, row, col) - floor
+                middle = _level(bed, m, w, row, col) - floor
                 moved = flux * (weight * _wet(middle, e))
                 cell = wp.vec2l(wp.int64(wp.round(moved[0])), wp.int64(wp.round(moved[1])))
                 u, v = row - m.start[0], col - m.start[1]
@@ -831,7 +852,7 @@ def _under(bed: _Bed, m: _Motion):
 
 @wp.func
 def _peaks(bed: _Bed, m: _Motion, w: int, lane: int, lanes: int):
-    """Note the highest soil in every group of contact cells under the bucket."""
+    """Note the soil in the contact cells under the bucket and the highest of every group."""
     box, n = _under(bed, m), _cells(bed)
     rows, cols = wp.max(0, box[2] - box[0] + 1), wp.max(0, box[3] - box[1] + 1)
     for k in range(lane, rows * cols, lanes):
@@ -840,7 +861,11 @@ def _peaks(bed: _Bed, m: _Motion, w: int, lane: int, lanes: int):
         for part in range(_SIDE * _SIDE):
             row, col = i * _SIDE + part // _SIDE, j * _SIDE + part % _SIDE
             if row < n and col < n:
-                top = wp.max(top, _ground(bed, w, row, col))
+                level = _ground(bed, w, row, col)
+                top = wp.max(top, level)
+                u, v = row - m.start[0], col - m.start[1]
+                if u >= 0 and v >= 0 and u < bed.soil.shape[1] and v < bed.soil.shape[2]:
+                    bed.soil[w, u, v] = level
         u = i - wp.max(m.start[0], 0) // _SIDE
         bed.tops[w, u, j - wp.max(m.start[1], 0) // _SIDE] = top
 
@@ -995,8 +1020,7 @@ def _feel(bed: _Bed, blocks: int):
             bites = wp.int32(-1)
             if start + k < bed.count[w]:
                 panel = bed.listed[w, start + k]
-                probe = bed.probes[panel, 0]
-                if probe[3] > 0.0 and _bites(bed, m, w, panel):
+                if _bites(bed, m, w, panel):
                     bites = panel
                 out = _react(bed, m, w, panel)
                 for axis in range(6):
@@ -1162,7 +1186,7 @@ class Shell:
         dense = _samples(model, min(cell / 2, _YIELD_DEPTH / 3))
         panels = _panels(*dense, cell / 2)
         order = _curve(panels[0])
-        points, areas, spans, probes = (values[order] for values in panels)
+        points, areas, spans, probes, distinct = (values[order] for values in panels)
         steel = np.unique(dense[0].astype(np.float32), axis=0)
         self.steel = _steel(steel, count, device)
         self.probes = wp.array(probes, dtype=wp.vec4, device=device)
@@ -1187,6 +1211,7 @@ class Shell:
             bed.subcells, bed.uneven = tool._subcells, tool.uneven
         bed.points, bed.areas, bed.stored = self.points, self.areas, self.stored
         bed.spans, bed.probes = self.spans, self.probes
+        bed.distinct = wp.array(distinct, dtype=int, device=device)
         self.enclose()
         bed.stiffness = soil.stiffness
         bed.weight = soil.density * 9.81
@@ -1210,6 +1235,7 @@ class Shell:
         bed.steel = wp.full(shape, wp.inf, dtype=float, device=device)
         tops = side * parts // _SIDE + 2
         bed.tops = wp.zeros((count, tops, tops), dtype=float, device=device)
+        bed.soil = wp.zeros(shape, dtype=float, device=device)
         bed.charged = wp.ones((count, len(bed.centre)), dtype=int, device=device)
         bed.blocks = wp.empty(bed.charged.size, dtype=wp.vec2i, device=device)
         bed.out = wp.zeros(shape, dtype=int, device=device)
