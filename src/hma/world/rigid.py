@@ -19,6 +19,7 @@ REPLACED = (
 ).split()
 
 _FREE, _HINGE = mujoco.mjtJoint.mjJNT_FREE, mujoco.mjtJoint.mjJNT_HINGE
+_BODY = "body_pos body_quat body_ipos body_iquat body_mass body_subtreemass body_inertia"
 _INPUTS = "qpos qvel mocap_pos mocap_quat".split()
 _OUTPUTS = (
     "xpos xquat xanchor xaxis xmat xipos ximat subtree_com cinert cdof crb M cvel cdof_dot"
@@ -86,163 +87,201 @@ _MATHS = """
 """
 
 _STEP = """
-    __shared__ float X[B][3], C[B][3], I[B][10], K[B][10], S[V][6], Q[V], P[B][6], T[B][6];
-    const int b = lane;
-    const bool body = lane < B, dof = lane < V;
+    __shared__ float Q[V], P[B][6], W[B][4];
+    const int b = lane, size = b == 1 ? JOINTS : b > 1 && b < ARM ? ARM - b : 1;
+    const bool body = b < B, steel = b > 0 && b <= JOINTS, arm = b < ARM, dof = b < V;
+    float numbers[25];
+    WP_PRAGMA_UNROLL
+    for (int i = 0; i < 25; ++i) numbers[i] = OWN[i][lane];
+    const float *ipos = numbers + 7, *iquat = numbers + 10, *inertia = numbers + 16;
+    const float mass = numbers[14], whole = numbers[15], *hinge = numbers + 19;
     float p[3] = {0.0f, 0.0f, 0.0f}, q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-    float anchor[3], axis[3], m[9], n[9], own[10];
-    if (dof) Q[lane] = QVEL[lane];
-    if (body) {
-        for (int s = 0; s < DEPTH; ++s) {
-            const int k = PATH[b][s];
-            if (k < 0) break;
-            const int j = JOINT[k];
-            if (j == 0) {
-                for (int i = 0; i < 3; ++i) {
-                    p[i] = anchor[i] = QPOS[i];
-                    axis[i] = AXIS[0][i];
-                }
-                for (int i = 0; i < 4; ++i) q[i] = QPOS[i + 3];
-                unit(q, true);
-                continue;
-            }
-            const int held = MOCAP[k];
-            float r[3], t[4], a[4], x[3];
-            for (int i = 0; i < 3; ++i) x[i] = held < 0 ? POS[k][i] : MOCAP_POS[held * 3 + i];
-            for (int i = 0; i < 4; ++i) a[i] = held < 0 ? QUAT[k][i] : MOCAP_QUAT[held * 4 + i];
-            rotate(x, q, 0, r);
-            for (int i = 0; i < 3; ++i) p[i] = ADD(r[i], p[i]);
-            turn(q, a, t);
-            if (j > 0) {
-                rotate(AXIS[j], t, 1, axis);
-                float h = (QPOS[j + 6] - START[j]) * 0.5f, z = sinf(h);
-                a[0] = cosf(h);
-                for (int i = 0; i < 3; ++i) {
-                    a[i + 1] = MUL(AXIS[j][i], z);
-                    anchor[i] = ADD(p[i], 0.0f);
-                    p[i] = anchor[i];
-                }
-                turn(t, a, q);
-            } else {
-                for (int i = 0; i < 4; ++i) q[i] = t[i];
-            }
-            unit(q, false);
+    float pos[3] = {numbers[0], numbers[1], numbers[2]};
+    float quat[4] = {numbers[3], numbers[4], numbers[5], numbers[6]}, bend[4];
+    float anchor[3], axis[3], before[4], m[9], n[9], own[10], com[3], mine[6];
+    const float speed = dof ? QVEL[lane] : 0.0f;
+    if (b > JOINTS && body && HELD) {
+        for (int i = 0; i < 3; ++i) pos[i] = MOCAP_POS[(b - JOINTS - 1) * 3 + i];
+        for (int i = 0; i < 4; ++i) quat[i] = MOCAP_QUAT[(b - JOINTS - 1) * 4 + i];
+    }
+    if (steel) {
+        float h = (QPOS[b + 5] - numbers[22]) * 0.5f, z = sinf(h);
+        bend[0] = cosf(h);
+        for (int i = 0; i < 3; ++i) {
+            bend[i + 1] = MUL(hinge[i], z);
+            p[i] = anchor[i] = QPOS[i];
+            axis[i] = hinge[i];
         }
+        for (int i = 0; i < 4; ++i) { W[b][i] = bend[i]; q[i] = QPOS[i + 3]; }
+        unit(q, true);
+    }
+    if (dof) Q[lane] = speed;
+    __syncwarp();
+    auto step = [&](const float* x, const float* a, const float* t, bool bent) {
+        float r[3];
+        rotate(x, q, 0, r);
+        for (int i = 0; i < 3; ++i) p[i] = ADD(r[i], p[i]);
+        turn(q, a, before);
+        if (bent) {
+            for (int i = 0; i < 3; ++i) p[i] = ADD(p[i], 0.0f);
+            turn(before, t, q);
+        } else {
+            for (int i = 0; i < 4; ++i) q[i] = before[i];
+        }
+        unit(q, false);
+    };
+    WP_PRAGMA_UNROLL
+    for (int s = 2; s < ARM - 1; ++s)
+        if (arm && b > s) {
+            float t[4] = {W[s][0], W[s][1], W[s][2], W[s][3]};
+            step(POS[s], QUAT[s], t, true);
+        }
+    if (body) {
         float r[3], t[4];
+        if (b > 1) step(pos, quat, bend, steel);
+        if (b > 1 && steel) {
+            rotate(hinge, before, 1, axis);
+            for (int i = 0; i < 3; ++i) anchor[i] = p[i];
+        }
         matrix(q, m);
-        rotate(IPOS[b], q, 2, r);
-        turn(q, IQUAT[b], t);
+        rotate(ipos, q, 2, r);
+        turn(q, iquat, t);
         matrix(t, n);
-        const int j = JOINT[b];
         for (int i = 0; i < 3; ++i) {
             r[i] = ADD(p[i], r[i]);
-            X[b][i] = r[i];
-            XIPOS[b * 3 + i] = r[i];
-            if (b > 0) XPOS[b * 3 + i] = p[i];
-            if (j >= 0) { XANCHOR[j * 3 + i] = anchor[i]; XAXIS[j * 3 + i] = axis[i]; }
+            XIPOS[b * 3 + i] = com[i] = r[i];
+            XPOS[b * 3 + i] = p[i];
+            if (steel) { XANCHOR[b * 3 + i - 3] = anchor[i]; XAXIS[b * 3 + i - 3] = axis[i]; }
         }
-        if (b > 0) {
-            for (int i = 0; i < 4; ++i) XQUAT[b * 4 + i] = q[i];
-        }
+        for (int i = 0; i < 4; ++i) XQUAT[b * 4 + i] = q[i];
         for (int i = 0; i < 9; ++i) { XMAT[b * 9 + i] = m[i]; XIMAT[b * 9 + i] = n[i]; }
     }
     __syncwarp();
-    float com[3] = {0.0f, 0.0f, 0.0f};
-    if (body && b > 0) {
-        for (int k = b; k < b + SIZE[b]; ++k)
-            for (int i = 0; i < 3; ++i) com[i] = F(MASS[k], X[k][i], com[i]);
-        for (int i = 0; i < 3; ++i) {
-            com[i] = WHOLE[b] < 1e-15f ? X[b][i] : com[i] / WHOLE[b];
-            C[b][i] = com[i];
-        }
+    float centre[3] = {com[0], com[1], com[2]};
+    {
+        float sum[3];
+        for (int i = 0; i < 3; ++i) sum[i] = b > JOINTS ? F(mass, centre[i], 0.0f) : 0.0f;
+        WP_PRAGMA_UNROLL
+        for (int k = 1; k <= JOINTS; ++k)
+            WP_PRAGMA_UNROLL
+            for (int i = 0; i < 3; ++i) {
+                float x = XIPOS[k * 3 + i];
+                if (k >= b && k < b + size) sum[i] = F(MASS[k], x, sum[i]);
+            }
+        if (body && b > 0)
+            for (int i = 0; i < 3; ++i) {
+                com[i] = whole < 1e-15f ? centre[i] : sum[i] / whole;
+                SUBTREE_COM[b * 3 + i] = com[i];
+            }
     }
     __syncwarp();
     if (b == 0) {
-        for (int i = 0; i < 3; ++i) com[i] = MUL(X[0][i], MASS[0]);
-        for (int k = 1; k < B; k += SIZE[k])
-            for (int i = 0; i < 3; ++i) com[i] = F(WHOLE[k], C[k][i], com[i]);
-        for (int i = 0; i < 3; ++i) { com[i] = com[i] / WHOLE[0]; }
+        for (int i = 0; i < 3; ++i) com[i] = MUL(centre[i], mass);
+        WP_PRAGMA_UNROLL
+        for (int k = 1; k < B; k = k == 1 ? JOINTS + 1 : k + 1)
+            for (int i = 0; i < 3; ++i) com[i] = F(WHOLE[k], SUBTREE_COM[k * 3 + i], com[i]);
+        for (int i = 0; i < 3; ++i) { com[i] = com[i] / whole; SUBTREE_COM[i] = com[i]; }
     }
     if (body) {
-        float d[3], g = MASS[b];
+        float d[3];
         for (int i = 0; i < 3; ++i) {
-            SUBTREE_COM[b * 3 + i] = com[i];
-            if (ROOT[b] != b) com[i] = C[ROOT[b]][i];
-            d[i] = ADD(X[b][i], -com[i]);
+            if (steel) com[i] = SUBTREE_COM[3 + i];
+            d[i] = ADD(centre[i], -com[i]);
         }
         auto row = [&](int u, int v) {
-            return F(MUL(INERTIA[b][2], n[u * 3 + 2]), n[v * 3 + 2],
-                     F(MUL(INERTIA[b][0], n[u * 3]), n[v * 3],
-                       MUL(MUL(INERTIA[b][1], n[u * 3 + 1]), n[v * 3 + 1])));
+            return F(MUL(inertia[2], n[u * 3 + 2]), n[v * 3 + 2],
+                     F(MUL(inertia[0], n[u * 3]), n[v * 3],
+                       MUL(MUL(inertia[1], n[u * 3 + 1]), n[v * 3 + 1])));
         };
-        float yy = MUL(d[1], d[1]), zz = MUL(d[2], d[2]), gx = MUL(d[0], g), gy = MUL(d[1], g);
-        own[0] = F(ADD(yy, zz), g, row(0, 0));
-        own[1] = F(g, F(d[0], d[0], zz), row(1, 1));
-        own[2] = F(g, F(d[0], d[0], yy), row(2, 2));
+        float yy = MUL(d[1], d[1]), zz = MUL(d[2], d[2]);
+        float gx = MUL(d[0], mass), gy = MUL(d[1], mass);
+        own[0] = F(ADD(yy, zz), mass, row(0, 0));
+        own[1] = F(mass, F(d[0], d[0], zz), row(1, 1));
+        own[2] = F(mass, F(d[0], d[0], yy), row(2, 2));
         own[3] = F(d[1], -gx, row(0, 1));
         own[4] = F(d[2], -gx, row(0, 2));
         own[5] = F(d[2], -gy, row(1, 2));
-        own[6] = gx; own[7] = gy; own[8] = MUL(d[2], g); own[9] = g;
+        own[6] = gx; own[7] = gy; own[8] = MUL(d[2], mass); own[9] = mass;
         WP_PRAGMA_UNROLL
-        for (int i = 0; i < 10; ++i) { I[b][i] = own[i]; CINERT[b * 10 + i] = own[i]; }
-        const int j = JOINT[b];
-        if (j >= 0) {
-            float o[3], c[3];
-            for (int i = 0; i < 3; ++i) o[i] = ADD(com[i], -anchor[i]);
-            if (j == 0) {
-                for (int v = 0; v < 3; ++v) {
-                    float a[3] = {m[v], m[v + 3], m[v + 6]};
-                    cross(a, o, c);
-                    for (int i = 0; i < 3; ++i) {
-                        S[v][i] = 0.0f; S[v][i + 3] = i == v ? 1.0f : 0.0f;
-                        S[v + 3][i] = a[i]; S[v + 3][i + 3] = c[i];
-                    }
+        for (int i = 0; i < 10; ++i) CINERT[b * 10 + i] = own[i];
+    }
+    if (steel) {
+        float o[3];
+        for (int i = 0; i < 3; ++i) o[i] = ADD(com[i], -anchor[i]);
+        cross(axis, o, mine + 3);
+        for (int i = 0; i < 3; ++i) mine[i] = axis[i];
+        if (b == 1) {
+            for (int v = 0; v < 3; ++v) {
+                float a[3] = {m[v], m[v + 3], m[v + 6]}, c[3];
+                cross(a, o, c);
+                for (int i = 0; i < 3; ++i) {
+                    CDOF[v * 6 + i] = 0.0f; CDOF[v * 6 + i + 3] = i == v ? 1.0f : 0.0f;
+                    CDOF[v * 6 + i + 18] = a[i]; CDOF[v * 6 + i + 21] = c[i];
                 }
-            } else {
-                cross(axis, o, c);
-                for (int i = 0; i < 3; ++i) { S[j + 5][i] = axis[i]; S[j + 5][i + 3] = c[i]; }
             }
+        } else {
+            for (int i = 0; i < 6; ++i) CDOF[b * 6 + i + 24] = mine[i];
         }
     }
     __syncwarp();
-    if (body) {
+    {
         float sum[10];
         WP_PRAGMA_UNROLL
         for (int i = 0; i < 10; ++i) sum[i] = own[i];
-        if (b > 0)
-            for (int k = b + 1; k < b + SIZE[b]; ++k)
-                WP_PRAGMA_UNROLL
-                for (int i = 0; i < 10; ++i) sum[i] = ADD(sum[i], I[k][i]);
         WP_PRAGMA_UNROLL
-        for (int i = 0; i < 10; ++i) { K[b][i] = sum[i]; CRB[b * 10 + i] = sum[i]; }
-
-        float v[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, u[6], a[6];
-        WP_PRAGMA_UNROLL
-        for (int i = 0; i < 6; ++i) { u[i] = 0.0f; a[i] = ACC[i]; }
-        for (int s = 0; s < CHAIN[b]; ++s) {
-            const int e = s < 6 ? s : (b < ARM ? s : b + 4);
-            float c[6], t[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k = 2; k <= JOINTS; ++k)
             WP_PRAGMA_UNROLL
-            for (int i = 0; i < 6; ++i) c[i] = S[e][i];
+            for (int i = 0; i < 10; ++i) {
+                float x = CINERT[k * 10 + i];
+                if (k > b && k < b + size) sum[i] = ADD(sum[i], x);
+            }
+        WP_PRAGMA_UNROLL
+        for (int i = 0; i < 10; ++i) if (body) CRB[b * 10 + i] = sum[i];
+    }
+    float v[6], u[6], a[6];
+    WP_PRAGMA_UNROLL
+    for (int i = 0; i < 6; ++i) { v[i] = 0.0f; u[i] = 0.0f; a[i] = ACC[i]; }
+    auto join = [&](const float* c, float w, bool turns, float* out) {
+        float t[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (turns) {
+            float x[3], y[3];
+            cross(u, c, t); cross(u + 3, c, x); cross(u, c + 3, y);
+            for (int i = 0; i < 3; ++i) t[i + 3] = ADD(x[i], y[i]);
+        }
+        WP_PRAGMA_UNROLL
+        for (int i = 0; i < 6; ++i) {
+            v[i] = F(c[i], w, v[i]);
+            a[i] = F(t[i], w, a[i]);
+            if (out) out[i] = t[i];
+        }
+    };
+    if (steel) {
+        WP_PRAGMA_UNROLL
+        for (int s = 0; s < ARM + 3; ++s) {
+            float c[6], w = Q[s];
+            WP_PRAGMA_UNROLL
+            for (int i = 0; i < 6; ++i) c[i] = CDOF[s * 6 + i];
             if (s == 3 || s > 5) {
                 WP_PRAGMA_UNROLL
-                for (int i = 0; i < 6; ++i) u[i] = v[i];
+                for (int i = 0; i < 6; ++i) if (s < 6 || (arm && b > s - 4)) u[i] = v[i];
             }
-            if (s > 2) {
-                float x[3], y[3];
-                cross(u, c, t); cross(u + 3, c, x); cross(u, c + 3, y);
-                for (int i = 0; i < 3; ++i) t[i + 3] = ADD(x[i], y[i]);
-            }
-            float w = Q[e];
-            bool mine = b == 1 || s == CHAIN[b] - 1;
-            WP_PRAGMA_UNROLL
-            for (int i = 0; i < 6; ++i) {
-                v[i] = F(c[i], w, v[i]);
-                a[i] = F(t[i], w, a[i]);
-                if (mine) CDOF_DOT[e * 6 + i] = t[i];
+            if (s < 6) {
+                float t[6];
+                join(c, w, s > 2, t);
+                WP_PRAGMA_UNROLL
+                for (int i = 0; i < 6; ++i) if (b == 1) CDOF_DOT[s * 6 + i] = t[i];
+            } else if (arm && b > s - 4) {
+                join(c, w, true, nullptr);
             }
         }
-        float f[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (b > 1) {
+            WP_PRAGMA_UNROLL
+            for (int i = 0; i < 6; ++i) u[i] = v[i];
+            join(mine, Q[b + 4], true, CDOF_DOT + b * 6 + 24);
+        }
+    }
+    float f[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (body) {
         if (b > 0) {
             float h[6], x[3], y[3], z[3];
             inertial(own, a, false, f);
@@ -261,47 +300,55 @@ _STEP = """
         }
     }
     __syncwarp();
-    if (body && b > 0) {
-        float sum[6];
+    WP_PRAGMA_UNROLL
+    for (int k = 2; k <= JOINTS; ++k)
         WP_PRAGMA_UNROLL
-        for (int i = 0; i < 6; ++i) sum[i] = P[b][i];
-        for (int k = b + 1; k < b + SIZE[b]; ++k)
-            WP_PRAGMA_UNROLL
-            for (int i = 0; i < 6; ++i) sum[i] = ADD(sum[i], P[k][i]);
-        WP_PRAGMA_UNROLL
-        for (int i = 0; i < 6; ++i) { T[b][i] = sum[i]; CFRC_INT[b * 6 + i] = sum[i]; }
-    }
+        for (int i = 0; i < 6; ++i) {
+            float x = P[k][i];
+            if (k > b && k < b + size) f[i] = ADD(f[i], x);
+        }
+    WP_PRAGMA_UNROLL
+    for (int i = 0; i < 6; ++i) if (body && b > 0) CFRC_INT[b * 6 + i] = f[i];
     __syncwarp();
     if (b == 0) {
         float sum[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (int k = 1; k < B; k += SIZE[k])
+        WP_PRAGMA_UNROLL
+        for (int k = 1; k < B; k = k == 1 ? JOINTS + 1 : k + 1)
             WP_PRAGMA_UNROLL
-            for (int i = 0; i < 6; ++i) sum[i] = ADD(sum[i], T[k][i]);
+            for (int i = 0; i < 6; ++i) sum[i] = ADD(sum[i], CFRC_INT[k * 6 + i]);
         WP_PRAGMA_UNROLL
         for (int i = 0; i < 6; ++i) CFRC_INT[i] = sum[i];
     }
     if (dof) {
-        const int e = lane, k = e < 6 ? 1 : e - 4, last = COUNT[e] - 1;
-        float c[6], i10[10], r[6], bias = 0.0f;
+        const int e = lane, k = e < 6 ? 1 : e - 4, last = e < ARM + 4 ? e : 6;
+        const int full = ARM + 4, over = e - full;
+        const int place = over < 0 ? e * (e + 1) / 2 : full * (full + 1) / 2 + 7 * over;
+        float c[6], whole[10], r[6], bias = 0.0f;
         WP_PRAGMA_UNROLL
-        for (int i = 0; i < 6; ++i) { c[i] = S[e][i]; CDOF[e * 6 + i] = c[i]; }
+        for (int i = 0; i < 6; ++i) c[i] = CDOF[e * 6 + i];
         WP_PRAGMA_UNROLL
-        for (int i = 0; i < 6; ++i) bias = F(c[i], T[k][i], bias);
-        QFRC_BIAS[e] = bias;
+        for (int i = 0; i < 6; ++i) bias = F(c[i], CFRC_INT[k * 6 + i], bias);
         WP_PRAGMA_UNROLL
-        for (int i = 0; i < 10; ++i) i10[i] = K[k][i];
-        inertial(i10, c, false, r);
-        for (int j = 0; j <= last; ++j) {
-            const int o = j < last ? j : e;
-            float s = 0.0f;
+        for (int i = 0; i < 10; ++i) whole[i] = CRB[k * 10 + i];
+        inertial(whole, c, false, r);
+        float s = 0.0f;
+        WP_PRAGMA_UNROLL
+        for (int i = 0; i < 6; ++i) s = F(c[i], r[i], s);
+        MASSES[place + last] = ADD(s, numbers[23]);
+        WP_PRAGMA_UNROLL
+        for (int j = 0; j < ARM + 3; ++j) {
+            s = 0.0f;
             WP_PRAGMA_UNROLL
-            for (int i = 0; i < 6; ++i) s = F(S[o][i], r[i], s);
-            MASSES[PLACE[e] + j] = j < last ? s : ADD(s, ARMATURE[e]);
+            for (int i = 0; i < 6; ++i) s = F(CDOF[j * 6 + i], r[i], s);
+            if (j < last) MASSES[place + j] = s;
         }
-        float speed = Q[e], drag = DAMPING[e] != 0.0f ? MUL(-speed, DAMPING[e]) : 0.0f;
+        float drag = numbers[24] != 0.0f ? MUL(-speed, numbers[24]) : 0.0f;
+        QFRC_BIAS[e] = bias;
         QFRC_SPRING[e] = 0.0f; QFRC_DAMPER[e] = drag; QFRC_GRAVCOMP[e] = 0.0f;
         QFRC_PASSIVE[e] = ADD(ADD(0.0f, drag), 0.0f);
     }
+    __syncwarp();
+    SEND
 #undef F
 #undef MUL
 #undef ADD
@@ -309,29 +356,34 @@ _STEP = """
 """
 
 
-def _table(name, values):
-    values = np.asarray(values)
-    kind = "int" if values.dtype.kind in "iu" else "float"
-    words = [str(int(v)) if kind == "int" else f"{float(v).hex()}f" for v in values.ravel()]
+def _table(name, values, space="__constant__"):
+    values = np.asarray(values, np.float32)
+    words = [f"{float(v).hex()}f" for v in values.ravel()]
     shape = "".join(f"[{n}]" for n in values.shape)
     if values.ndim == 2:
         width = values.shape[1]
         words = ["{" + ", ".join(words[i : i + width]) + "}" for i in range(0, len(words), width)]
-    return f"    static __constant__ const {kind} {name}{shape} = {{{', '.join(words)}}};\n"
+    return f"    static {space} const float {name}{shape} = {{{', '.join(words)}}};\n"
 
 
-def _shape(model):
-    """The tree the kernel is written for: a base, an arm and wheels, each on one joint."""
-    m = model
-    bodies = range(m.nbody)
-    joint = np.where(m.body_jntnum > 0, m.body_jntadr, -1)
+def _check(model, gpu):
+    """Refuse any machine but the one the kernel is written for.
+
+    A free base carries an arm of hinges and then rollers, one joint a body. Other bodies stand in
+    the world and do not move with it.
+    """
+    m, bodies = model, range(model.nbody)
     path, dofs = [[]], [[]]
     for b in bodies[1:]:
         parent, first = m.body_parentid[b], m.body_dofadr[b]
         path.append([*path[parent], b])
         dofs.append([*dofs[parent], *range(first, first + m.body_dofnum[b])])
-    below = [[k for k in bodies if b in path[k] or b == 0] for b in bodies]
-    arm = 1 + max(map(len, path))
+    arm, joints, free = 1 + max(map(len, path)), m.njnt, m.nbody - m.njnt - 1
+    below = [[k for k in bodies if b in path[k]] for b in bodies]
+    tree = [list(range(1, joints + 1)), *(list(range(b, arm)) for b in range(2, arm))]
+    held = list(range(free)) if m.nmocap else [-1] * free
+    rows = [dofs[b][: d + 1] if b == 1 else dofs[b] for d, b in enumerate(m.dof_bodyid)]
+    starts = np.cumsum([0, *map(len, rows)])
     unused = (
         "jnt_pos jnt_stiffness jnt_stiffnesspoly dof_dampingpoly body_gravcomp"
         " actuator_armature actuator_damping actuator_dampingpoly"
@@ -341,65 +393,81 @@ def _shape(model):
         and m.ntendon == m.nflex == m.nplugin == m.opt.disableflags == 0
         and m.opt.density == m.opt.viscosity == 0
         and not any(getattr(m, name).any() for name in unused.split())
-        and joint.tolist() == [-1, *range(m.njnt), *[-1] * (m.nbody - m.njnt - 1)]
-        and m.jnt_type.tolist() == [_FREE, *[_HINGE] * (m.njnt - 1)]
-        and all(k == list(range(b, b + len(k))) for b, k in enumerate(below))
-        and path[arm - 1] == list(range(1, arm))
-        and all(path[b] == [1, b] for b in range(arm, m.njnt + 1))
-        and dofs[1] == list(range(6))
-        and all(dofs[b] == [*range(len(dofs[b]) - 1), b + 4] for b in range(2, m.njnt + 1))
+        and m.body_jntnum.tolist() == [0, *[1] * joints, *[0] * free]
+        and m.jnt_type.tolist() == [_FREE, *[_HINGE] * (joints - 1)]
+        and below[1:arm] == tree
+        and all(path[b] == [1, b] for b in range(arm, joints + 1))
+        and all(path[b] == [b] for b in range(joints + 1, m.nbody))
+        and m.body_mocapid.tolist() == [*[-1] * (joints + 1), *held]
+        and (gpu.M_rownnz.numpy() == [len(r) for r in rows]).all()
+        and (gpu.M_rowadr.numpy() == starts[:-1]).all()
     )
     if not fits:
         raise ValueError("Expected the tracked machine the rigid step was written for")
-    return joint, path, [len(k) for k in below], arm, [len(k) for k in dofs]
+    return arm
 
 
-def _code(model, gpu):
-    joint, path, size, arm, chain = _shape(model)
-    depth = max(map(len, path))
+def _lanes(values):
+    """One row of 32 a number, so that every thread reads its own from one line."""
+    values = values.reshape(len(values), -1)
+    return np.pad(values, ((0, 32 - len(values)), (0, 0))).T
+
+
+def _row(array):
+    return array.strides[0] // 4
+
+
+def _code(model, gpu, data):
+    arm = _check(model, gpu)
 
     def one(name):
-        return getattr(gpu, name).numpy()[0]
+        return getattr(gpu, name).numpy()[0].astype(np.float32)
 
-    start = np.zeros(model.njnt, np.float32)
-    start[1:] = one("qpos0")[7:]
-    rows = [chain[b] if b > 1 else d + 1 for d, b in enumerate(model.dof_bodyid)]
-    if (gpu.M_rownnz.numpy() != rows).any():
-        raise ValueError("Expected a full row of the inertia matrix for every joint")
-    tables = dict(
-        PATH=[[*p, *[-1] * (depth - len(p))] for p in path],
-        JOINT=joint,
-        SIZE=size,
-        MOCAP=model.body_mocapid,
-        ROOT=model.body_rootid,
-        CHAIN=chain,
+    start = np.zeros(model.nbody, np.float32)
+    start[2 : model.njnt + 1] = one("qpos0")[7:]
+    axis = np.zeros((model.nbody, 3), np.float32)
+    axis[1 : model.njnt + 1] = one("jnt_axis")
+    columns = [one(name) for name in _BODY.split()] + [axis, start]
+    columns += [one("dof_armature"), one("dof_damping")]
+    own = np.concatenate([_lanes(c) for c in columns])
+    code = f"    constexpr int B = {model.nbody}, V = {model.nv}, JOINTS = {model.njnt};\n"
+    code += f"    constexpr int ARM = {arm};\n"
+    code += f"    constexpr bool HELD = {str(model.nmocap > 0).lower()};\n"
+    for name, values in dict(
         POS=one("body_pos"),
         QUAT=one("body_quat"),
-        IPOS=one("body_ipos"),
-        IQUAT=one("body_iquat"),
         MASS=one("body_mass"),
         WHOLE=one("body_subtreemass"),
-        INERTIA=one("body_inertia"),
-        AXIS=one("jnt_axis"),
-        START=start,
         ACC=np.r_[np.zeros(3, np.float32), -gpu.opt.gravity.numpy()[0]],
-        COUNT=rows,
-        PLACE=gpu.M_rowadr.numpy(),
-        ARMATURE=one("dof_armature"),
-        DAMPING=one("dof_damping"),
-    )
-    code = f"    constexpr int B = {model.nbody}, V = {model.nv}, DEPTH = {depth}, ARM = {arm};\n"
-    for name in _INPUTS + _OUTPUTS:
+    ).items():
+        code += _table(name, values)
+    code += _table("OWN", own, "__device__")
+    sizes = {name: _row(getattr(data, name)) for name in _INPUTS + _OUTPUTS}
+    code += f"    __shared__ float held[{sum(sizes[name] for name in _OUTPUTS)}];\n"
+    take, send, at = [], [], 0
+    for name, size in sizes.items():
         label = "MASSES" if name == "M" else name.upper()
-        code += f"    float* {label} = (float*)((char*){name}.data + w * {name}.strides[0]);\n"
-    code += "".join(_table(k, v) for k, v in tables.items()) + _MATHS + _STEP
+        where = f"(float*)((char*){name}.data + w * {name}.strides[0])"
+        if name in _INPUTS:
+            code += f"    const float* {label} = {where};\n"
+            continue
+        code += f"    float *{label} = held + {at}, *{label}_OUT = {where};\n"
+        first = {"xpos": 3, "xquat": 4}.get(name, 0)
+        for i in range(0, size, 32):
+            test = [f"lane >= {first}"] * (i < first) + [f"lane < {size - i}"] * (size < i + 32)
+            test = f"if ({' && '.join(test)}) " if test else ""
+            send.append(f"    {test}{label}_OUT[{i} + lane] = line[{len(take)}];\n")
+            take.append(f"    {test}line[{len(take)}] = {label}[{i} + lane];\n")
+        at += size
+    send = "".join([f"    float line[{len(take)}];\n", *take, *send])
+    code += _MATHS + _STEP.replace("    SEND\n", send)
     return "#if defined(__CUDA_ARCH__)\n" + code + "\n#endif\n"
 
 
 def build(model, gpu, data):
     """One kernel and its arguments, in place of the launches named in REPLACED."""
 
-    @wp.func_native(_code(model, gpu))
+    @wp.func_native(_code(model, gpu, data))
     def run(
         w: int,
         lane: int,
