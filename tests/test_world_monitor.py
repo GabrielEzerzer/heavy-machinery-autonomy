@@ -1,6 +1,5 @@
 """Check per-substep accounting independently of the 32 Hz excavation recording."""
 
-
 import numpy as np
 import pytest
 

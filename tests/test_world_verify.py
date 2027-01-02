@@ -630,6 +630,7 @@ def test_packet_must_land_where_it_crosses_the_raised_soil(reverse, hit):
     failures = []
     impacts = start, end, np.array([0.15])
     checks._landing(w, 1, ground, cells, parts, impacts, exchange, failures)
+    assert not ground.any()
     assert failures == ([] if hit else ["Packet disappeared above ground at frame 1"])
 
 

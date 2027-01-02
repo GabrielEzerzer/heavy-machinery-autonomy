@@ -442,12 +442,15 @@ def _near(points, targets):
     return local
 
 
-def _lay(w, ground, cells, heights):
+def _lay(w, ground, cells, heights, *, save=False):
     """Give changed columns their heights, or those of their contact cells."""
     n = len(w.height)
     side = len(ground) // n
     row, col = np.divmod(cells, n)
-    ground.reshape(n, side, n, side)[row, :, col] = heights.reshape(-1, side, side)
+    columns = ground.reshape(n, side, n, side)
+    previous = columns[row, :, col] if save else None
+    columns[row, :, col] = heights.reshape(-1, side, side)
+    return previous
 
 
 def _crossed_cells(start, end, dx, n):
@@ -479,14 +482,15 @@ def _landing(w, frame, ground, cells, heights, impacts, exchange, failures):
     """Check vanished slots against the ground before and after the recorded interval."""
     start, end, landed = impacts
     if not len(end):
-        if len(cells):
-            _lay(w, ground, cells, heights)
-        return
+        return None
     dx = w._dx * len(w.height) / len(ground)
+    lo = np.minimum(start, end)[:, :2]
+    hi = np.maximum(start, end)[:, :2]
     x, y, low = _crossed_cells(start, end, dx, len(ground))
     top = ground[x, y]
-    _lay(w, ground, cells, heights)
+    previous = _lay(w, ground, cells, heights, save=True)
     top = np.maximum(top, ground[x, y])
+    _lay(w, ground, cells, previous)
     if np.any(np.all(low > top + dx, axis=1)):
         failures.append(f"Packet disappeared above ground at frame {frame}")
     ids, net, gross = exchange
@@ -494,6 +498,7 @@ def _landing(w, frame, ground, cells, heights, impacts, exchange, failures):
     deposit = net if gross is None else net + gross
     if np.maximum(0, deposit[local]).sum() + 1e-5 < 0.9 * landed.sum():
         failures.append(f"Landing away from deposit at frame {frame}")
+    return lo.min(axis=0), hi.max(axis=0)
 
 
 def _slid(w, ground, x, y, after, reach):
@@ -643,6 +648,10 @@ def _terrain_events(w, failures):
         change = values.sum(axis=1, dtype=float) - height[x, y] - compaction[x, y]
         exchange = _exchange(w, frame, cells, change * dx**2 * w.soil.density)
         impacts = _impacts(w, frame)
+        before = len(failures)
+        landing = _landing(w, frame, ground, cells, heights[a:b], impacts, exchange, failures)
+        if len(failures) > before:
+            return
         if len(cells):
             level = np.maximum(height[x, y], w._values[a:b, 0])
             nearby = np.zeros(len(x), bool)
@@ -652,12 +661,9 @@ def _terrain_events(w, failures):
                 nearby |= (distance <= extent + radius + travel) & (
                     level + extent + travel >= prev[k, 2]
                 )
-            if len(impacts[1]):
-                path = np.vstack(impacts[:2])[:, :2]
+            if landing is not None:
                 margin = 0.30 + radius
-                nearby |= np.all(
-                    (xy >= path.min(axis=0) - margin) & (xy <= path.max(axis=0) + margin), axis=1
-                )
+                nearby |= np.all((xy >= landing[0] - margin) & (xy <= landing[1] + margin), axis=1)
             for group in np.array_split(
                 np.flatnonzero(~nearby), 1 + np.count_nonzero(~nearby) // 4096
             ):
@@ -670,10 +676,7 @@ def _terrain_events(w, failures):
                 failures.append(f"Unbalanced slope transfer at frame {frame}")
                 return
             height[x, y], compaction[x, y] = values.T
-        before = len(failures)
-        _landing(w, frame, ground, cells, heights[a:b], impacts, exchange, failures)
-        if len(failures) > before:
-            return
+            _lay(w, ground, cells, heights[a:b])
         cut, _, spill, dump = row[-12:-8] - w._frames[frame - 1, -12:-8]
         start, end = w._packet_offsets[frame : frame + 2]
         prior_air, air = air, w._packets[start:end, 3].sum()
