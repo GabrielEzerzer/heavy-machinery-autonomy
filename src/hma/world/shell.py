@@ -3,7 +3,6 @@ The tool pays for any increase in gravitational energy in addition to dissipativ
 """
 
 import math
-from typing import Any
 
 import numpy as np
 import warp as wp
@@ -18,6 +17,7 @@ from hma.world.column import parts as _parts
 from hma.world.column import surface as _surface
 from hma.world.cutting import _TIP, _TOOTH, _WIDTH
 from hma.world.footprint import _DAMPING, _DEPTH
+from hma.world.lanes import put
 from hma.world.material import SAND
 
 wp.set_module_options({"enable_backward": False})
@@ -280,11 +280,6 @@ def _probes(points, which, centre, facing):
 
 @wp.func_native("WP_TILE_SYNC();")
 def _wait(): ...
-
-
-@wp.func_native("tile.data(i) = value;")
-def _put(tile: Any, i: int, value: Any):
-    """Write to block memory without the barrier that comes with an assignment in Warp."""
 
 
 @wp.func_native("""
@@ -938,14 +933,14 @@ def _approach(
         i, j = start[0] + k // side, start[1] + k % side
         if i >= 0 and i < n and j >= 0 and j < n:
             peak = wp.max(peak, bed.height[w, i, j])
-    _put(parts, lane, peak)
+    put(parts, lane, peak)
     _wait()
     if lane < 16:
         for k in range(lane, lanes, 16):
             peak = wp.max(peak, parts[k])
     _wait()
     if lane < 16:
-        _put(parts, lane, peak)
+        put(parts, lane, peak)
     _wait()
     for k in range(wp.min(16, lanes)):
         peak = wp.max(peak, parts[k])
@@ -1030,7 +1025,7 @@ def _feel(bed: _Bed, blocks: int):
                     bed.moved[w] = 1
                 if out.stored != 0:
                     bed.has_stored[w] = 1
-            _put(biting, k, bites)
+            put(biting, k, bites)
         _wait()
         found = wp.int32(0)
         for k in range(_WARP):
@@ -1039,8 +1034,8 @@ def _feel(bed: _Bed, blocks: int):
         if found > 0:
             hands = (9 * found + _WARP - 1) // _WARP
             if lane == 0:
-                _put(place, 0, wp.atomic_add(bed.yields, w, found))
-                _put(place, 1, wp.atomic_add(bed.dealt, 2, hands))
+                put(place, 0, wp.atomic_add(bed.yields, w, found))
+                put(place, 1, wp.atomic_add(bed.dealt, 2, hands))
             _wait()
             first = place[0]
             for k in range(lane, hands, lanes):
@@ -1117,7 +1112,7 @@ def _shift(
             (col + cols + reach) // bed.parts + 1,
         )
         for k in range(lane, _LANES, lanes):
-            _put(parts, k, _commit(bed, start, whole, touched, bed_change, w, k, _LANES))
+            put(parts, k, _commit(bed, start, whole, touched, bed_change, w, k, _LANES))
         _wait()
     if bed.parts > 1 and bed.count[w] > 0:
         rows, cols = int(wp.ceil(0.4 / bed.cell)), int(wp.ceil(2.0 * _WIDTH / bed.cell))
