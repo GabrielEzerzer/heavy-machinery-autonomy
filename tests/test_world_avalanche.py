@@ -1,6 +1,5 @@
 """Dry soil on isolated patches of the column bed."""
 
-
 import numpy as np
 import pytest
 
@@ -283,3 +282,119 @@ def test_cuda_graph_matches_cpu_on_full_grid():
     gpu = Bed("cuda:0", h, c, dx=0.05, hz=512)
     np.testing.assert_allclose(gpu.advance(64), cpu.advance(64), atol=1e-6)
     np.testing.assert_allclose(gpu.c.numpy(), cpu.c.numpy(), atol=1e-6)
+
+
+class Divided:
+    """A bed whose wide columns keep contact cells, or the same ground on a 25 mm grid."""
+
+    def __init__(self, device, dx, ground, compaction=0.0, soil=SAND):
+        from types import SimpleNamespace
+
+        from hma.world.avalanche import Avalanche
+
+        self.k = k = 4 if dx > 0.03 else 1
+        self.n = n = len(ground) // k
+        self.cell, self.density = dx / k, soil.density
+        parts = ground.reshape(n, k, n, k).transpose(0, 2, 1, 3).reshape(1, n, n, k * k)
+        self.h = wp.array(parts.mean(-1), dtype=float, device=device)
+        self.c = wp.full_like(self.h, compaction)
+        tool = None
+        if k > 1:
+            kept = np.concatenate((parts, parts.mean(-1, keepdims=True)), axis=-1)
+            kept = wp.array(kept, dtype=float, device=device)
+            tool = SimpleNamespace(_subcells=kept, uneven=wp.zeros(1, dtype=float, device=device))
+        self.tool, self.zone = tool, wp.zeros(1, dtype=wp.vec4i, device=device)
+        self.flow = Avalanche(1, dx, 1 / 256, device, soil, zone=self.zone, tool=tool)
+        self.flow.change = wp.zeros(1, dtype=wp.float64, device=device)
+
+    def ground(self):
+        from hma.world.column import spread
+
+        if self.k == 1:
+            return self.h.numpy()[0].astype(float)
+        parts = spread(self.h, self.tool._subcells)[0].astype(float)
+        np.testing.assert_allclose(parts.mean(-1), self.h.numpy()[0], atol=1e-6, rtol=0)
+        n, k = self.n, self.k
+        return parts.reshape(n, n, k, k).transpose(0, 2, 1, 3).reshape(n * k, n * k)
+
+    def mass(self):
+        return (self.h.numpy().astype(float) + self.c.numpy()).sum()
+
+    def energy(self):
+        """Columns share one compaction, so it weighs on the mean height."""
+        kept = (self.h.numpy().astype(float) * self.c.numpy()).sum() * (self.k * self.cell) ** 2
+        potential = (self.ground() ** 2).sum() * self.cell**2
+        return 0.5 * 9.81 * self.density * (potential + kept)
+
+    def advance(self, passes):
+        for _ in range(passes * self.flow.period):
+            self.flow.apply(self.h, self.c)
+        return self.ground()
+
+
+def _steepest(ground, cell):
+    diagonal = ground[1:, 1:] - ground[:-1, :-1], ground[1:, :-1] - ground[:-1, 1:]
+    steps = [np.diff(ground, axis=0), np.diff(ground, axis=1)]
+    steps += [step / np.sqrt(2) for step in diagonal]
+    return max(np.abs(step).max() for step in steps) / cell
+
+
+def _spikes(cell):
+    """A heap and a slot, both narrower than a 100 mm column and out of line with it."""
+    x = (np.arange(round(2.4 / cell)) + 0.5) * cell - 1.2
+    x, y = np.meshgrid(x, x, indexing="ij")
+    heap = (np.abs(x + 0.525) < 0.1) & (np.abs(y + 0.025) < 0.05)
+    slot = (np.abs(x - 0.55) < 0.05) & (np.abs(y - 0.0125) < 0.3)
+    return np.where(heap, 0.6, 0) - np.where(slot, 0.4, 0)
+
+
+@pytest.mark.parametrize("dx", [0.1, 0.05])
+def test_heap_within_a_column_settles_as_on_a_fine_grid(device, dx):
+    bed = Divided(device, dx, _spikes(dx / 4))
+    fine = Divided(device, 0.025, _spikes(0.025))
+    mass, energy, early = bed.mass(), bed.energy(), []
+    for _ in range(24):
+        bed.advance(1)
+        assert bed.energy() < energy
+        energy = bed.energy()
+        early.append(_steepest(bed.ground(), bed.cell))
+    settled = bed.advance(5 * 256 // bed.flow.period)
+    reference = fine.advance(5 * 256 + 24 * bed.flow.period)
+    assert early[3] > 1 > 0.5774 * 1.005 > _steepest(settled, bed.cell)
+    assert settled.max() == pytest.approx(reference.max(), abs=0.01)
+    assert settled.min() == pytest.approx(reference.min(), abs=0.01)
+    assert bed.mass() == pytest.approx(mass, abs=1e-6)
+    assert bed.flow.change.numpy()[0] == pytest.approx(0, abs=1e-6)
+
+
+def test_loosened_cells_keep_mass_and_never_gain_energy(device):
+    bed = Divided(device, 0.1, _spikes(0.025), compaction=0.1)
+    mass, energy, height = bed.mass(), bed.energy(), bed.h.numpy().sum(dtype=float)
+    for _ in range(64):
+        bed.advance(1)
+        assert bed.energy() <= energy + 1e-6
+        energy = bed.energy()
+    assert bed.h.numpy().sum(dtype=float) > height + 0.01
+    assert bed.c.numpy().min() >= 0
+    assert bed.mass() == pytest.approx(mass, abs=1e-5)
+    assert bed.flow.change.numpy()[0] == pytest.approx(0, abs=1e-5)
+
+
+def test_cells_around_the_bucket_wait_until_it_leaves(device):
+    start = _spikes(0.025)
+    bed = Divided(device, 0.1, start)
+    bed.zone.assign([[2, 6, 12, 18]])
+    held = bed.advance(32)
+    np.testing.assert_allclose(held[12:44, 28:68], start[12:44, 28:68], atol=1e-6)
+    assert _steepest(held[48:], 0.025) < _steepest(start[48:], 0.025)
+    bed.zone.zero_()
+    assert _steepest(bed.advance(160), 0.025) < 0.5774 * 1.005
+
+
+def test_ground_no_one_has_disturbed_keeps_the_slope_of_its_columns(device):
+    x = np.indices((24, 24))[0]
+    level = np.kron(0.05 * x, np.ones((4, 4)))
+    bed = Divided(device, 0.1, level)
+    before = bed.h.numpy().copy()
+    bed.advance(8)
+    np.testing.assert_array_equal(bed.h.numpy(), before)
