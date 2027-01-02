@@ -10,7 +10,7 @@ import math
 import warp as wp
 
 from hma.machine.mass import FRONT
-from hma.world.column import CELL, SAMPLES, SIDE, surface
+from hma.world.column import CELL, SAMPLES, SIDE, ground
 
 wp.set_module_options({"enable_backward": False})
 
@@ -164,57 +164,18 @@ def _weight(offset: wp.vec2, outward: wp.vec2, radius: float, margin: float, tie
 
 
 @wp.func
-def _part(offset: wp.vec2, outward: wp.vec2, radius: float, dx: float, k: int):
-    """The weight of one part of a wide column."""
-    part = wp.vec2(float(k // SIDE) - 1.5, float(k % SIDE) - 1.5) / float(SIDE)
-    margin = wp.max(0.75 / float(SIDE), 0.06 / dx)
-    weight, _ = _weight(offset + part, outward, radius, margin, 0.0)
-    return weight
-
-
-@wp.func
-def _mean_weight(offset: wp.vec2, outward: wp.vec2, radius: float, tie: float, dx: float):
-    """The weight of a column. A wide one averages its parts, as soil can land beside an edge."""
-    if dx <= 1.001 * CELL:
-        weight, interior = _weight(offset, outward, radius, wp.max(0.75, 0.06 / dx), tie)
-        return weight, interior
-    total = F(0.0)
-    for k in range(SAMPLES):
-        total += _part(offset, outward, radius, dx, k)
-    return total / F(SAMPLES), total > F(tie) * F(SAMPLES)
-
-
-@wp.func
-def _lay(
+def _middle(
+    height: wp.array3d(dtype=float),
+    compaction: wp.array3d(dtype=float),
     subcells: wp.array4d(dtype=float),
-    uneven: wp.array(dtype=float),
+    parts: int,
     w: int,
-    i: int,
-    j: int,
-    before: float,
-    lift: float,
-    offset: wp.vec2,
-    outward: wp.vec2,
-    radius: float,
-    dx: F,
+    row: int,
+    col: int,
 ):
-    """Share what lands on a wide column between its parts by where they lie in the clump."""
-    weights = _Parts()
-    total = wp.float32(0.0)
-    for k in range(SAMPLES):
-        weights[k] = float(_part(offset, outward, radius, float(dx), k))
-        total += weights[k]
-    mean = subcells[w, i, j, SAMPLES]
-    after = before + lift
-    peak = wp.float32(-2.0)
-    for k in range(SAMPLES):
-        share = 1.0
-        if total > 0.0:
-            share = weights[k] * float(SAMPLES) / total
-        subcells[w, i, j, k] = surface(subcells[w, i, j, k], mean, before) + lift * share
-        peak = wp.max(peak, subcells[w, i, j, k])
-    subcells[w, i, j, SAMPLES] = after
-    uneven[w] = wp.max(uneven[w], peak - after)
+    """Height halfway through the soil that a shortened column would regain by mixing."""
+    shortening = compaction[w, row // parts, col // parts]
+    return F(ground(height, subcells, parts, w, row, col)) + F(0.5) * F(shortening)
 
 
 @wp.func
@@ -230,17 +191,19 @@ def _deposit(
     kg_per_m: F,
     bed_change: wp.array(dtype=wp.float64),
 ):
-    n = height.shape[1]
-    x = float(state.particles[w, k, 0] / dx) + 0.5 * float(n - 1)
-    y = float(state.particles[w, k, 1] / dx) + 0.5 * float(n - 1)
+    laid = _Parts()
+    parts = 1
+    if subcells and dx > F(1.001 * CELL):
+        parts = SIDE
+    n, cell = height.shape[1] * parts, dx / F(parts)
+    x = float(state.particles[w, k, 0] / cell) + 0.5 * float(n - 1)
+    y = float(state.particles[w, k, 1] / cell) + 0.5 * float(n - 1)
     outward = state.outward[w, k]
-    tie = _TIE / float(dx)
-    r = wp.max(1.0, 0.30 / float(dx))
-    reach = r
-    if dx > F(1.001 * CELL):
-        reach += 0.5
-    i0, i1 = wp.max(0, int(x - reach)), wp.min(n, int(x + reach) + 1)
-    j0, j1 = wp.max(0, int(y - reach)), wp.min(n, int(y + reach) + 1)
+    tie = _TIE / float(cell)
+    margin = wp.max(0.75, 0.06 / float(cell))
+    r = wp.max(1.0, 0.30 / float(cell))
+    i0, i1 = wp.max(0, int(x - r)), wp.min(n, int(x + r) + 1)
+    j0, j1 = wp.max(0, int(y - r)), wp.min(n, int(y + r) + 1)
     weight = F(0.0)
     moment = F(0.0)
     squared = F(0.0)
@@ -248,9 +211,9 @@ def _deposit(
     for i in range(i0, i1):
         for j in range(j0, j1):
             offset = wp.vec2(float(i) - x, float(j) - y)
-            local, interior = _mean_weight(offset, outward, r, tie, float(dx))
+            local, interior = _weight(offset, outward, r, margin, tie)
             if local > F(0.0):
-                h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j])
+                h = _middle(height, compaction, subcells, parts, w, i, j)
                 if not wp.isfinite(h):
                     state.error[w] = 1
                     return
@@ -263,13 +226,14 @@ def _deposit(
         state.error[w] = 1
         return
     mass = state.particles[w, k, 3]
-    scale = mass / (kg_per_m * weight)
+    kg = kg_per_m / F(parts * parts)
+    scale = mass / (kg * weight)
     head = state.particles[w, k, 2] + wp.length_sq(state.velocity[w, k]) / (F(2.0) * _G)
     excess = (moment + F(0.5) * scale * squared) / weight - head
     spread = F(1.0)
     level = F(0.0)
     if excess > F(0.0):
-        total_depth = mass / kg_per_m
+        total_depth = mass / kg
         level = total_depth
         while True:
             total = total_depth
@@ -278,9 +242,9 @@ def _deposit(
             highest = F(0.0)
             for i in range(i0, i1):
                 for j in range(j0, j1):
-                    h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
+                    h = _middle(height, compaction, subcells, parts, w, i, j) - bottom
                     offset = wp.vec2(float(i) - x, float(j) - y)
-                    _, interior = _mean_weight(offset, outward, r, tie, float(dx))
+                    _, interior = _weight(offset, outward, r, margin, tie)
                     if h < level and interior:
                         total += h
                         squares += h * h
@@ -309,22 +273,35 @@ def _deposit(
                 if shortfall < F(0.0):
                     spread = -shortfall / (excess - shortfall)
                 break
-    for i in range(i0, i1):
-        for j in range(j0, j1):
-            offset = wp.vec2(float(i) - x, float(j) - y)
-            local, interior = _mean_weight(offset, outward, r, tie, float(dx))
-            if local > F(0.0):
-                depth = spread * scale * local
-                if spread < F(1.0) and interior:
-                    h = F(height[w, i, j]) + F(0.5) * F(compaction[w, i, j]) - bottom
-                    depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
-                before = F(height[w, i, j])
-                height[w, i, j] += float(depth)
-                if subcells and dx > F(1.001 * CELL):
-                    lift = float(F(height[w, i, j]) - before)
-                    _lay(subcells, uneven, w, i, j, float(before), lift, offset, outward, r, dx)
+    for i in range(i0 // parts, (i1 - 1) // parts + 1):
+        for j in range(j0 // parts, (j1 - 1) // parts + 1):
+            before = height[w, i, j]
+            total = F(0.0)
+            peak = wp.float32(-2.0)
+            for part in range(parts * parts):
+                row, col = i * parts + part // parts, j * parts + part % parts
+                offset = wp.vec2(float(row) - x, float(col) - y)
+                local, interior = _weight(offset, outward, r, margin, tie)
+                depth = F(0.0)
+                if local > F(0.0):
+                    depth = spread * scale * local
+                    if spread < F(1.0) and interior:
+                        h = _middle(height, compaction, subcells, parts, w, row, col) - bottom
+                        depth += (F(1.0) - spread) * wp.max(F(0.0), level - h)
+                if parts > 1:
+                    lifted = ground(height, subcells, parts, w, row, col) + float(depth)
+                    peak = wp.max(peak, lifted)
+                    laid[part] = lifted
+                total += depth
+            if total > F(0.0):
+                height[w, i, j] += float(total / F(parts * parts))
                 if bed_change:
-                    bed_change[w] += F(height[w, i, j]) - before
+                    bed_change[w] += F(height[w, i, j]) - F(before)
+                if parts > 1:
+                    for part in range(SAMPLES):
+                        subcells[w, i, j, part] = laid[part]
+                    subcells[w, i, j, SAMPLES] = height[w, i, j]
+                    uneven[w] = wp.max(uneven[w], peak - height[w, i, j])
     state.airborne[w] -= mass
     state.live[w] -= 1
     for axis in range(4):

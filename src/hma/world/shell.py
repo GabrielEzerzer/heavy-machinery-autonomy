@@ -13,6 +13,7 @@ from hma.world import balance
 from hma.world.balance import PAYLOAD_CENTRE
 from hma.world.column import SAMPLES as _SAMPLES
 from hma.world.column import SIDE as _SIDE
+from hma.world.column import ground
 from hma.world.column import parts as _parts
 from hma.world.column import surface as _surface
 from hma.world.cutting import _TIP, _TOOTH, _WIDTH
@@ -303,11 +304,7 @@ def _raise(a: wp.array3d(dtype=float), w: int, u: int, v: int, value: float):
 @wp.func
 def _ground(bed: _Bed, w: int, row: int, col: int):
     """The soil in one contact cell, which is a part of a wide column the lip has shaped."""
-    if bed.parts == 1:
-        return bed.height[w, row, col]
-    i, j = row // _SIDE, col // _SIDE
-    k = (row % _SIDE) * _SIDE + col % _SIDE
-    return _surface(bed.subcells[w, i, j, k], bed.subcells[w, i, j, _SAMPLES], bed.height[w, i, j])
+    return ground(bed.height, bed.subcells, bed.parts, w, row, col)
 
 
 @wp.func

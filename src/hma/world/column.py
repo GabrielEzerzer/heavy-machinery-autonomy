@@ -20,3 +20,20 @@ def surface(local: float, mean: float, top: float):
     if top < mean:
         return top + (local - mean) * ((top + 2.0) / (mean + 2.0))
     return local + (top - mean)
+
+
+@wp.func
+def ground(
+    height: wp.array3d(dtype=float),
+    subcells: wp.array4d(dtype=float),
+    parts: int,
+    w: int,
+    row: int,
+    col: int,
+):
+    """The height of a contact cell, by its row and column among all contact cells."""
+    if parts == 1:
+        return height[w, row, col]
+    i, j = row // SIDE, col // SIDE
+    k = (row % SIDE) * SIDE + col % SIDE
+    return surface(subcells[w, i, j, k], subcells[w, i, j, SAMPLES], height[w, i, j])
