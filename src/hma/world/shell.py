@@ -11,7 +11,7 @@ import warp as wp
 from hma.machine.kinematics import BUCKET_LENGTH
 from hma.world import balance
 from hma.world.balance import PAYLOAD_CENTRE
-from hma.world.cutting import _SAMPLES, _SIDE, _TOOTH, _WIDTH, _surface
+from hma.world.cutting import _SAMPLES, _SIDE, _TIP, _TOOTH, _WIDTH, _surface
 from hma.world.footprint import _DAMPING, _DEPTH
 from hma.world.material import SAND
 
@@ -482,11 +482,11 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
 
 
 @wp.func
-def _hold(bed: _Bed, m: _Motion, w: int, p: wp.vec3, e: float):
+def _hold(bed: _Bed, start: wp.vec2i, w: int, p: wp.vec3, e: float):
     """Note how low steel stands in a contact cell, where it holds back a slide."""
     half = 0.5 * float(_cells(bed))
-    u = int(wp.floor(p[0] / bed.cell + half)) - m.start[0]
-    v = int(wp.floor(p[1] / bed.cell + half)) - m.start[1]
+    u = int(wp.floor(p[0] / bed.cell + half)) - start[0]
+    v = int(wp.floor(p[1] / bed.cell + half)) - start[1]
     if u >= 0 and v >= 0 and u < bed.steel.shape[1] and v < bed.steel.shape[2]:
         if p[2] - e < bed.steel[w, u, v]:
             wp.atomic_min(bed.steel, w, u, v, p[2] - e)
@@ -508,7 +508,7 @@ def _react(bed: _Bed, m: _Motion, w: int, k: int):
         return out
     r = m.turn @ bed.points[k]
     if bed.parts > 1:
-        _hold(bed, m, w, origin + r, e)
+        _hold(bed, m.start, w, origin + r, e)
     speed = wp.spatial_bottom(twist) + wp.cross(wp.spatial_top(twist), r)
     at = _place(bed, m, r, speed)
     if _off(bed, at):
@@ -962,6 +962,14 @@ def _shift(
         _wait()
     if bed.parts > 1:
         wide = side // bed.parts
+        window = _window(bed, pose[w, 1])
+        rows, cols = int(wp.ceil(0.4 / bed.cell)), int(wp.ceil(2.0 * _WIDTH / bed.cell))
+        for k in range(lane, (rows + 1) * (cols + 1), lanes):
+            t = float(k // (cols + 1)) / float(rows)
+            y = _WIDTH * (float(k % (cols + 1)) / float(cols) - 0.5)
+            point = _TIP + wp.vec3(-0.134 * t, y, -0.124 * t)
+            _hold(bed, window, w, wp.transform_point(pose[w, 1], point), 0.0)
+        _wait()
         start = _start(pose[w, 1], bed.dx, bed.height.shape[1], wide)
         for k in range(lane, wide * wide, lanes):
             u, v = k // wide, k % wide
