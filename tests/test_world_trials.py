@@ -72,6 +72,9 @@ def test_replay_reports_whether_states_were_compared(recorded_trial, tmp_path, m
         commands = dict(data)
     np.savez(path, **signed(commands, LATER, schema=2))
     replay(False, "unknown", "unknown")
+    for absent in ({"w0_lip_samples"}, {"w0_lip_samples", "w0_parts"}):
+        np.savez(path, **{k: v for k, v in recorded_trial.items() if k not in absent})
+        replay(True)
     np.savez(path, **recorded_trial)
     replay(True)
     with monkeypatch.context() as change:

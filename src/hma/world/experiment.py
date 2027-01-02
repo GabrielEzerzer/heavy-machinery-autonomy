@@ -47,7 +47,9 @@ def _compare_trace(path, env):
         for i, trace in enumerate(env._traces):
             for key, actual in trace.arrays(env._results[i]).items():
                 name = f"w{i}_{key}"
-                if legacy and key.startswith("cut_") or key == "parts" and name not in data:
+                if legacy and key.startswith("cut_"):
+                    continue
+                if key in ("parts", "lip_samples") and name not in data:
                     continue
                 if name not in data or not np.array_equal(data[name], actual):
                     return name
