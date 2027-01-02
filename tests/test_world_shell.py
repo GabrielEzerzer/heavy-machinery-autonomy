@@ -42,6 +42,23 @@ class Bed:
         self.f.zero_()
         self.shell.apply(self.h, self.c, self.pose, self.v, self.f)
 
+    def copy_soil(self, other):
+        """Give this bed the soil of another, with the shape it has within a column."""
+        mine, theirs = self.shell.bed, other.shell.bed
+        for a, b in ((self.h, other.h), (self.c, other.c)):
+            a.assign(b)
+        mine.subcells.assign(theirs.subcells)
+        mine.uneven.assign(theirs.uneven)
+
+    def contact_cells(self):
+        """The soil on the grid the steel meets it on."""
+        bed, n = self.shell.bed, self.h.shape[1]
+        local, top = bed.subcells.numpy().astype(float), self.h.numpy()[..., None].astype(float)
+        mean, local = local[..., 16:], local[..., :16]
+        below = top + (local - mean) * (top + 2) / (mean + 2)
+        cells = np.where(top < mean, below, local + top - mean)
+        return cells.reshape(-1, n, n, 4, 4).swapaxes(2, 3).reshape(-1, 4 * n, 4 * n)
+
     def state(self):
         return [a.numpy().tobytes() for a in (self.h, self.c, self.f, self.shell.stored)]
 
@@ -136,8 +153,10 @@ def test_draw_leaves_forward_sweep_to_lip_but_back_pushes_soil(grid):
 
 
 def test_back_and_cheeks_clear_intact_wall_during_sweep(grid):
+    """Without slides, which would bring more soil against the steel."""
     model, dx = grid
     bed = Bed(grid, 3)
+    bed.shell.bed.slides = 0
     h = bed.h.numpy()
     x = dx * (np.arange(h.shape[1]) - (h.shape[1] - 1) / 2)
     h[0, x < 0, :] = h[1, :, x < 0.5] = h[2, :, x > -0.5] = -0.18
@@ -153,18 +172,42 @@ def test_back_and_cheeks_clear_intact_wall_during_sweep(grid):
     for _ in range(round(0.5 / bed.shell.dt)):
         bed.apply()
         work -= bed.shell.dt * (bed.f.numpy()[:, 1, 3:5] * velocity).sum(axis=1)
-        pose[:, :2] += velocity * bed.shell.dt
         p = pose[:, None, :3] + steel
-        index = p[:, :, :2] / dx + 0.5 * (h.shape[1] - 1)
+        cells = bed.contact_cells()
+        index = p[:, :, :2] / bed.shell.bed.cell + 0.5 * (cells.shape[1] - 1)
         i, j = index.astype(int).transpose(2, 0, 1)
         a, b = (index % 1).transpose(2, 0, 1)
         w = np.arange(len(h))[:, None]
-        left = (1 - b) * h[w, i, j] + b * h[w, i, j + 1]
-        right = (1 - b) * h[w, i + 1, j] + b * h[w, i + 1, j + 1]
+        left = (1 - b) * cells[w, i, j] + b * cells[w, i, j + 1]
+        right = (1 - b) * cells[w, i + 1, j] + b * cells[w, i + 1, j + 1]
         assert np.max((1 - a) * left + a * right - p[:, :, 2]) < 0.05
+        pose[:, :2] += velocity * bed.shell.dt
     delta = (h - initial) * SAND.density * dx**2
     np.testing.assert_allclose(delta.sum(axis=(1, 2)), 0, atol=1e-4)
     assert np.all(work > (delta * (h + initial) * 4.905).sum(axis=(1, 2)))
+
+
+def test_bank_slides_past_the_bucket_but_not_through_it(grid):
+    """The bucket stands in the edge of a bank with its mouth to the low side."""
+    bed = Bed(grid)
+    h = bed.h.numpy()
+    h[0, h.shape[1] // 2 :] = 0.2
+    h[0, : h.shape[1] // 2] = -0.2
+    total = h.sum(dtype=float)
+    bed.pose.numpy()[0, 1] = [0, 0, 0.6, 0, 1, 0, 0]
+    before = bed.contact_cells()[0]
+    for _ in range(64):
+        bed.apply()
+    after = bed.contact_cells()[0]
+    cell = bed.shell.bed.cell
+    x = cell * (np.arange(len(after)) - (len(after) - 1) / 2)
+    behind, beside = abs(x) < 0.35, (abs(x) > 0.5) & (abs(x) < 0.55)
+    edge = slice(len(x) // 2, len(x) // 2 + round(0.05 / cell))
+    np.testing.assert_array_equal(after[edge][:, behind], before[edge][:, behind])
+    assert (after[edge][:, beside] < 0.1).all()
+    assert h.sum(dtype=float) == pytest.approx(total, abs=1e-5)
+    means = after.reshape(h.shape[1], 4, h.shape[1], 4).mean(axis=(1, 3))
+    np.testing.assert_allclose(means, h[0], atol=1e-6)
 
 
 def test_lifting_compacted_soil_costs_work_and_downhill_flow_cannot_drive_tool(grid):
@@ -248,9 +291,11 @@ def test_partial_support_weights_pressure_and_damping_before_averaging(grid):
     bed.shell.areas.numpy()[0] = [0, 0, -1]
     bed.pose.numpy()[:, 1] = [0, 0, -0.02, 0, 0, 0, 1]
     h = bed.h.numpy()
-    h[1, :, : h.shape[2] // 2] = -0.1
-    h[2, :, : h.shape[2] // 2] = -0.5
     for speed in (0, -0.1):
+        bed.shell.reset()
+        h[:] = 0
+        h[1, :, : h.shape[2] // 2] = -0.1
+        h[2, :, : h.shape[2] // 2] = -0.5
         bed.v.numpy()[:, 1, 5] = speed
         bed.apply()
         load = bed.f.numpy()[:, 1, 5]
@@ -265,7 +310,7 @@ def test_drag_caps_each_column_before_averaging(grid):
     bed.shell.spans.zero_()
     bed.shell.probes.zero_()
     bed.shell.areas.numpy()[0] = [0, 1, 0]
-    bed.pose.numpy()[:, 1] = [0, -bed.shell.dt, 0, 0, 0, 0, 1]
+    bed.pose.numpy()[:, 1] = [0, 0, 0, 0, 0, 0, 1]
     bed.v.numpy()[:, 1, 4] = 1
     h = bed.h.numpy()
     h[0] = 0.01
@@ -289,13 +334,15 @@ def test_relief_stops_at_yield_on_a_half_buried_patch(grid):
     bed.shell.probes.zero_()
     bed.shell.probes.numpy()[0, 0] = [0, 0, 0, 1]
     bed.shell.areas.numpy()[0] = [0, 0, -1]
-    bed.pose.numpy()[0, 1] = [0, dx / 2 - bed.shell.dt, 0, 0, 0, 0, 1]
+    bed.shell.bed.slides = 0
+    bed.pose.numpy()[0, 1] = [0, dx / 2, 0, 0, 0, 0, 1]
     bed.v.numpy()[0, 1, 4] = 1
     h = bed.h.numpy()[0]
     mid = len(h) // 2
     h[mid:] = 0.051
     bed.apply()
-    assert h[mid, mid] / 2 == pytest.approx(0.025, abs=1e-7)
+    under = bed.shell.bed.subcells.numpy()[0, mid, mid, [1, 2]]
+    np.testing.assert_allclose(under / 2, 0.025, atol=1e-7)
 
 
 def test_empty_columns_free_tool_and_isolated_support(grid):
@@ -363,6 +410,7 @@ def test_lifting_clear_or_resetting_leaves_nothing_for_the_next_step(grid):
     used.h.zero_()
     used.c.zero_()
     used.shell.reset(np.array([False, True]))
+    fresh.copy_soil(used)
     for z in (3, 0.75):
         for bed in (used, fresh):
             bed.pose.numpy()[0, 1, 2] = z
@@ -382,8 +430,7 @@ def test_reset_worlds_go_on_like_fresh_ones(grid, mask):
     energy[chosen] = 0
     used.shell.reset(None if mask is None else chosen)
     np.testing.assert_array_equal(used.shell.stored.numpy(), energy)
-    fresh.h.assign(used.h)
-    fresh.c.assign(used.c)
+    fresh.copy_soil(used)
     for z, velocity in ((3, [1, 0, -0.5]), (0.75, [0, 0, 0.1]), (0.75, [1, 0, -0.5])):
         for bed in (used, fresh):
             bed.pose.numpy()[~chosen, 1, 2] = z
@@ -426,14 +473,14 @@ def test_panels_feel_what_the_steel_they_stand_for_would(grid):
 
 
 def test_every_panel_under_the_surface_is_worked_out(grid):
-    _, dx = grid
     rng = np.random.default_rng(5)
     bed = Bed(grid, 8)
     ground = rng.uniform(-0.1, 0.1, bed.h.shape)
     bed.h.assign(ground)
     pose, twist = bed.pose.numpy()[:, 1], bed.v.numpy()[:, 1]
     points, spans = bed.shell.points.numpy(), bed.shell.spans.numpy()
-    reach = 0.5 * (1 + max(1, 0.05 / dx)) - 1e-3
+    parts, cell = bed.shell.bed.parts, bed.shell.bed.cell
+    reach = 0.5 * (1 + max(1, 0.05 / cell)) - 1e-3
     seen = left_out = 0
     for speed in (0.0, 3.0):
         bed.h.assign(ground)
@@ -446,15 +493,13 @@ def test_every_panel_under_the_surface_is_worked_out(grid):
         for w in range(8):
             turn = _matrix(pose[w, 3:])
             r = points @ turn.T
-            lead = bed.shell.dt * (twist[w, 3:] + np.cross(twist[w, :3], r))[:, :2]
-            lead *= dx / np.maximum(dx, np.linalg.norm(lead, axis=1))[:, None]
-            at = (pose[w, :2] + r[:, :2] + lead) / dx + (ground.shape[1] - 1) / 2
+            at = (pose[w, :2] + r[:, :2]) / cell + (parts * ground.shape[1] - 1) / 2
             low = pose[w, 2] + r[:, 2] - np.linalg.norm(spans @ turn[2], axis=1)
-            row, col = np.rint(at[..., None] + np.arange(-2, 3)).astype(int).transpose(1, 0, 2)
+            row, col = np.rint(at[..., None] + np.arange(-3, 4)).astype(int).transpose(1, 0, 2)
             near = [np.abs(c - at[:, i, None]) < reach for i, c in enumerate((row, col))]
             patch = np.where(
                 near[0][:, :, None] & near[1][:, None, :],
-                ground[w][row[:, :, None], col[:, None, :]],
+                ground[w][row[:, :, None] // parts, col[:, None, :] // parts],
                 -2,
             )
             top = patch.max(axis=(1, 2))

@@ -23,6 +23,8 @@ def _landing():
         air: flight.Flight,
         h: wp.array3d(dtype=float),
         c: wp.array3d(dtype=float),
+        parts: wp.array4d(dtype=float),
+        uneven: wp.array(dtype=float),
         dx: wp.float64,
         dt: wp.float64,
         kg: wp.float64,
@@ -33,14 +35,14 @@ def _landing():
             if air.particles[w, k, 3] != wp.float64(0.0):
                 air.hits[w, air.count[w]] = k
                 air.count[w] += 1
-        flight.resolve(air, h, c, None, None, dx, dt, kg, change, w)
+        flight.resolve(air, h, c, parts, uneven, dx, dt, kg, change, w)
 
     return kernel
 
 
-def step(state, height, compaction, hz):
+def step(state, height, compaction, hz, parts=None, uneven=None):
     """Fly and land the soil in the air for one step, as the cutter does."""
-    inputs = [state, height, compaction, DX, 1 / hz, KG_PER_M, None]
+    inputs = [state, height, compaction, parts, uneven, DX, 1 / hz, KG_PER_M, None]
     wp.launch(_landing(), len(height), inputs, device=height.device)
 
 
@@ -226,6 +228,38 @@ def test_soil_the_bed_reaches_at_one_instant_lands_lowest_first_in_any_storage_o
         assert KG_PER_M * beds[-1].sum() == pytest.approx(2.6, abs=1e-6)
     np.testing.assert_array_equal(beds[1], beds[0])
     np.testing.assert_array_equal(beds[2], beds[0])
+
+
+def test_clump_falls_into_the_low_half_of_a_wide_column(device):
+    """A ridge in each column stands above the clump, which lies over the furrow beside it."""
+    from hma.world import flight
+
+    shape = np.where(np.arange(16) < 8, 0.1, -0.1)
+    parts = np.zeros((1, 11, 11, 17), np.float32)
+    parts[..., :16] = shape
+    parts = wp.array(parts, device=device)
+    uneven = wp.full(1, 0.1, dtype=float, device=device)
+    height = wp.zeros((1, 11, 11), dtype=float, device=device)
+    compaction = wp.zeros_like(height)
+    state = flight.allocate(1, 1 / 256, device)
+    state.particles[0, 0].assign(np.array([0.025, 0, 0.02, 0.5]))
+    state.live.fill_(1)
+    state.airborne.fill_(0.5)
+    for _ in range(256):
+        step(state, height, compaction, 256, parts, uneven)
+        if not state.live.numpy()[0]:
+            break
+    assert state.error.numpy()[0] == state.live.numpy()[0] == 0
+    assert state.required_work.numpy()[0] == 0
+    fall = -state.velocity.numpy()[0, 0, 2]
+    h, local = height.numpy()[0].astype(float), parts.numpy()[0].astype(float)
+    assert fall == pytest.approx(np.sqrt(2 * G * 0.12), rel=0.001)
+    assert h.sum() * KG_PER_M == pytest.approx(0.5, abs=1e-6)
+    np.testing.assert_allclose(local[..., :16].mean(axis=2), h, atol=1e-7)
+    np.testing.assert_allclose(local[..., 16], h, atol=1e-7)
+    gain = (local[..., :16] ** 2 - shape**2).sum() * KG_PER_M / 16 * G / 2
+    assert gain <= 0.5 * G * 0.02
+    assert uneven.numpy()[0] >= (local[..., :16] - local[..., 16:]).max()
 
 
 def test_distant_airborne_spill_cannot_change_a_pour(device):
