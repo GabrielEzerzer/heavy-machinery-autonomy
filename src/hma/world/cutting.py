@@ -639,7 +639,9 @@ def _cut(
         kinetic = wp.dot(centre_speed + 0.5 * change, change)
         slide = wp.max(0.0, slide + wp.min(0.0, kinetic) / wp.length(outlet))
         left = wp.vec3d(opening) - wp.float64(0.5) * width
-        _, obstruction = flight.contact(bed.height, w, left, width, cell, wp.float64(1.0), False)
+        _, obstruction = flight.contact(
+            bed.height, bed.subcells, w, left, width, cell, wp.float64(1.0), False
+        )
         if obstruction != 0:
             slide = 0.0
             if obstruction > 0:

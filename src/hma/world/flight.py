@@ -111,10 +111,26 @@ def _crossing(x: F, v: F, i: int, n: int, dx: F, dt: F):
 
 
 @wp.func
+def _divided(subcells: wp.array4d(dtype=float), dx: F):
+    """Contact cells along a side of a column whose parts are kept."""
+    if subcells and dx > F(1.001 * CELL):
+        return SIDE
+    return 1
+
+
+@wp.func
 def contact(
-    height: wp.array3d(dtype=float), w: int, p: wp.vec3d, v: wp.vec3d, dx: F, dt: F, ballistic: bool
+    height: wp.array3d(dtype=float),
+    subcells: wp.array4d(dtype=float),
+    w: int,
+    p: wp.vec3d,
+    v: wp.vec3d,
+    width: F,
+    dt: F,
+    ballistic: bool,
 ):
-    n = height.shape[1]
+    parts = _divided(subcells, width)
+    n, dx = height.shape[1] * parts, width / F(parts)
     half = F(0.5) * F(n)
     i = int(wp.floor(p[0] / dx + half))
     j = int(wp.floor(p[1] / dx + half))
@@ -122,7 +138,7 @@ def contact(
     while True:
         if i < 0 or i >= n or j < 0 or j >= n:
             return t, 3
-        h = F(height[w, i, j])
+        h = F(ground(height, subcells, parts, w, i, j))
         if not wp.isfinite(h):
             return t, 1
         tx = _crossing(p[0], v[0], i, n, dx, dt)
@@ -192,9 +208,7 @@ def _deposit(
     bed_change: wp.array(dtype=wp.float64),
 ):
     laid = _Parts()
-    parts = 1
-    if subcells and dx > F(1.001 * CELL):
-        parts = SIDE
+    parts = _divided(subcells, dx)
     n, cell = height.shape[1] * parts, dx / F(parts)
     x = float(state.particles[w, k, 0] / cell) + 0.5 * float(n - 1)
     y = float(state.particles[w, k, 1] / cell) + 0.5 * float(n - 1)
@@ -345,7 +359,7 @@ def resolve(
                 state.error[w] = 1
                 return
             p = x + clock * (v + F(0.5) * clock * g)
-            delay, flag = contact(height, w, p, v + clock * g, dx, dt - clock, True)
+            delay, flag = contact(height, subcells, w, p, v + clock * g, dx, dt - clock, True)
             if flag > 0:
                 state.error[w] = flag
                 return
