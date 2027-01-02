@@ -479,10 +479,10 @@ def _landing(w, frame, ground, cells, heights, impacts, exchange, failures):
     """Check vanished slots against the ground before and after the recorded interval."""
     start, end, landed = impacts
     if not len(end):
-        return None
+        if len(cells):
+            _lay(w, ground, cells, heights)
+        return
     dx = w._dx * len(w.height) / len(ground)
-    lo = np.minimum(start, end)[:, :2]
-    hi = np.maximum(start, end)[:, :2]
     x, y, low = _crossed_cells(start, end, dx, len(ground))
     top = ground[x, y]
     _lay(w, ground, cells, heights)
@@ -494,7 +494,24 @@ def _landing(w, frame, ground, cells, heights, impacts, exchange, failures):
     deposit = net if gross is None else net + gross
     if np.maximum(0, deposit[local]).sum() + 1e-5 < 0.9 * landed.sum():
         failures.append(f"Landing away from deposit at frame {frame}")
-    return lo.min(axis=0), hi.max(axis=0)
+
+
+def _slid(w, ground, x, y, after, reach):
+    """Whether contact cells above repose nearby explain what changed within these columns."""
+    k = len(ground) // len(w.height)
+    after = after.reshape(len(x), k * k)
+    span = np.arange(-reach * k, (reach + 1) * k)
+    rows = (x[:, None] * k + span).clip(0, len(ground) - 1)
+    cols = (y[:, None] * k + span).clip(0, len(ground) - 1)
+    near = ground[rows[:, :, None], cols[:, None, :]]
+    steep = np.maximum(
+        abs(np.diff(near, axis=1)).max(axis=(1, 2)), abs(np.diff(near, axis=2)).max(axis=(1, 2))
+    )
+    return (
+        np.all(steep >= w._dx / k * w.soil.friction / np.sqrt(2) - 1e-6)
+        and np.all(after.max(axis=1) <= near.max(axis=(1, 2)) + 1e-6)
+        and np.all(after.min(axis=1) >= near.min(axis=(1, 2)) - 1e-6)
+    )
 
 
 def _balanced_slopes(x, y, reach, nearby, change):
@@ -626,10 +643,6 @@ def _terrain_events(w, failures):
         change = values.sum(axis=1, dtype=float) - height[x, y] - compaction[x, y]
         exchange = _exchange(w, frame, cells, change * dx**2 * w.soil.density)
         impacts = _impacts(w, frame)
-        before = len(failures)
-        landing = _landing(w, frame, ground, cells, heights[a:b], impacts, exchange, failures)
-        if len(failures) > before:
-            return
         if len(cells):
             level = np.maximum(height[x, y], w._values[a:b, 0])
             nearby = np.zeros(len(x), bool)
@@ -639,35 +652,28 @@ def _terrain_events(w, failures):
                 nearby |= (distance <= extent + radius + travel) & (
                     level + extent + travel >= prev[k, 2]
                 )
-            if landing is not None:
+            if len(impacts[1]):
+                path = np.vstack(impacts[:2])[:, :2]
                 margin = 0.30 + radius
-                nearby |= np.all((xy >= landing[0] - margin) & (xy <= landing[1] + margin), axis=1)
+                nearby |= np.all(
+                    (xy >= path.min(axis=0) - margin) & (xy <= path.max(axis=0) + margin), axis=1
+                )
             for group in np.array_split(
                 np.flatnonzero(~nearby), 1 + np.count_nonzero(~nearby) // 4096
             ):
                 if not len(group):
                     break
-                delta = np.arange(-reach, reach + 1)
-                xx = (x[group, None] + delta).clip(0, n - 1)
-                yy = (y[group, None] + delta).clip(0, n - 1)
-                region = height[xx[:, :, None], yy[:, None, :]]
-                steep = np.maximum(
-                    abs(np.diff(region, axis=1)).max(axis=(1, 2)),
-                    abs(np.diff(region, axis=2)).max(axis=(1, 2)),
-                )
-                next_height = values[group, 0]
-                if (
-                    np.any(steep < dx * w.soil.friction / np.sqrt(2) - 1e-6)
-                    or np.any(next_height > region.max(axis=(1, 2)) + 1e-6)
-                    or np.any(next_height < region.min(axis=(1, 2)) - 1e-6)
-                ):
+                if not _slid(w, ground, x[group], y[group], heights[a:b][group], reach):
                     failures.append(f"Unexplained terrain change at frame {frame}")
                     return
             if not nearby.all() and not _balanced_slopes(x, y, reach, nearby, change):
                 failures.append(f"Unbalanced slope transfer at frame {frame}")
                 return
             height[x, y], compaction[x, y] = values.T
-            _lay(w, ground, cells, heights[a:b])
+        before = len(failures)
+        _landing(w, frame, ground, cells, heights[a:b], impacts, exchange, failures)
+        if len(failures) > before:
+            return
         cut, _, spill, dump = row[-12:-8] - w._frames[frame - 1, -12:-8]
         start, end = w._packet_offsets[frame : frame + 2]
         prior_air, air = air, w._packets[start:end, 3].sum()
