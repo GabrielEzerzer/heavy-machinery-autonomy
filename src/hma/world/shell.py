@@ -427,7 +427,11 @@ def _bites(bed: _Bed, m: _Motion, w: int, k: int):
 
 @wp.func
 def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
-    """Lower the soil a point of steel stands too deep in and return what it scrapes."""
+    """Apply the distributed scrape and the local one at the interpolated steel contact.
+
+    A narrow ridge can penetrate the steel without lifting the mean over the pressure patch.
+    Use the larger displacement at each cell so the two contributions never move it twice.
+    """
     point = wp.vec3(probe[0], probe[1], probe[2])
     r = m.turn @ point
     speed = wp.spatial_bottom(m.twist) + wp.cross(wp.spatial_top(m.twist), r)
@@ -467,11 +471,11 @@ def _yield(bed: _Bed, m: _Motion, w: int, probe: wp.vec4):
     pace = wp.length(scrape)
     if pace == 0.0:
         return wp.spatial_vector()
-    travel = 4.0 * bed.dt * pace / bed.cell
-    rate = wp.min(travel / width, wp.max(0.0, under[0] - _YIELD_DEPTH) / under[1])
+    travel = 4.0 * bed.dt * pace
+    rate = wp.min(travel / (width * bed.cell), wp.max(0.0, under[0] - _YIELD_DEPTH) / under[1])
     direct = wp.float32(0.0)
     if local[0] > _YIELD_DEPTH and local[1] > 0.0:
-        direct = wp.min(travel, (local[0] - _YIELD_DEPTH) / local[1])
+        direct = wp.min(travel / _YIELD_DEPTH, (local[0] - _YIELD_DEPTH) / local[1])
     for c in range(size * size):
         row, col = left + c % size, back + c // size
         weight = _cover(row, x, width) * _cover(col, y, width)

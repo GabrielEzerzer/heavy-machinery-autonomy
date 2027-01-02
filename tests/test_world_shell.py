@@ -325,6 +325,31 @@ def test_drag_caps_each_column_before_averaging(grid):
     assert partial == pytest.approx(deep / 2)
 
 
+def test_cheek_moves_a_single_high_contact_cell_without_flattening_its_neighbours(grid):
+    _, dx = grid
+    bed = Bed(grid)
+    shell = bed.shell
+    shell.points.zero_()
+    shell.areas.zero_()
+    shell.spans.zero_()
+    shell.probes.zero_()
+    shell.bed.slides = 0
+    shell.probes.numpy()[0, 0] = [0, 0, 0, 1]
+    shell.areas.numpy()[0] = [0, 0, -1]
+    bed.pose.numpy()[0, 1] = [dx / 8, dx / 8, 0, 0, 0, 0, 1]
+    bed.v.numpy()[0, 1, 4] = 0.3
+    mid = bed.h.shape[1] // 2
+    cell = shell.bed.subcells.numpy()[0, mid, mid]
+    cell[0] = 0.065
+    cell[16] = bed.h.numpy()[0, mid, mid] = cell[:16].mean()
+    shell.bed.uneven.numpy()[0] = cell[0] - cell[16]
+    bed.apply()
+    assert 0.025 <= cell[0] < 0.065 - 1e-4
+    np.testing.assert_allclose(cell[1:16], 0, atol=1e-7)
+    assert bed.h.numpy().sum() == pytest.approx(0.065 / 16, abs=1e-7)
+    assert cell[16] == pytest.approx(cell[:16].mean(), abs=1e-7)
+
+
 def test_relief_stops_at_yield_on_a_half_buried_patch(grid):
     _, dx = grid
     bed = Bed(grid)
