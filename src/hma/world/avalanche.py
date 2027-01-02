@@ -38,6 +38,7 @@ _Strip = wp.types.vector(length=_BLOCK + 2, dtype=float)
 @wp.struct
 class _Slope:
     clock: wp.array(dtype=int)
+    due: wp.array(dtype=int)
     busy: wp.array(dtype=int)
     zone: wp.array(dtype=wp.vec4i)
     height: wp.array3d(dtype=float)
@@ -96,6 +97,7 @@ def _tick(s: _Slope, period: int):
     c = (s.clock[w] + 1) % period
     s.clock[w] = c
     if c == 0:
+        s.due[0] = 1
         s.has_ceiling[w] = 0
         s.window_max[w] = -wp.inf
         s.strip_count[w] = 0
@@ -665,6 +667,7 @@ class Avalanche:
         s.busy = self.busy
         s.zone = wp.zeros(count, dtype=wp.vec4i, device=self.device) if zone is None else zone
         s.clock, s.dirty_ceiling = self.clock, self._dirty_ceiling
+        s.due = wp.zeros(1, dtype=int, device=self.device)
         s.surface = wp.empty((count, n, n), dtype=wp.vec2, device=self.device)
         self.ceiling = wp.full((count, side, side), wp.inf, dtype=float, device=self.device)
         s.ceiling = self.ceiling
@@ -713,6 +716,7 @@ class Avalanche:
         wp.launch(kernel, shape, [self._slope, *args], device=self.device)
 
     def tick(self):
+        self._slope.due.zero_()
         self._launch(_tick, self.clock.shape, self.period)
 
     def steel(self, height, pose, steel):
@@ -729,12 +733,12 @@ class Avalanche:
         """Let slopes above repose run."""
         count, n, _ = height.shape
         self._slope.height, self._slope.compaction = height, compaction
+        self._slope.busy = self.busy
         active = self._dummy_pose if pose is None else pose
         inputs = [self._slope, active, int(pose is not None), self.change]
         if self.cells is not None:
             self.cells.count.zero_()
-            for kernel in (_survey, _find, _list):
-                self._launch(kernel, height.shape, self.cells)
+            wp.capture_if(self._slope.due, on_true=self._look)
             wp.capture_if(self.cells.count, on_true=self._run)
             return
         if self.device.is_cuda:
@@ -744,6 +748,10 @@ class Avalanche:
             self._launch(_relax_cpu, (count, n), active)
             self._launch(_commit, count, *inputs[2:])
 
+    def _look(self):
+        for kernel in (_survey, _find, _list):
+            self._launch(kernel, self._slope.height.shape, self.cells)
+
     def _run(self):
         """Let the listed contact cells slide for as long as whole columns do in a pass."""
         for _ in range(self.sweeps):
@@ -752,10 +760,12 @@ class Avalanche:
 
     def reset(self, mask=None):
         if mask is None:
-            self._dirty_ceiling.fill_(1)
+            self._dirty_ceiling.fill_(int(self.cells is None))
             self.clock.zero_()
             return
         if not isinstance(mask, np.ndarray) or mask.shape != self.clock.shape or mask.dtype != bool:
             raise ValueError("Expected one boolean per world")
         selected = wp.array(mask, dtype=wp.bool, device=self.device)
         self._launch(_reset, self.clock.shape, selected)
+        if self.cells is not None:
+            self._dirty_ceiling.zero_()
