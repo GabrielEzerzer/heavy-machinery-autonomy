@@ -22,16 +22,12 @@ _ELIMINATE = """
         __syncwarp();
         WP_PRAGMA_UNROLL
         for (int k = 0; k < N; ++k) pivot[k] = U[k][k];
-        float prefix[N];
-        WP_PRAGMA_UNROLL
-        for (int k = 0; k < N; ++k)
-            prefix[k] = k < first && lane > k && lane < N ? kept[k * N + lane] : 0.0f;
         WP_PRAGMA_UNROLL
         for (int k = 0; k < N; ++k) {
             float r = rsqrtf(pivot[k]);
             float diagonal = pivot[k] * r;
             inverse[k] = 1.0f / diagonal;
-            float u = k < first ? prefix[k] : v[k] * r;
+            float u = k < first && lane < N ? prefix[k] : v[k] * r;
             if (lane == k) u = diagonal;
             if (lane == N) u = v[k] * inverse[k];
             if (lane >= k) U[k][lane] = u;
@@ -63,21 +59,46 @@ _BACK = """
 """
 
 
-def _native(n, body):
-    head = f"    constexpr int N = {n};\n    __shared__ float U[N][32];\n"
+def _native(n, body, entries=1):
+    head = f"    constexpr int N = {n}, ENTRIES = {entries}, LINES = (ENTRIES + 31) / 32;\n"
+    head += "    __shared__ float U[N][32];\n"
     return "#if defined(__CUDA_ARCH__)\n" + head + body + "\n#endif\n"
 
 
-def _dense(source):
-    """Load one column of a symmetric matrix from its sparse rows."""
+def _dense(source, name="v"):
+    """Load one column of a symmetric matrix from its sparse rows.
+
+    Every read is sent before the first answer is needed.
+    """
     return f"""
-    float v[N];
-    const float* sparse = {source}.data + w * ({source}.strides[0] / sizeof(float));
-    WP_PRAGMA_UNROLL
-    for (int j = 0; j < N; ++j) {{
-        int slot = lane < N && j <= lane ? elements.data[j * N + lane] : -1;
-        v[j] = slot >= 0 && slot < {source}.shape[1] ? sparse[slot] : 0.0f;
+    float {name}[N];
+    {{
+        __shared__ float S[LINES][32];
+        const float* sparse = {source}.data + w * ({source}.strides[0] / sizeof(float));
+        int slot[N];
+        float part[LINES];
+        WP_PRAGMA_UNROLL
+        for (int j = 0; j < N; ++j) slot[j] = elements.data[j * N + min(lane, N - 1)];
+        WP_PRAGMA_UNROLL
+        for (int i = 0; i < LINES; ++i) part[i] = sparse[min(i * 32 + lane, ENTRIES - 1)];
+        WP_PRAGMA_UNROLL
+        for (int i = 0; i < LINES; ++i) S[i][lane] = part[i];
+        __syncwarp();
+        WP_PRAGMA_UNROLL
+        for (int j = 0; j < N; ++j) {{
+            bool held = lane < N && j <= lane && slot[j] >= 0;
+            float value = S[0][held ? slot[j] : 0];
+            {name}[j] = held ? value : 0.0f;
+        }}
+        __syncwarp();
     }}
+"""
+
+
+_PREFIX = """
+    float prefix[N];
+    WP_PRAGMA_UNROLL
+    for (int k = 0; k < N; ++k) prefix[k] = kept[k * N + min(lane, N - 1)];
 """
 
 
@@ -95,13 +116,13 @@ _SUMS = """
 
 
 @cache
-def factor(n):
+def factor(n, entries):
     """Factor the inertia matrix."""
     body = (
         _dense("M")
         + """
     const int first = 0;
-    const float* kept = nullptr;
+    float prefix[N] = {};
     float* out = L.data + w * (L.strides[0] / sizeof(float));
 """
         + _ELIMINATE
@@ -115,7 +136,7 @@ def factor(n):
 """
     )
 
-    @wp.func_native(_native(n, body))
+    @wp.func_native(_native(n, body, entries))
     def run(
         w: int, lane: int, elements: wp.array[int], M: wp.array2d[float], L: wp.array2d[float]
     ): ...
@@ -175,24 +196,27 @@ def solve(n):
 
 
 @cache
-def damped(n):
+def damped(n, entries):
     """Factor the inertia matrix with a changed diagonal and solve."""
     body = (
-        _dense("M")
-        + """
-    __shared__ int F[N];
+        """
     const float* kept = L.data + w * (L.strides[0] / sizeof(float));
-    int place = lane < N ? elements.data[lane * N + lane] : 0;
+"""
+        + _PREFIX
+        + _dense("M")
+        + """
+    int place = elements.data[min(lane, N - 1) * (N + 1)];
+    const float* now = M.data + w * (M.strides[0] / sizeof(float));
     const float* old = before.data + w * (before.strides[0] / sizeof(float));
-    if (lane < N) F[lane] = sparse[place] != old[place] ? lane : N;
+    unsigned changed = __ballot_sync(~0u, lane < N && now[place] != old[place]);
+    const int first = changed ? __ffs(changed) - 1 : N;
+    U[0][lane] = b.data[w * (b.strides[0] / sizeof(float)) + min(lane, N - 1)];
+    __syncwarp();
     if (lane == N) {
         WP_PRAGMA_UNROLL
-        for (int k = 0; k < N; ++k) v[k] = b.data[w * (b.strides[0] / sizeof(float)) + k];
+        for (int k = 0; k < N; ++k) v[k] = U[0][k];
     }
     __syncwarp();
-    int first = N;
-    WP_PRAGMA_UNROLL
-    for (int k = 0; k < N; ++k) first = min(first, F[k]);
 """
         + _ELIMINATE
         + _KEEP
@@ -202,7 +226,7 @@ def damped(n):
 """
     )
 
-    @wp.func_native(_native(n, body))
+    @wp.func_native(_native(n, body, entries))
     def run(
         w: int,
         lane: int,
@@ -230,47 +254,63 @@ def damped(n):
 
 
 @cache
-def descend(n, quadratic, after):
+def descend(n, entries, quadratic, after):
     """Factor the inertia matrix with the active constraints and find the Newton direction.
 
     After a line search a site that has already met one of the cheaper stopping tests is done
     whatever this direction would be, so it is left out.
     """
     body = (
-        _dense("M")
-        + """
-    __shared__ int F[N];
+        """
     const float* kept = L.data + w * (L.strides[0] / sizeof(float));
+"""
+        + _PREFIX
+        + _dense("M")
+        + """
     const float* rows = J.data + w * (J.strides[0] / sizeof(float));
-    const int wide = J.strides[1] / sizeof(float);
-    
-    float g = 0.0f;
-    if (lane < N) {
-        g = gradient.data[w * (gradient.strides[0] / sizeof(float)) + lane];
-        float sum[N];
+    const float* weights = D.data + w * (D.strides[0] / sizeof(float));
+    const int* states = state.data + w * (state.strides[0] / sizeof(int));
+    const int wide = J.strides[1] / sizeof(float), last = J.shape[1] - 1;
+    __shared__ float R[8][32];
+    unsigned touched = 0u;
+    float sum[N] = {};
+    for (int from = 0; from < count; from += 8) {
+        float mine[8], d = weights[min(from + lane % 8, last)];
+        bool live = from + lane % 8 < count && states[min(from + lane % 8, last)] == QUADRATIC;
         WP_PRAGMA_UNROLL
-        for (int j = 0; j < N; ++j) sum[j] = 0.0f;
-        bool touched = false;
-        for (int r = 0; r < count; ++r) {
-            float mine = rows[r * wide + lane];
-            if (mine == 0.0f || *wp::address(state, w, r) != QUADRATIC) continue;
-            touched = true;
-            float d = *wp::address(D, w, r);
-            WP_PRAGMA_UNROLL
-            for (int j = 0; j < N; ++j) sum[j] = fmaf(rows[r * wide + j] * d, mine, sum[j]);
+        for (int r = 0; r < 8; ++r) mine[r] = rows[min(from + r, last) * wide + min(lane, N - 1)];
+        WP_PRAGMA_UNROLL
+        for (int r = 0; r < 8; ++r) R[r][lane] = mine[r];
+        unsigned active = __ballot_sync(~0u, live) & 255u, left = 0u;
+        __syncwarp();
+        WP_PRAGMA_UNROLL
+        for (int r = 0; r < 8; ++r) left |= mine[r] != 0.0f ? 1u << r : 0u;
+        left = lane < N ? left & active : 0u;
+        touched |= left;
+        __shared__ float W[8];
+        if (lane < 8) W[lane] = d;
+        __syncwarp();
+        while (__any_sync(~0u, left != 0u)) {
+            if (left) {
+                int r = __ffs(left) - 1;
+                float own = R[r][lane], weight = W[r];
+                WP_PRAGMA_UNROLL
+                for (int j = 0; j < N; ++j) sum[j] = fmaf(R[r][j] * weight, own, sum[j]);
+                left &= left - 1u;
+            }
         }
-        WP_PRAGMA_UNROLL
-        for (int j = 0; j < N; ++j) v[j] = v[j] + sum[j];
-        F[lane] = touched ? lane : N;
-        U[1][lane] = g;
+        __syncwarp();
     }
-    __syncwarp();
-    int first = N;
+    unsigned changed = __ballot_sync(~0u, touched != 0u);
+    const int first = changed ? __ffs(changed) - 1 : N;
     WP_PRAGMA_UNROLL
-    for (int k = 0; k < N; ++k) first = min(first, F[k]);
+    for (int j = 0; j < N; ++j) v[j] = lane < N ? v[j] + sum[j] : v[j];
+    float g = gradient.data[w * (gradient.strides[0] / sizeof(float)) + min(lane, N - 1)];
+    U[0][lane] = g;
+    __syncwarp();
     if (lane == N) {
         WP_PRAGMA_UNROLL
-        for (int k = 0; k < N; ++k) v[k] = U[1][k];
+        for (int k = 0; k < N; ++k) v[k] = U[0][k];
     }
     __syncwarp();
 """.replace("QUADRATIC", str(quadratic))
@@ -280,7 +320,7 @@ def descend(n, quadratic, after):
         + _SUMS
     )
 
-    @wp.func_native(_native(n, body))
+    @wp.func_native(_native(n, body, entries))
     def run(
         w: int,
         lane: int,
@@ -338,7 +378,7 @@ class Newton:
     def __init__(self, model, data):
         self.model, self.data, self.after = model, data, False
         (tile,) = model.M_tiles
-        self.n, self.elements = tile.size, tile.elemid
+        self.n, self.elements, self.entries = tile.size, tile.elemid, data.M.shape[1]
         if tile.size != model.nv or tile.adr.size != 1:
             raise ValueError("Expected one block that holds every degree of freedom")
 
@@ -355,14 +395,14 @@ class Newton:
         }
 
     def _factor(self, args):
-        return factor(self.n), [args[1], self.elements, args[4]]
+        return factor(self.n, self.entries), [args[1], self.elements, args[4]]
 
     def _solve(self, args):
         return solve(self.n), [args[2], args[3], args[4]]
 
     def _damped(self, args):
         inputs = [self.elements, self.data.M, self.data.qLD, args[1], args[4], args[5]]
-        return damped(self.n), inputs
+        return damped(self.n, self.entries), inputs
 
     def _scale(self, args):
         self.scale, self.after = args[4], False
@@ -385,5 +425,5 @@ class Newton:
         gradient, _, _, _, *out = args
         inputs = [self.elements, self.data.qLD, nefc, M, J, D, state, done, gradient]
         inputs += [self.model.opt.tolerance, self.scale, self.dot, self.improvement, self.alpha]
-        kernel = descend(self.n, ConstraintState.QUADRATIC.value, self.after)
+        kernel = descend(self.n, self.entries, ConstraintState.QUADRATIC.value, self.after)
         return kernel, [*inputs, *out]
