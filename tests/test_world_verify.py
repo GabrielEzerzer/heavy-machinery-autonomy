@@ -673,6 +673,28 @@ def test_tall_cell_beside_a_packet_does_not_hide_that_it_vanished(recording, wor
     assert failures == [f"Packet disappeared above ground at frame {arrival}"]
 
 
+@pytest.mark.parametrize("place", ["track", "lip", "landing"])
+def test_contact_cells_cannot_trade_height_where_nothing_reaches_them(recording, world, place):
+    data = deepcopy(recording.data)
+    frame = _AT["Cut 1"] + 20
+    if place == "landing":
+        w = _load(world, data)
+        after = range(_AT["Dump 1"], _AT["Return 1"])
+        frame = next(i for i in after if len(checks._impacts(w, i)[1]))
+    w = _at(world, data, frame - 1)
+    a, b = data["offsets"][frame : frame + 2]
+    target = np.array([-0.45, -1.25])
+    if place == "lip":
+        target = w.data.site("bucket_tip").xpos[:2]
+    elif place == "landing":
+        target = checks._impacts(w, frame)[1][0, :2]
+    gap = np.linalg.norm(checks._centres(w, data["cells"][a:b]) - target, axis=1)
+    assert gap.min() < 0.2
+    data["parts"][a + gap.argmin(), :2] += np.float32([0.16, -0.16])
+    failures = _found(checks._terrain_events, _load(world, data))
+    assert failures == [f"Unexplained change within a column at frame {frame}"]
+
+
 def test_remote_mass_transfer_cannot_cancel_by_next_tick(recording, world):
 
     data = deepcopy(recording.data)
