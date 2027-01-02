@@ -408,6 +408,19 @@ def test_isolated_step_settles_with_or_without_tiny_roughness(device, dx):
     assert _steepest(results[0], dx / 4) < _steepest(step, dx / 4) / 2
 
 
+def test_a_wide_field_of_steps_settles_everywhere_on_the_first_pass(device):
+    x, y = np.indices((80, 80))
+    high = (x + y) % 2 == 1
+    level = np.where(high, 0.055, 0.0)
+    bed = Divided(device, 0.1, np.kron(level, np.ones((4, 4))))
+    before = bed.mass()
+    bed.advance(1)
+    after = bed.h.numpy()[0]
+    assert np.all(after[high] < 0.054)
+    assert np.all(after[~high] > 0.001)
+    assert bed.mass() == pytest.approx(before, abs=1e-5)
+
+
 @pytest.mark.parametrize("jitter", [0, 0.0001])
 def test_ground_no_one_has_disturbed_keeps_the_slope_of_its_columns(device, jitter):
     x = np.indices((24, 24))[0]
